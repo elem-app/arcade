@@ -19,7 +19,8 @@ import {
   type HistoryStore,
   type WorkerHubStore,
 } from "../storage/base.js";
-import type { Backend } from "../types/backend.js";
+import type { Backend, Worker } from "../types/backend.js";
+import { assertCommandResult, type CommandResult } from "../types/command.js";
 import type { ArcRunId } from "../types/core.js";
 import {
   isTransientCapacity,
@@ -35,8 +36,10 @@ import type {
   HandshakeResolution,
 } from "../types/handshake.js";
 import {
+  assertHostModuleWork,
   assertModuleEffect,
   type HostModuleEffect,
+  type HostModuleWork,
 } from "../types/host-module.js";
 import type {
   AdvanceActionInput,
@@ -61,10 +64,12 @@ import type {
   InboundAudience,
   InboundLifecycleEvent,
   InboundMessage,
+  OutboundContent,
   OutboundMessage,
   OutboundSituation,
 } from "../types/messaging.js";
 import type {
+  OutboundMessageInput,
   PermissionVerdict,
   RoutineContext,
   RoutineDescriptor,
@@ -104,7 +109,7 @@ import {
 } from "./semantic-resolver.js";
 import { validateRoutineReport } from "./utils.js";
 import type { WorkEventService } from "./work-events.js";
-import { taskSourceRef, workerContextKey } from "./worker-context.js";
+import { taskSourceRef } from "./worker-context.js";
 import { WorkerRegistry, type ResolvedWorker } from "./worker-registry.js";
 
 /**
@@ -389,6 +394,7 @@ type PausedRoutineContinuation = {
   selected: ResolvedWorker;
   step: number;
   submissionId?: string;
+  contextKey: string;
 };
 
 /**
@@ -418,10 +424,7 @@ export class WorkerHubService {
   readonly #retiringRoutines = new Set<OwnedRoutine>();
   readonly #runDrains = new Set<Promise<unknown>>();
   /** Bounded by registered worker instances; cleared at stop. */
-  readonly #workerContexts = new Map<
-    ResolvedWorker["worker"],
-    KeyedSerializer<string>
-  >();
+  readonly #workerContexts = new Map<Worker, KeyedSerializer<string>>();
   readonly #taskInvocations = new Set<Promise<void>>();
   readonly #moduleSignals = new WeakSet<AbortSignal>();
   readonly #moduleEffects = new Map<
@@ -433,7 +436,8 @@ export class WorkerHubService {
     }[]
   >();
   readonly #laps = new Map<ArcRunId, LapState>();
-  readonly #unusableWorkers = new Set<ResolvedWorker["worker"]>();
+  readonly #commandControllers = new Set<AbortController>();
+  readonly #unusableWorkers = new Set<Worker>();
   readonly #runWrites = new Map<ArcRunId, Set<Promise<void>>>();
   readonly #runRemovals = new Map<ArcRunId, Promise<RemoveRunResult>>();
   readonly #removalRetries = new Map<
@@ -449,7 +453,10 @@ export class WorkerHubService {
   readonly #handshakeResolutions = new KeyedSerializer<string>();
   readonly #controlMutations = new KeyedSerializer<ArcRunId>();
   readonly #workerRegistry: WorkerRegistry;
-  readonly #routineWorkers = new Map<string, ResolvedWorker>();
+  readonly #routineWorkers = new Map<
+    string,
+    { selected: ResolvedWorker; contextKey: string }
+  >();
   #lifecycle: Lifecycle = "registering";
   #startupPromise?: Promise<void>;
   #stopPromise?: Promise<void>;
@@ -895,6 +902,117 @@ export class WorkerHubService {
     ));
   }
 
+  #withWorkerContext<T>(
+    worker: Worker,
+    arcRunId: ArcRunId,
+    contextKey: string,
+    invoke: () => Promise<T>,
+  ): Promise<T> {
+    const key = JSON.stringify([arcRunId, contextKey]);
+    let contexts = this.#workerContexts.get(worker);
+    if (!contexts) {
+      contexts = new KeyedSerializer<string>();
+      this.#workerContexts.set(worker, contexts);
+    }
+    return contexts.run(key, invoke);
+  }
+
+  /**
+   * @internal Execute trusted module work on its role worker and return the
+   * process result.
+   *
+   * Cancellation rejects promptly; the context remains held through backend cleanup.
+   * The module must separately enqueue any effect that advances Arc.
+   */
+  async dispatchModuleWork(
+    arcRunId: ArcRunId,
+    work: HostModuleWork,
+    signal: AbortSignal,
+  ): Promise<CommandResult> {
+    this.#assertStarted();
+    signal.throwIfAborted();
+    assertHostModuleWork(work);
+    const detached = structuredClone(work);
+    const context = this.#arcHost.getModuleWorkContext(
+      arcRunId,
+      detached.hostCallId,
+      detached.role,
+      detached.contextKey,
+      signal,
+    );
+    const selected = this.#workerRegistry.selectRole(detached.role);
+    const worker = selected.worker;
+    if (!worker.command)
+      throw new Error("Selected worker does not support commands.");
+    if (this.#unusableWorkers.has(worker))
+      throw new Error("Selected worker is unusable.");
+    const executionId = `command:${randomUUID()}`;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    this.#commandControllers.add(controller);
+    // Enqueue synchronously: asynchronous preparation must not reorder this ticket.
+    const pending = this.#withWorkerContext(
+      worker,
+      arcRunId,
+      detached.contextKey,
+      async () => {
+        this.#assertStarted();
+        controller.signal.throwIfAborted();
+        if (this.#unusableWorkers.has(worker))
+          throw new Error("Selected worker is unusable.");
+        await mkdir(context.workspacePath, { recursive: true });
+        controller.signal.throwIfAborted();
+        let result: CommandResult;
+        try {
+          result = await worker.command!({
+            ...detached,
+            arcRunId,
+            workspacePath: context.workspacePath,
+            workspaceBundle: context.workspaceBundle,
+            signal: controller.signal,
+          });
+        } catch {
+          // Backend exception messages may include command arguments or output.
+          throw new Error("Worker command failed.");
+        }
+        controller.signal.throwIfAborted();
+        assertCommandResult(result);
+        return structuredClone(result);
+      },
+    );
+    const logOutcome = (outcome: "completed" | "failed") => {
+      this.#logger.debug("worker_hub.command.finished", {
+        executionId,
+        arcRunId,
+        role: detached.role,
+        backend: selected.backend,
+        outcome,
+      });
+    };
+    const cleanup = pending
+      .then(
+        () => logOutcome("completed"),
+        () => logOutcome("failed"),
+      )
+      .finally(() => {
+        signal.removeEventListener("abort", abort);
+        this.#commandControllers.delete(controller);
+      });
+    this.#trackTaskInvocation(cleanup);
+    // This race is outside the serializer: cancellation does not release a running command.
+    return new Promise<CommandResult>((resolve, reject) => {
+      const cancelled = () => reject(new Error("Worker command cancelled."));
+      controller.signal.addEventListener("abort", cancelled, { once: true });
+      if (controller.signal.aborted) cancelled();
+      pending
+        .then(resolve, reject)
+        .finally(() =>
+          controller.signal.removeEventListener("abort", cancelled),
+        );
+    });
+  }
+
   /** @internal Host modules enqueue outcomes here; the hub drives their advancement. */
   enqueueModuleEffect(
     arcRunId: ArcRunId,
@@ -1151,6 +1269,7 @@ export class WorkerHubService {
   stop(): Promise<void> {
     if (this.#stopPromise) return this.#stopPromise;
     this.#lifecycle = "stopping";
+    for (const controller of this.#commandControllers) controller.abort();
     for (const retry of this.#removalRetries.values()) retry.cancel();
     this.#removalRetries.clear();
     this.#stopPromise = this.#stopAllWorkers();
@@ -1389,12 +1508,14 @@ export class WorkerHubService {
     };
     this.#handshakeSubmissions.set(step.handshakeId, correlation);
     state.pending += 1;
+    const { arcDescription } = step;
     state.channel.push({
       kind: "handshake-required",
       arcRunId: step.arcRunId,
       handshakeId: step.handshakeId,
       expiresAt: new Date(expiresAt).toISOString(),
       arcRef: step.arcRef,
+      ...(arcDescription !== undefined ? { arcDescription } : {}),
       requirement: step.requirement,
     });
     if (state.controller.signal.aborted)
@@ -2443,7 +2564,7 @@ export class WorkerHubService {
     if (workScope?.dispatched) return { kind: "continue" };
     if (workScope) workScope.dispatched = true;
     const invocation = this.#submissionOperation(event.submissionId, () =>
-      this.#handleTasks(tasks, workScope).then(
+      this.#handleTasks(tasks, frontier.taskContextKeys, workScope).then(
         async (results) => {
           if (this.#lifecycle !== "started" || scopeCancelled(workScope))
             return;
@@ -2566,7 +2687,8 @@ export class WorkerHubService {
           tasks: event.tasks,
           completedResults: event.results.slice(0, pausedTaskIndex),
           pausedTaskIndex,
-          selected,
+          selected: selected.selected,
+          contextKey: selected.contextKey,
           step: event.step,
           submissionId: event.submissionId,
         });
@@ -2822,7 +2944,7 @@ export class WorkerHubService {
     if (owned) workScope!.routines.set(routine.id, owned);
     try {
       await this.#saveRoutine(routine);
-      this.#routineWorkers.set(routine.id, selected);
+      this.#routineWorkers.set(routine.id, { selected, contextKey });
       return await this.#runRoutine(
         routine,
         context,
@@ -2843,6 +2965,7 @@ export class WorkerHubService {
 
   async #handleTasks(
     tasks: readonly Task[],
+    contextKeys: Readonly<Record<string, string>>,
     workScope?: FrontierWorkScope,
   ): Promise<TaskResult[]> {
     const results: TaskResult[] = [];
@@ -2863,8 +2986,10 @@ export class WorkerHubService {
         task.arcRunId,
       );
       if (scopeCancelled(workScope)) break;
-      const contextKey = workerContextKey(task, runContext.reactivationCount);
-      const context = await this.#prepareRoutineContext(task, {
+      const contextKey = contextKeys[id];
+      if (!Object.hasOwn(contextKeys, id) || !contextKey)
+        throw new Error("Task has no host-issued context key.");
+      const context = await this.#prepareRoutineContext({
         workspacePath: runContext.workspacePath,
         workspaceBundle: runContext.workspaceBundle,
       });
@@ -2987,14 +3112,11 @@ export class WorkerHubService {
       owned.invocation = new Promise<void>((resolve) => {
         finishInvocation = resolve;
       });
-    let contexts = this.#workerContexts.get(selected.worker);
-    if (!contexts) {
-      contexts = new KeyedSerializer<string>();
-      this.#workerContexts.set(selected.worker, contexts);
-    }
     try {
-      let report = await contexts.run<RoutineReport | TaskResult>(
-        JSON.stringify([routine.arcRunId, contextKey]),
+      let report = await this.#withWorkerContext<RoutineReport | TaskResult>(
+        selected.worker,
+        routine.arcRunId,
+        contextKey,
         async () => {
           try {
             if (
@@ -3028,7 +3150,7 @@ export class WorkerHubService {
               this.#emitRoutineEvent(routine, backend, node, "routine:started");
               // Preparation shares the context serializer with invocation and
               // continuity writes; independent contexts can prepare concurrently.
-              context = await this.#prepareRoutineContext(task, context);
+              context = await this.#prepareRoutineContext(context);
               if (this.#unusableWorkers.has(selected.worker))
                 throw new Error(
                   "Worker resource release failed; this worker cannot be reused.",
@@ -3259,7 +3381,7 @@ export class WorkerHubService {
         `Routine ${routine.id} has no retained same-process worker continuation.`,
       );
     }
-    return selected;
+    return selected.selected;
   }
 
   async #newRoutine(
@@ -3363,7 +3485,7 @@ export class WorkerHubService {
       entry.reject(error);
     };
     const emitOutbound = async (
-      message: Parameters<RoutineEffects["emit"]>[0],
+      message: OutboundMessageInput,
     ): Promise<string | void> => {
       if (scopeCancelled(workScope))
         throw new Error(scopeCancellationMessage(workScope));
@@ -3552,16 +3674,11 @@ export class WorkerHubService {
 
   /** Supply an existing directory for every worker entry. */
   async #prepareRoutineContext(
-    task: Task,
     context: RoutineContext,
   ): Promise<RoutineContext> {
     this.#assertStarted();
-    const workspacePath =
-      task.kind === "semantic" && task.stage === "trigger"
-        ? process.cwd()
-        : context.workspacePath;
-    await this.#ensureWorkspaceDirectory(workspacePath);
-    return { ...context, workspacePath };
+    await this.#ensureWorkspaceDirectory(context.workspacePath);
+    return context;
   }
 
   async #nodeInfoForTask(task: Task): Promise<NodeInfo> {
@@ -4740,11 +4857,13 @@ export class WorkerHubService {
       !this.#ownsContinuation(continuation)
     )
       return;
-    const contextKey = workerContextKey(
-      routine.task,
-      runContext.reactivationCount,
-    );
-    const context = await this.#prepareRoutineContext(routine.task, {
+    const contextKey =
+      this.#routineWorkers.get(routine.id)?.contextKey ??
+      continuation?.contextKey;
+    if (!contextKey) throw new Error("Routine has no retained context key.");
+    if (continuation && continuation.contextKey !== contextKey)
+      throw new Error("Routine context identity changed.");
+    const context = await this.#prepareRoutineContext({
       workspacePath: runContext.workspacePath,
       workspaceBundle: runContext.workspaceBundle,
       // Invoke the same assignment on its selected worker with the same routine
@@ -4838,7 +4957,11 @@ export class WorkerHubService {
       !isDispositionResult(result) &&
       !scopeCancelled(workScope)
     )
-      remainingResults = await this.#handleTasks(remainingTasks, workScope);
+      remainingResults = await this.#handleTasks(
+        remainingTasks,
+        continuation.frontier.taskContextKeys,
+        workScope,
+      );
     this.#scheduleRun(routine.arcRunId, [
       {
         kind: "task-results",
@@ -5354,9 +5477,7 @@ function readPermissionVerdict(
   };
 }
 
-function outboundContentToDialogText(
-  content: OutboundMessage["content"],
-): string {
+function outboundContentToDialogText(content: OutboundContent): string {
   return typeof content === "string" ? content : JSON.stringify(content);
 }
 

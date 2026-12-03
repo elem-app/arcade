@@ -1,6 +1,6 @@
 {
   "name": "@elem-app/arcade",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "files": [
@@ -38,11 +38,11 @@
     "@anthropic-ai/sdk": "^0.98.0",
     "@earendil-works/pi-agent-core": "0.80.6",
     "@js-temporal/polyfill": "^0.5.1",
-    "@openai/agents": "^0.11.6",
+    "@openai/agents": "^0.23.1",
     "jsonc-parser": "^3.3.1",
-    "openai": "^6.39.1",
+    "openai": "^7.68.0",
     "zod": "^4.4.3",
-    "@elem-app/arc": "git+ssh://git@github.com/elem-app/arc.git#v0.17.0"
+    "@elem-app/arc": "git+ssh://git@github.com/elem-app/arc.git#v0.18.0"
   },
   "devDependencies": {
     "@types/node": "^25.6.0",

@@ -157,7 +157,7 @@ Lifecycle events:
 - `activated`: a fresh activation or deflected re-entry produced a run and scheduled Arc work.
 - `joined`: an active run was attached to the originating client session without Arc actioning.
 - `continued`: an ask answer settled its ask.
-- `handshake-required`: activation awaits a handshake until its absolute ISO `expiresAt` deadline. Resolution or expiry produces follow-on events on the same stream.
+- `handshake-required`: activation awaits a handshake until its absolute ISO `expiresAt` deadline. Alongside `arcRef`, the event carries the selected root’s authored description in the optional `arcDescription` field. Resolution or expiry produces follow-on events on the same stream.
 - `handshake-settled`: the named `handshakeId` has ended; remove its pending decision. Its outcome is `proceeded`, `joined`, `declined`, `expired`, `cancelled`, or `unavailable`. It follows any resulting branch event.
 - `rejected`: a match was refused, or the inbound violated a routing or authorization invariant.
 - `failed`: one trigger routine failed, carrying the run ID, routine ID, and the report message as the reason. Other trigger evaluations continue, so further events may follow. The `routine:failed` work event retains the code and message.
@@ -406,6 +406,8 @@ A **targeted** begin names an active run and continues it, returning its `action
 
 An **activation** begin carries the principal of the activating inbound, and its projector's views must include that inbound. It considers fresh runs under the latest registered documents and eligible deflected runs belonging to the same principal. Deflected runs use their existing Arc version and progress, so they can remain eligible after their source is replaced, even when the latest document no longer matches. Fresh and deflected evaluations keep separate run IDs, each with one current frontier. Activation choices become available when their trigger evaluations settle, including through explicit step skips.
 
+A `handshake` step identifies the offered root by `arcRef` and exposes its authored `description` as `arcDescription`, preserving an empty string and omitting the field when the root supplies none. Matches sharing an `arcRef` produce one offer. The fresh selection represents the offer when it matches, otherwise the first matching deflected selection’s pinned revision represents it. A follow-on handshake uses the same selection.
+
 Activation input accepts a cancellation `signal` that aborts unclaimed admission, including module setup before run IDs are returned. The call settles after cleanup; accepted actions complete independently. Returned pending work remains available until advancement or release, with the worker hub applying its waiting policy.
 
 An empty result means the call handed off no execution. If the call returns no step for an execution, or rejects, that execution is closed and its resources released. Previously saved run progress is preserved.
@@ -487,7 +489,7 @@ getRunWorkspaceContext(arcRunId: ArcRunId): Promise<{
 }>
 ```
 
-Returns the workspace path, resolved workspace bundle, and reactivation count used to prepare work for a run. The count starts at zero and increases when a deflected run re-enters; trigger-stage calls report zero.
+Returns the workspace path, resolved workspace bundle, and reactivation count used to prepare work for a run. Trigger work uses the Arcade process directory; action work uses the run's workspace. The count starts at zero and increases when a deflected run re-enters; trigger-stage calls report zero.
 
 The activating root's manifest in the captured snapshot supplies the bundle, including for imported tasks; an ambiguous trigger probe returns an empty bundle. Each result owns its bundle map.
 
@@ -596,6 +598,10 @@ The hub serializes invocation preparation, execution, and continuity updates by 
 Follow the routine context's resume instruction: `fresh-start` reruns work that paused before its worker began; `continue` asks the worker to continue retained work through its own mechanism. Neither carries text; which turn, if any, continues a provider session is the backend's choice.
 
 `disposeRoutine` releases the routine's ownership after its invocation settles. It must be idempotent and preserve other invocations, including a successor using the same context. Backends may retain reusable resources in bounded idle caches after detaching the routine's handlers and payloads. Worker shutdown releases the remaining resources.
+
+### Command Execution
+
+Workers may implement `command(input: CommandInput): Promise<CommandResult>`. Commands share routine context ordering. The backend owns environment preparation, execution, and cleanup; its promise must settle only after releasing active context use.
 
 ### Routine Reports
 

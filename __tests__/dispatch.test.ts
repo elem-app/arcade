@@ -1,6 +1,7 @@
 import { mkdtemp, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { expectedTaskContextKey } from "./backend-helpers.js";
 import {
   createTestArcHost,
   executionControlFor,
@@ -16,7 +17,6 @@ import {
   JsonFileArcHostStore,
   taskId,
   taskSourceRef,
-  workerContextKey,
   type ClaudeSdkQueryFn,
   type ClaudeSdkStartupFn,
   type ClaudeSdkTstQueryFn,
@@ -462,7 +462,7 @@ function Watch() {
             updatedAt: "2026-07-30T00:00:00.000Z",
             backendDetails: {
               backend: "claude-sdk",
-              sessionKey: workerContextKey(persistedTask, 0),
+              sessionKey: expectedTaskContextKey(persistedTask, 0),
               sessionId: "session-persisted-context",
               cwd: runContext.workspacePath,
               model: "claude-opus-4-7",
@@ -532,7 +532,7 @@ function Watch() {
             updatedAt: "2026-07-30T00:00:00.000Z",
             backendDetails: {
               backend: "openai-sdk",
-              sessionKey: workerContextKey(persistedTask, 0),
+              sessionKey: expectedTaskContextKey(persistedTask, 0),
               responseId: "response-persisted-context",
               cwd: runContext.workspacePath,
               model: "gpt-5.5",
@@ -587,7 +587,7 @@ function Watch() {
             updatedAt: "2026-07-30T00:00:00.000Z",
             backendDetails: {
               backend: "claude-sdk",
-              sessionKey: workerContextKey(actionTask, 0),
+              sessionKey: expectedTaskContextKey(actionTask, 0),
               sessionId: "session-action-context",
               cwd: runContext.workspacePath,
               model: "claude-opus-4-7",
@@ -613,12 +613,12 @@ function Watch() {
     const trigger = (await collectAsync(routineStore.listRoutines())).find(
       (routine) => routine.task.kind === "semantic",
     );
-    expect(workerContextKey(trigger!.task, 0)).not.toBe(
-      workerContextKey(actionTask!, 0),
+    expect(expectedTaskContextKey(trigger!.task, 0)).not.toBe(
+      expectedTaskContextKey(actionTask!, 0),
     );
     expect(trigger?.backendDetails).toMatchObject({
       backend: "claude-sdk",
-      sessionKey: workerContextKey(trigger!.task, 0),
+      sessionKey: expectedTaskContextKey(trigger!.task, 0),
       sessionId: "session-worker-hub-prepared",
     });
   });
@@ -1378,7 +1378,14 @@ function Main() {
         } satisfies InstructionTask;
         syntheticStep = {
           ...step,
-          frontier: { ...step.frontier, tasks: [batched] },
+          frontier: {
+            ...step.frontier,
+            tasks: [batched],
+            taskContextKeys: {
+              [taskId(batched)]:
+                step.frontier.taskContextKeys[taskId(instruction)]!,
+            },
+          },
         };
         return syntheticStep;
       });

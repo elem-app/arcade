@@ -4,8 +4,7 @@ import {
   buildInstructionTaskFromBriefs,
   instructionTaskSourceRef,
   taskSourceRef,
-  workerContextKey,
-  workerContextOwner,
+  workerContextKeyForOwner,
   type InstructionTask,
   type SemanticTask,
 } from "../src/testing.js";
@@ -65,72 +64,67 @@ describe("worker context identity", () => {
     ]);
   });
 
-  it("encodes role isolation as one opaque context for same-role nodes", () => {
-    const first = instructionTask("node:test:Main.First", "role");
-    const second = instructionTask("node:test:Main.Second", "role");
-
-    expect(workerContextOwner(first)).toEqual({
-      kind: "role",
-      role: "researcher",
-    });
-    expect(workerContextKey(first, 0)).toBe(workerContextKey(second, 0));
-    expect(workerContextKey(first, 0)).toMatch(/^arc-run:test:v2\./);
-    expect(workerContextKey(first, 0)).not.toBe("arc-run:test:researcher");
-    expect(workerContextKey(first, 0)).not.toBe(workerContextKey(first, 1));
+  it("encodes a role owner as a stable opaque context", () => {
+    const owner = { kind: "role", role: "researcher" } as const;
+    const key = workerContextKeyForOwner("arc-run:test", 0, owner);
+    expect(key).toBe(workerContextKeyForOwner("arc-run:test", 0, { ...owner }));
+    expect(key).toMatch(/^arc-run:test:v2\./);
+    expect(key).not.toBe("arc-run:test:researcher");
+    expect(key).not.toBe(workerContextKeyForOwner("arc-run:test", 1, owner));
   });
 
   it("encodes node isolation as distinct same-role node contexts", () => {
-    const first = instructionTask("node:test:Main.First", "node");
-    const second = instructionTask("node:test:Main.Second", "node");
-
-    expect(workerContextOwner(first)).toEqual({
+    const owner = {
       kind: "node",
       role: "researcher",
       sourceRef: "node:test:Main.First",
-    });
-    expect(workerContextKey(first, 0)).not.toBe(workerContextKey(second, 0));
-    expect(workerContextKey(first, 0)).toBe(
-      workerContextKey({ ...first, briefIds: ["instruction:return"] }, 0),
+    } as const;
+    const key = workerContextKeyForOwner("arc-run:test", 0, owner);
+    expect(key).toBe(workerContextKeyForOwner("arc-run:test", 0, { ...owner }));
+    expect(key).not.toBe(
+      workerContextKeyForOwner("arc-run:test", 0, {
+        ...owner,
+        sourceRef: "node:test:Main.Second",
+      }),
     );
-    expect(workerContextKey(first, 0)).not.toBe(
-      workerContextKey({ ...first, role: "writer" }, 0),
+    expect(key).not.toBe(
+      workerContextKeyForOwner("arc-run:test", 0, { ...owner, role: "writer" }),
     );
   });
 
   it("scopes contexts to run ids so forked and rewound runs start fresh", () => {
-    const source = instructionTask("node:test:Main.First", "node");
-    const fork = { ...source, arcRunId: "arc-run:fork" };
-    const rewind = { ...source, arcRunId: "arc-run:rewind" };
-
+    const owner = {
+      kind: "node",
+      role: "researcher",
+      sourceRef: "node:test:Main.First",
+    } as const;
     expect(
-      new Set([source, fork, rewind].map((task) => workerContextKey(task, 0)))
-        .size,
+      new Set(
+        ["arc-run:test", "arc-run:fork", "arc-run:rewind"].map((id) =>
+          workerContextKeyForOwner(id, 0, owner),
+        ),
+      ).size,
     ).toBe(3);
   });
 
   it("isolates trigger batches from action contexts and from each other", () => {
-    const action = instructionTask("node:test:Main.First", "role");
-    const trigger: SemanticTask = {
-      ...semanticTask("node:test:Main.First", action),
-      batchId: "semantic:trigger:first",
-      stage: "trigger",
-      contextIsolation: "role",
-    };
-
-    expect(workerContextOwner(trigger)).toEqual({
+    const owner = {
       kind: "trigger",
       role: "researcher",
       batchId: "semantic:trigger:first",
-    });
-    expect(workerContextKey(trigger, 0)).not.toBe(workerContextKey(action, 0));
-    expect(workerContextKey(trigger, 0)).not.toBe(
-      workerContextKey(
-        {
-          ...trigger,
-          batchId: "semantic:trigger:second",
-        },
-        0,
-      ),
+    } as const;
+    const key = workerContextKeyForOwner("arc-run:test", 0, owner);
+    expect(key).not.toBe(
+      workerContextKeyForOwner("arc-run:test", 0, {
+        kind: "role",
+        role: owner.role,
+      }),
+    );
+    expect(key).not.toBe(
+      workerContextKeyForOwner("arc-run:test", 0, {
+        ...owner,
+        batchId: "semantic:trigger:second",
+      }),
     );
   });
 
@@ -139,11 +133,6 @@ describe("worker context identity", () => {
     const task = semanticTask("node:test:Main.First", activeInstruction);
 
     expect(taskSourceRef(task)).toBe("node:test:Main.First");
-    expect(workerContextOwner(task)).toEqual({
-      kind: "node",
-      role: "researcher",
-      sourceRef: "node:test:Main.First",
-    });
     expect(() =>
       taskSourceRef({
         ...task,

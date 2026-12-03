@@ -13,6 +13,23 @@ function definition(
 }
 
 export const CASES = {
+  commandActionResult: definition(
+    "command-action-result",
+    "uses a worker command result in an action",
+    true,
+  ),
+  commandBetweenRoutines: definition(
+    "command-between-routines",
+    "shares command artifacts while preserving provider context isolation",
+  ),
+  commandWaitsForRoutine: definition(
+    "command-waits-for-routine",
+    "orders a command after an audience-blocked routine and before its successor",
+  ),
+  commandTriggerResult: definition(
+    "command-trigger-result",
+    "activates only when a trigger command permits it",
+  ),
   standingGuidanceInstruction: definition(
     "standing-guidance-instruction",
     "uses standing guidance to format and address an instruction reply",

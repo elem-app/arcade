@@ -157,6 +157,11 @@ describe("Host interruption ownership", () => {
                 first,
                 { ...first, briefIds: ["queued-old-instruction"] as const },
               ],
+              taskContextKeys: {
+                ...step.frontier.taskContextKeys,
+                "queued-old-instruction":
+                  step.frontier.taskContextKeys[taskId(first)]!,
+              },
             },
           };
         },

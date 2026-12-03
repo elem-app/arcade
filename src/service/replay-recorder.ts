@@ -4,6 +4,7 @@ import type {
   ArcRef,
   ArcTraversalSet,
   Dialog,
+  NodeRef,
   Runtime,
   TerminalBrief,
   TriggerBrief,
@@ -24,6 +25,7 @@ import type {
   TriggerReplayStep,
   TriggerReportStep,
 } from "../types/replay.js";
+import { nodeInfo, type NodeInfo } from "./document-runtime.js";
 import {
   recordActionOutput,
   recordActionSeed,
@@ -92,6 +94,14 @@ export class RecordingRuntime {
     this.#replayStore = replayStore;
     this.#arcRunId = arcRunId;
     this.#reactivationCount = opts.reactivationCount;
+  }
+
+  /** Read a node from the bound runtime without recording a replay step. */
+  nodeInfoForRef(ref: ArcRef | NodeRef): NodeInfo {
+    const node = this.#runtime.nodeForRef(ref);
+    if (!node)
+      throw new Error(`No Arc node for ref ${ref} in the recording runtime.`);
+    return nodeInfo(node);
   }
 
   /** Begin a trigger probe; buffers its start inputs and first brief. */

@@ -188,11 +188,16 @@ export class WorkerRegistry {
     ) {
       return workers.fastTrigger;
     }
+    return this.selectRole(task.role);
+  }
+
+  /** Select an ordinary worker for a host-issued role. */
+  selectRole(role: string): ResolvedWorker {
+    const workers = this.#resolved;
+    if (!workers) throw new Error("Worker hub has no resolved workers.");
     return (
-      workers.roles.get(task.role) ??
-      (this.#inProcessBackend.hasRole(task.role)
-        ? workers.inProcess
-        : undefined) ??
+      workers.roles.get(role) ??
+      (this.#inProcessBackend.hasRole(role) ? workers.inProcess : undefined) ??
       workers.default ??
       workers.fail
     );
@@ -259,7 +264,8 @@ export class WorkerRegistry {
     if (
       !worker ||
       typeof worker.run !== "function" ||
-      typeof worker.disposeRoutine !== "function"
+      typeof worker.disposeRoutine !== "function" ||
+      (worker.command !== undefined && typeof worker.command !== "function")
     ) {
       throw new Error(
         `Backend ${JSON.stringify(definition.slot.backend)} did not create a Worker.`,

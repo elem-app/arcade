@@ -9,6 +9,8 @@
  * is load-bearing. See `specs/testing.md`, "Harness and Imports".
  */
 
+import { taskSourceRef, workerContextKeyForOwner } from "../src/testing.js";
+
 import type { RoutineDescriptor, RoutineInput, Worker } from "../src/index.js";
 import type {
   ClaudeSdkQueryFn,
@@ -192,4 +194,20 @@ export async function callOpenAiTool(
     {},
   );
   return typeof result === "string" ? JSON.parse(result) : result;
+}
+
+/** Expected context identity for task fixtures supplied directly to workers. */
+export function expectedTaskContextKey(
+  task: Task,
+  reactivationCount: number,
+): string {
+  return workerContextKeyForOwner(
+    task.arcRunId,
+    reactivationCount,
+    task.kind === "semantic" && task.stage === "trigger"
+      ? { kind: "trigger", role: task.role, batchId: task.batchId }
+      : task.contextIsolation === "role"
+        ? { kind: "role", role: task.role }
+        : { kind: "node", role: task.role, sourceRef: taskSourceRef(task) },
+  );
 }

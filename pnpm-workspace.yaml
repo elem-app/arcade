@@ -1,7 +1,13 @@
 allowBuilds:
-  '@google/genai': false
-  esbuild: true
-  '@elem-app/arc@git+https://github.com/elem-app/arc.git': true
-  protobufjs: false
-  '@elem-app/arc@git+ssh://git@github.com/elem-app/arc.git': true
   '@elem-app/arc': true
+  esbuild: true
+  protobufjs: false
+  '@google/genai': false
+  '@elem-app/arc@git+ssh://git@github.com/elem-app/arc.git': true
+  '@elem-app/arc@git+https://github.com/elem-app/arc.git': true
+minimumReleaseAgeExclude:
+  - "@openai/agents-core@0.23.1"
+  - "@openai/agents-openai@0.23.1"
+  - "@openai/agents-realtime@0.23.1"
+  - "@openai/agents@0.23.1"
+  - openai@7.68.0

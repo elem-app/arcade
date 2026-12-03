@@ -104,6 +104,72 @@ describe("Inbound submission and messaging", () => {
       await workerHub.stop();
     }
   });
+
+  it("publishes each root's description on its Arc choice and successor", async () => {
+    const arcHost = await makeArcHost();
+    await arcHost.registerArc(
+      "choices",
+      parse(`"arc";
+      function Empty() {
+        this.description = "";
+        this.trigger = () => true;
+      }
+      function Described() {
+        this.description = "Review the changes.";
+        this.trigger = () => true;
+      }
+      function Plain() {
+        this.trigger = () => true;
+      }`),
+      { workspaceScope: "arc", bundle: {}, contextIsolation: "role" },
+    );
+    const { workerHub } = makeWorkerHub({ arcHost });
+    try {
+      const reader = lifecycleReader(
+        workerHub.submitInbound({
+          content: "choose",
+          metadata: { principal: ALICE_OWNER, activationPolicy: "choose" },
+        }),
+      );
+      const offers = new Map<
+        string,
+        Extract<InboundLifecycleEvent, { kind: "handshake-required" }>
+      >();
+      for (let i = 0; i < 3; i++) {
+        const event = await reader.next();
+        if (event.kind !== "handshake-required" || !event.arcRef)
+          throw new Error("Expected an Arc choice.");
+        expect(event.requirement.kind).toBe("arc-choice");
+        offers.set(event.arcRef, event);
+      }
+      const empty = offers.get(toArcRef("choices", "Empty"));
+      const described = offers.get(toArcRef("choices", "Described"));
+      const plain = offers.get(toArcRef("choices", "Plain"));
+      if (!empty || !described || !plain)
+        throw new Error("Expected an offer for each matching root.");
+      expect(empty).toHaveProperty("arcDescription", "");
+      expect(described).toHaveProperty("arcDescription", "Review the changes.");
+      expect(plain).not.toHaveProperty("arcDescription");
+
+      await workerHub.handshake(empty.handshakeId, {
+        arcChoice: { activate: true },
+      });
+      const workspace = await reader.next();
+      expect(workspace).toMatchObject({
+        kind: "handshake-required",
+        arcRef: empty.arcRef,
+        arcDescription: "",
+        requirement: { kind: "workspace" },
+      });
+      await expect(
+        workerHub.handshake(plain.handshakeId, { decline: true }),
+      ).resolves.toEqual({ status: "ok" });
+    } finally {
+      await workerHub.stop();
+      await arcHost.stop();
+    }
+  });
+
   it("gives a successor handshake a fresh deadline while its sibling expires independently", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const arcHost = await createTestArcHost({
@@ -2010,6 +2076,8 @@ function Scratchpad() {
 "arc";
 
 function Stock() {
+  this.displayName = "Stock research";
+  this.description = "Research the requested stock.";
   this.hostParams = {
     workerRole: "judge-runner",
   };
@@ -2051,6 +2119,13 @@ function Stock() {
     const gate = await reader.next();
     expect(gate.kind).toBe("handshake-required");
     if (gate.kind !== "handshake-required") return;
+    expect(gate).toMatchObject({
+      arcRef: toArcRef("stock-research", "Stock"),
+      arcDescription: "Research the requested stock.",
+      requirement: { kind: "workspace" },
+    });
+    expect(gate).not.toHaveProperty("description");
+    expect(gate).not.toHaveProperty("displayName");
     expect(gate.handshakeId).toEqual(expect.stringMatching(/^handshake:/));
     expect(worker).toHaveBeenCalledTimes(1);
 

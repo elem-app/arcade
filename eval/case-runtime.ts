@@ -114,17 +114,18 @@ export async function writeEvalEvidence(
   );
 }
 
-export function createEvalLogger(): ArcadeLogger {
+export function createEvalLogger(evidencePrefix = ""): ArcadeLogger {
   const records: ArcadeLogRecord[] = [];
-  const sink = createEvalLogSink(records);
+  const sink = createEvalLogSink(records, evidencePrefix);
   return createArcadeLogger("debug", "json", sink);
 }
 
 export function createEvalLogSink(
   records: ArcadeLogRecord[] = [],
+  evidencePrefix = "",
 ): ArcadeLogSink {
   registerEvalCleanup(async () => {
-    await writeEvalEvidence("arcade.jsonl", records, "jsonl");
+    await writeEvalEvidence(`${evidencePrefix}arcade.jsonl`, records, "jsonl");
   });
   return {
     write(record) {

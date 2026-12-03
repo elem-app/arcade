@@ -1,7 +1,9 @@
 import { parse } from "@elem-app/arc/parser";
+import { Runtime, toArcRef, toNodeRef } from "@elem-app/arc/runtime";
 import { describe, expect, it } from "vitest";
 import { createTestArcHost } from "./work-event-fixtures.js";
 
+import { RecordingRuntime } from "../src/service/replay-recorder.js";
 import {
   InMemoryArcHostStore,
   positionKey,
@@ -26,6 +28,35 @@ function summarize(steps: readonly ReplayStep[]): string[] {
 }
 
 describe("replay recording", () => {
+  it("reads root and nested node information from the recording runtime", () => {
+    const runtime = new Runtime()
+      .add(
+        "tools",
+        parse(`"arc";
+      function Review() {
+        this.description = "Review changes.";
+        $enter(Check);
+        function Check() { this.description = "Check the diff."; }
+      }`),
+      )
+      .init();
+    const recorder = new RecordingRuntime(runtime, undefined, "lookup", {
+      reactivationCount: 0,
+    });
+    expect(recorder.nodeInfoForRef(toArcRef("tools", "Review"))).toEqual({
+      name: "Review",
+      description: "Review changes.",
+    });
+    expect(
+      recorder.nodeInfoForRef(toNodeRef("tools", ["Review", "Check"])),
+    ).toEqual({
+      name: "Check",
+      description: "Check the diff.",
+    });
+    const missing = toNodeRef("tools", ["Review", "Absent"]);
+    expect(() => recorder.nodeInfoForRef(missing)).toThrow(missing);
+  });
+
   it("records a position-0 seed, action outputs from 1, and brief/report sharing a position", async () => {
     const { host, replay } = await makeReplayHost();
     await host.registerArc("greet", parse(GREET_SOURCE));

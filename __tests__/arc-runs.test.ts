@@ -765,16 +765,15 @@ function Stock() {
     const trig = expectSoleTrigger(begun);
 
     // The probe has not activated, so nothing is persisted under its id — the
-    // live trigger session is the only thing that can answer. It reports the
-    // probe's provisional workspace, since the registered arc workspace is not
-    // adopted until the fan-out mints the real run.
+    // live trigger session supplies the captured bundle. The host resolves the
+    // process directory used by trigger work before a real run adopts its workspace.
     await expect(
       store.getState(arcRunKey(trig.arcRunId)),
     ).resolves.toBeUndefined();
     await expect(
       arcHost.getRunWorkspaceContext(trig.arcRunId),
     ).resolves.toEqual({
-      workspacePath: join(artifactRoot, trig.arcRunId.replaceAll(":", "-")),
+      workspacePath: process.cwd(),
       workspaceBundle: { docs: "/srv/docs" },
       reactivationCount: 0,
     });
@@ -2291,6 +2290,7 @@ function Main() {
   it("offers a pinned deflected run when the latest Arc trigger no longer matches", async () => {
     const source = (word: string) => `"arc";
 function Main() {
+  this.description = "Watch for ${word}.";
   this.trigger = () => /${word}/.test(Dialog.lastUserMessage);
   $enter(Wait);
   function Wait() { this.guard = () => State.DEFLECTED; }
@@ -2311,10 +2311,28 @@ function Main() {
       { replace: true },
     );
 
-    const planned = await beginActivation(arcHost, oldDialog, {
-      principal: ALICE_OWNER,
+    const choice = expectSoleHandshake(
+      await arcHost.begin({
+        principal: ALICE_OWNER,
+        activationPolicy: "choose",
+        projectDialog: projectorFor(oldDialog),
+      }),
+    );
+    expect(choice).toMatchObject({
+      arcDescription: "Watch for old.",
+      requirement: { kind: "arc-choice" },
     });
-    const handshake = expectSoleHandshake(planned);
+    const selected = await arcHost.resolveHandshake(
+      choice.handshakeId,
+      { arcChoice: { activate: true } },
+      { projectDialog: projectorFor(oldDialog) },
+    );
+    assert(
+      selected.status === "ok" && selected.step.kind === "handshake",
+      "Expected run choice.",
+    );
+    const handshake = selected.step;
+    expect(handshake.arcDescription).toBe("Watch for old.");
     expect(handshake.requirement).toMatchObject({
       kind: "run-choice",
       freshAvailable: false,
@@ -2345,52 +2363,74 @@ function Main() {
     );
   });
 
-  it("offers fresh and pinned re-entry after a replacement when both triggers match", async () => {
-    const source = (revision: string) => `"arc";
+  it.each([
+    { policy: "all", description: "revision two" },
+    { policy: "choose", description: undefined },
+  ] as const)(
+    "offers fresh and pinned re-entry after a replacement when both triggers match under $policy",
+    async ({ policy, description }) => {
+      const source = (revision?: string) => `"arc";
 function Main() {
-  this.description = "${revision}";
+  ${revision === undefined ? "" : `this.description = ${JSON.stringify(revision)};`}
   this.trigger = () => /event/.test(Dialog.lastUserMessage);
   $enter(Wait);
   function Wait() { this.guard = () => State.DEFLECTED; }
 }`;
-    const store = new InMemoryArcHostStore();
-    const arcHost = await createTestArcHost({ store });
-    await arcHost.registerArc("both-match", parse(source("revision one")));
-    const dialog: Dialog = {
-      cursor: { user: 1, self: 0 },
-      lastTurns: [{ role: "user", message: "event" }],
-    };
-    const existing = await beginActivatedDriver(arcHost, dialog);
-    const originalSnapshot = existing.frontier.snapshotId;
-    await arcHost.registerArc(
-      "both-match",
-      parse(source("revision two")),
-      { workspaceScope: "run", bundle: {}, contextIsolation: "role" },
-      { replace: true },
-    );
+      const store = new InMemoryArcHostStore();
+      const arcHost = await createTestArcHost({ store });
+      await arcHost.registerArc("both-match", parse(source("revision one")));
+      const dialog: Dialog = {
+        cursor: { user: 1, self: 0 },
+        lastTurns: [{ role: "user", message: "event" }],
+      };
+      const existing = await beginActivatedDriver(arcHost, dialog);
+      const originalSnapshot = existing.frontier.snapshotId;
+      await arcHost.registerArc(
+        "both-match",
+        parse(source(description)),
+        { workspaceScope: "run", bundle: {}, contextIsolation: "role" },
+        { replace: true },
+      );
 
-    const handshake = expectSoleHandshake(
-      await beginActivation(arcHost, dialog, {
-        principal: ALICE_OWNER,
-      }),
-    );
-    expect(handshake.requirement).toMatchObject({
-      kind: "run-choice",
-      freshAvailable: true,
-      candidates: [expect.objectContaining({ arcRunId: existing.arcRunId })],
-    });
-    const reentered = await arcHost.resolveHandshake(
-      handshake.handshakeId,
-      { runChoice: { action: "join", arcRunId: existing.arcRunId } },
-      { projectDialog: projectorFor(dialog) },
-    );
-    assert(
-      reentered.status === "ok" && reentered.step.kind === "action",
-      "Expected resolution to return an action step.",
-    );
-    expect(reentered.step.arcRunId).toBe(existing.arcRunId);
-    expect(reentered.step.frontier.snapshotId).toBe(originalSnapshot);
-  });
+      let handshake = expectSoleHandshake(
+        await arcHost.begin({
+          principal: ALICE_OWNER,
+          activationPolicy: policy,
+          projectDialog: projectorFor(dialog),
+        }),
+      );
+      if (policy === "choose") {
+        expect(handshake.requirement.kind).toBe("arc-choice");
+        expect(handshake).not.toHaveProperty("arcDescription");
+        const accepted = await arcHost.resolveHandshake(
+          handshake.handshakeId,
+          { arcChoice: { activate: true } },
+          { projectDialog: projectorFor(dialog) },
+        );
+        assert(accepted.status === "ok" && accepted.step.kind === "handshake");
+        handshake = accepted.step;
+        expect(handshake).not.toHaveProperty("arcDescription");
+      } else {
+        expect(handshake.arcDescription).toBe(description);
+      }
+      expect(handshake.requirement).toMatchObject({
+        kind: "run-choice",
+        freshAvailable: true,
+        candidates: [expect.objectContaining({ arcRunId: existing.arcRunId })],
+      });
+      const reentered = await arcHost.resolveHandshake(
+        handshake.handshakeId,
+        { runChoice: { action: "join", arcRunId: existing.arcRunId } },
+        { projectDialog: projectorFor(dialog) },
+      );
+      assert(
+        reentered.status === "ok" && reentered.step.kind === "action",
+        "Expected resolution to return an action step.",
+      );
+      expect(reentered.step.arcRunId).toBe(existing.arcRunId);
+      expect(reentered.step.frontier.snapshotId).toBe(originalSnapshot);
+    },
+  );
 
   it("starts fresh from the replacement when its trigger matches and the pinned trigger does not", async () => {
     const source = (word: string) => `"arc";
@@ -3033,6 +3073,11 @@ function Main() {
               first,
               { ...first, briefIds: ["second-instruction"] as const },
             ],
+            taskContextKeys: {
+              ...step.frontier.taskContextKeys,
+              "second-instruction":
+                step.frontier.taskContextKeys[taskId(first)]!,
+            },
           },
         };
       }),

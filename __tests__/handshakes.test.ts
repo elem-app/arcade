@@ -1440,7 +1440,7 @@ function ChoiceB() {
     ).toMatchObject({ status: "joined", arcRunId: activeRunId });
   });
 
-  it("activates a single matching Arc directly under choose policy", async () => {
+  it("lets the client decline or activate a sole matching Arc under choose", async () => {
     const store = new InMemoryArcHostStore();
     const arcHost = await createTestArcHost({ store });
     await arcHost.registerArc("only", parse(GREET_SOURCE));
@@ -1448,18 +1448,52 @@ function ChoiceB() {
       "other",
       parse('"arc"; function Other() { this.trigger = () => false; }'),
     );
-    const step = expectSoleDriver(
-      await arcHost.begin({
-        principal: ALICE_OWNER,
-        activationPolicy: "choose",
-        projectDialog: projectorFor({
-          cursor: { user: 0, self: 0 },
-          lastTurns: [],
-        }),
-      }),
-    );
-    expect(step.frontier.arcRef).toBe(toArcRef("only", "Greet"));
-    expect(await collectArcRunStates(store)).toEqual([step.arcRunId]);
+    const arcRef = toArcRef("only", "Greet");
+    const projectDialog = projectorFor({
+      cursor: { user: 0, self: 0 },
+      lastTurns: [],
+    });
+    const request = {
+      principal: ALICE_OWNER,
+      activationPolicy: "choose" as const,
+      projectDialog,
+    };
+    try {
+      for (const activate of [false, true]) {
+        const steps = await arcHost.begin(request);
+        expect(steps).toHaveLength(1);
+        const choice = expectSoleHandshake(steps);
+        expect(choice).toMatchObject({
+          arcRef,
+          requirement: { kind: "arc-choice" },
+        });
+        expect(await collectArcRunStates(store)).toEqual([]);
+        const resolved = await arcHost.resolveHandshake(
+          choice.handshakeId,
+          { arcChoice: { activate } },
+          { projectDialog },
+        );
+        if (activate) {
+          expect(resolved).toMatchObject({
+            status: "ok",
+            step: {
+              kind: "action",
+              arcRunId: choice.arcRunId,
+              frontier: { arcRef },
+            },
+          });
+          expect(await collectArcRunStates(store)).toEqual([choice.arcRunId]);
+        } else {
+          expect(resolved).toMatchObject({
+            status: "ok",
+            step: { kind: "rejected", arcRef },
+          });
+          expect(await collectArcRunStates(store)).toEqual([]);
+        }
+      }
+    } finally {
+      await arcHost.stop();
+    }
   });
 
   it("declines an arc choice without disturbing its siblings", async () => {

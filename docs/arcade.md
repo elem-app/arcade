@@ -99,7 +99,7 @@ Observation schemas preserve complete struct and array values and use `anyOf` fo
 - **Role** — a symbolic agent identity arcs assign work to via `hostParams.workerRole`. Deployment configuration binds roles to worker slots.
 - **Backend** — a registered worker factory identified by an open-ended canonical name. The application supplies the implementation; worker-slot config selects that name and carries its implementation-specific JSON.
 - **Worker slot** — one complete default, role, or fast-trigger binding. Its location supplies its kind and role, and its backend creates a distinct worker instance for it.
-- **Worker** — a live slot instance that carries out role work by answering semantic questions and performing instructions.
+- **Worker** — a live slot instance that owns its harness and execution environment, carries out role work, and may execute commands for host modules.
 - **Task** — one unit of role work produced by the Arc host: an instruction batch or a semantic batch.
 - **Semantic** — two senses. Broadly, natural-language content, as in the runtime's `SemanticText`. In task-speak, the judgment/observation question kind, as opposed to instruction work; this narrow sense always appears in compounds (semantic task, semantic frontier).
 - **Routine** — one carrying-out of a task by a worker. Durable, reports an outcome.
@@ -181,7 +181,7 @@ A handshake is a staged question from Arcade to the connector client during trig
 
 - **Workspace handshake.** A packaged arc whose policy requires a workspace asks for an absolute path when none is registered and no joinable run exists for that principal. On acceptance, Arcade creates the run there and delivers the original message. The requirement can arise immediately or after semantic trigger resolution. Connector-discovered arcs reuse their registered workspace.
 - **Run-choice handshake.** The principal has active or matching deflected runs of the arc. The requirement lists eligible candidates and whether fresh activation is available. Selecting an active run attaches the originating client session without delivering the input or advancing the run; selecting a deflected run commits its trigger-produced re-entry and records the input. Fresh activation is offered only when the latest-document probe matched, and a workspace-bound fresh run still needs a path unless one is registered. Candidate workspace paths provide context; run identity is determined by owner and id.
-- **Arc-choice handshake.** Under the choose activation policy, an inbound matching several arcs stages one decision per match. The client selects which arcs to activate. Accepting a match may then require a run-choice or workspace handshake.
+- **Arc-choice handshake.** Under the `choose` activation policy, the client decides whether to activate each matching Arc, including a sole match. Accepting a match may then require a run-choice or workspace handshake.
 
 An accepted answer activates or joins a run, stages a follow-up handshake, or rejects the branch. Any pending handshake can be declined with `{ decline: true }`, which rejects its activation without changing candidate runs. Connectors decide when to proceed or decline under their own policy. Invalid answers leave the handshake pending; the connector logs the host diagnostic and renders retry guidance from the requirement.
 

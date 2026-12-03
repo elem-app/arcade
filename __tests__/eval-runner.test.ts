@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -11,7 +11,11 @@ import "../eval/cases/index.js";
 
 import { expect as evalExpect } from "../eval/assertions.js";
 import { listEvalCases } from "../eval/case-registry.js";
-import { runManagedEvalCase, writeEvalEvidence } from "../eval/case-runtime.js";
+import {
+  createEvalLogger,
+  runManagedEvalCase,
+  writeEvalEvidence,
+} from "../eval/case-runtime.js";
 import { parseEvalInvocation } from "../eval/config.js";
 import { evalSummaryFailed, runEvalPlan } from "../eval/harness.js";
 import { planEvalExecutions } from "../eval/planning.js";
@@ -178,6 +182,21 @@ console.log(JSON.stringify(summary));
   it("registers unique case ids and disjoint smoke/extended plans", () => {
     const cases = listEvalCases();
     expect(new Set(cases.map((item) => item.id)).size).toBe(cases.length);
+    for (const id of [
+      "command-action-result",
+      "command-between-routines",
+      "command-waits-for-routine",
+      "command-trigger-result",
+    ]) {
+      const definition = cases.find((item) => item.id === id)!;
+      expect(Object.keys(definition.executions).sort()).toEqual([
+        "claude-sdk",
+        "openai-sdk",
+      ]);
+      expect(definition.profile).toBe(
+        id === "command-action-result" ? "smoke" : "extended",
+      );
+    }
     for (const id of [
       "struct-trigger-observation",
       "struct-array-trigger-observation",
@@ -376,7 +395,14 @@ console.log(JSON.stringify(summary));
 
   it("retains a successful fixture when keep is selected", async () => {
     const output = await tempOutput();
-    const cases = [fakeCase("kept-case", "claude-sdk", async () => {})];
+    const cases = [
+      fakeCase("kept-case", "claude-sdk", (context) =>
+        runManagedEvalCase(context, async () => {
+          createEvalLogger("role-").info("role-scenario");
+          createEvalLogger("node-").info("node-scenario");
+        }),
+      ),
+    ];
     const invocationValue = invocation({
       output,
       targets: ["claude-sdk"],
@@ -390,6 +416,13 @@ console.log(JSON.stringify(summary));
     expect(summary.results[0]?.status).toBe("passed");
     expect(summary.results[0]?.evidencePath).toBeDefined();
     await access(summary.results[0]!.evidencePath!);
+    const evidence = dirname(summary.results[0]!.evidencePath!);
+    expect(
+      await readFile(join(evidence, "role-arcade.jsonl"), "utf8"),
+    ).toContain("role-scenario");
+    expect(
+      await readFile(join(evidence, "node-arcade.jsonl"), "utf8"),
+    ).toContain("node-scenario");
   });
 
   it("isolates target preflight failure and continues another target", async () => {

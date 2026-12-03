@@ -96,6 +96,7 @@ import {
   type PrepareContinuity,
   type ResolveOpenAiContinuityIdentity,
 } from "./continuity.js";
+import { LocalWorkerExecution } from "./local-worker-execution.js";
 import {
   answersForQuestionForm,
   ASK_AUDIENCE_TOOL_NAME,
@@ -389,6 +390,7 @@ function buildOpenAiSdkTools(
         'Deliver content to an audience named by the current instruction. The call returns {"ok":true} immediately and does not return an audience answer.',
       parameters: openAiToolParametersFromSchema(EmitOutboundInputSchema),
       strict: false,
+      errorFunction: openAiToolError,
       async execute(raw) {
         return runTool<unknown>(
           {
@@ -444,6 +446,7 @@ function buildOpenAiSdkTools(
         'Collect freeform input from the originator or an authorized named audience. The call waits for the audience and returns {"answer":"..."}. The optional question adds a discussion prompt; omit it when audience-visible context already establishes what response is awaited. The prompt need not be phrased as a question.',
       parameters: openAiToolParametersFromSchema(DiscussInputSchema),
       strict: false,
+      errorFunction: openAiToolError,
       async execute(raw) {
         return runTool(
           {
@@ -453,15 +456,16 @@ function buildOpenAiSdkTools(
             toolName: DISCUSS_TOOL_NAME,
             run: async (toolCallId) => {
               let parsed: ReturnType<typeof parseDiscussInput>;
+              let targetAudience: string;
               try {
                 parsed = parseDiscussInput(raw);
+                targetAudience = normalizeQuestionAudience(
+                  parsed.audience,
+                  questionAudienceReferences,
+                );
               } catch (error) {
                 throw invalidToolInputError("discuss input", error);
               }
-              const targetAudience = normalizeQuestionAudience(
-                parsed.audience,
-                questionAudienceReferences,
-              );
               const answer = await emitWorkerQuestion(
                 effects.emit,
                 toolCallId,
@@ -488,6 +492,7 @@ function buildOpenAiSdkTools(
         'Collect structured input from the originator or an authorized named audience using questions with predefined choices. The call waits for the audience, validates the response, and returns {"answers":{...}}.',
       parameters: openAiToolParametersFromSchema(AskAudienceInputSchema),
       strict: false,
+      errorFunction: openAiToolError,
       async execute(raw) {
         return runTool(
           {
@@ -497,15 +502,16 @@ function buildOpenAiSdkTools(
             toolName: ASK_AUDIENCE_TOOL_NAME,
             run: async (toolCallId) => {
               let parsed: ReturnType<typeof parseAskAudienceInput>;
+              let targetAudience: string;
               try {
                 parsed = parseAskAudienceInput(raw);
+                targetAudience = normalizeQuestionAudience(
+                  parsed.audience,
+                  questionAudienceReferences,
+                );
               } catch (error) {
                 throw invalidToolInputError("ask_audience input", error);
               }
-              const targetAudience = normalizeQuestionAudience(
-                parsed.audience,
-                questionAudienceReferences,
-              );
               const answer = await emitWorkerQuestion(
                 effects.emit,
                 toolCallId,
@@ -585,6 +591,13 @@ function buildOpenAiSdkTools(
       }),
     ),
   ];
+}
+
+/** Return Arcade's managed-tool feedback so the agent can correct its call. */
+function openAiToolError(_context: unknown, error: unknown): string {
+  return error instanceof ToolFailure
+    ? error.message
+    : "An error occurred while running the tool.";
 }
 
 /** Derive the SDK declaration from Arcade's canonical runtime schema. */
@@ -752,6 +765,9 @@ export function createOpenAiSdkBackendForTesting(
         },
         prepare,
       );
+      const commands = new LocalWorkerExecution({
+        cwd: config.cwd ?? options.cwd,
+      });
       return {
         async run(input) {
           try {
@@ -762,8 +778,19 @@ export function createOpenAiSdkBackendForTesting(
             throw error;
           }
         },
+        command: (input) => commands.command(input),
         disposeRoutine: (input) => worker.disposeRoutine(input),
-        stop: () => worker.stop(),
+        stop: async () => {
+          const results = await Promise.allSettled([
+            commands.stop(),
+            worker.stop(),
+          ]);
+          const errors = results.flatMap((result) =>
+            result.status === "rejected" ? [result.reason] : [],
+          );
+          if (errors.length)
+            throw new AggregateError(errors, "Worker cleanup failed.");
+        },
       };
     },
   });

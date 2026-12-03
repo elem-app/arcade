@@ -187,6 +187,7 @@ export type InboundLifecycleEvent =
       /** Absolute ISO deadline for this decision. */
       expiresAt: string;
       arcRef?: ArcRef;
+      arcDescription?: string;
       requirement: ActivationRequirement;
     }
   | {

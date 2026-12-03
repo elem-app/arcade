@@ -70,6 +70,7 @@ type HostModule = {
       call: HostCall;
       effects: readonly HostModuleEffect[];
       context: HostModuleContext;
+      worker: { role: string; contextKey: string };
     }[],
     options: {
       /** Current action run or volatile trigger probe whose execution owns this batch. */
@@ -86,6 +87,39 @@ The host validates concrete arguments before submission. Operation names are uns
 `options.arcRunId` identifies the current execution for effect delivery: an action run or a volatile trigger probe. `options.signal` identifies its process-local lifetime. Each effect uses that identity and signal together with its call's `hostCallId`. `context` describes the authored interaction: trigger calls have neither an action-run ID nor a selected Arc, while action calls carry both. A trigger probe's delivery identity does not imply that an action run exists.
 
 The host validates occurrence identity when admitting an outcome. Duplicate or temporarily inapplicable resolutions preserve the frontier and add no input. The hub retains deferred effects while allowing other work to advance; an abandoned occurrence cannot resolve a subsequent call.
+
+## Worker-supported host calls
+
+A module can await `hub.dispatchModuleWork(options.arcRunId, work, options.signal)` inside or after `submit`. Each submission supplies `worker.role` and `worker.contextKey`, calculated by the arc host from the source's effective ownership. Forward these values with the call's `hostCallId`; the hub validates the live occurrence, selects the role worker and supplies its pinned workspace context. The original submission signal identifies the execution lifetime.
+
+```ts
+const { call, worker } = submissions[0];
+const result = await hub.dispatchModuleWork(
+  options.arcRunId,
+  {
+    ...worker,
+    hostCallId: call.hostCallId,
+    executable: "git",
+    args: ["rev-parse", "HEAD"],
+  },
+  options.signal,
+);
+if (result.exitCode !== 0) throw new Error("Unable to read revision.");
+hub.enqueueModuleEffect(
+  options.arcRunId,
+  {
+    hostCallId: call.hostCallId,
+    hostCallOutcome: { kind: "resolution", value: result.stdout.trim() },
+  },
+  options.signal,
+);
+```
+
+The command result returns directly to the module. The separate effect advances Arc through its normal progression queue. Commands share a worker/run/context serializer with agent routines: a long routine delays a command in the same context, and cancellation retains exclusion until backend cleanup settles. Different contexts remain concurrent, including when they share a workspace.
+
+Registered module code executes under the selected backend's native process authority. Module authors validate Arc arguments before constructing commands. The general Claude and OpenAI workers support commands on Unix, using their effective cwd and inherited environment; execution does not start a model turn or use model-tool permission callbacks. Other workers may omit the capability, including the current external Circular transport, in which case dispatch rejects. Environment preparation and deployment restrictions belong to the backend. Workspace secret-store loading is not provided by this API.
+
+Arguments are passed directly without an implicit shell. Optional `stdin` is UTF-8 text; `stdout` and `stderr` are buffered strings. The local implementation limits combined output to 1 MiB and execution to 60 seconds after queue admission. Cancellation rejects the module's wait promptly while backend cleanup retains the context. Limit or I/O failure rejects after process cleanup; a normal nonzero exit returns a result. Inputs and outputs are not automatically published in history or WorkEvents. The module chooses the data it exposes through acknowledgments and effects.
 
 ## Publishing activity
 

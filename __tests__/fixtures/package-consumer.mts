@@ -247,3 +247,14 @@ function checkProviderOptions() {
     credentialScope: "scope",
   } satisfies ContinuityIdentity;
 }
+
+// Host modules and custom backends share the public command contracts.
+export function commandContract(
+  hub: Arcade["workerHub"],
+  run: string,
+  work: api.HostModuleWork,
+  signal: AbortSignal,
+): Promise<api.CommandResult> {
+  return hub.dispatchModuleWork(run, work, signal);
+}
+export type CommandBoundary = api.CommandInput;

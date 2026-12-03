@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fromJSONSchema } from "zod/v4";
 import { createContinuityPreparation } from "../src/backends/continuity.js";
+import { expectedTaskContextKey } from "./backend-helpers.js";
 
 import { Agent, Runner, type Model } from "@openai/agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +14,6 @@ import {
   OpenAiSdkWorker,
   noopRoutineEffects,
   probeRetention,
-  workerContextKey,
   type InstructionTask,
   type OpenAiRunState,
   type OpenAiSdkRunFn,
@@ -866,7 +866,7 @@ describe("OpenAiSdkWorker", () => {
       backend,
       routine(first, {
         id: "routine-node-first",
-        contextKey: workerContextKey(first, 0),
+        contextKey: expectedTaskContextKey(first, 0),
       }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
@@ -876,7 +876,7 @@ describe("OpenAiSdkWorker", () => {
       backend,
       routine(sibling, {
         id: "routine-node-sibling",
-        contextKey: workerContextKey(sibling, 0),
+        contextKey: expectedTaskContextKey(sibling, 0),
       }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
@@ -886,7 +886,7 @@ describe("OpenAiSdkWorker", () => {
       backend,
       routine(returning, {
         id: "routine-node-returning",
-        contextKey: workerContextKey(returning, 0),
+        contextKey: expectedTaskContextKey(returning, 0),
       }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
@@ -1184,14 +1184,14 @@ describe("OpenAiSdkWorker", () => {
 
     await runBackend(
       backend,
-      routine(task, { contextKey: workerContextKey(task, 0) }),
+      routine(task, { contextKey: expectedTaskContextKey(task, 0) }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
       noopDiagnostics,
     );
     await runBackend(
       backend,
-      routine(task, { contextKey: workerContextKey(task, 1) }),
+      routine(task, { contextKey: expectedTaskContextKey(task, 1) }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
       noopDiagnostics,
@@ -2194,7 +2194,7 @@ describe("OpenAI SDK worker adapter continuity", () => {
       ),
     ).rejects.toBe(failure);
     await expect(
-      host.state.get(task.arcRunId, workerContextKey(task, 0)),
+      host.state.get(task.arcRunId, expectedTaskContextKey(task, 0)),
     ).resolves.toMatchObject({
       schema: 1,
       responseId: "response-before-exception",
@@ -2266,7 +2266,7 @@ async function runOpenAiWorker(
       id: routineId,
       arcRunId: task.arcRunId,
       role: task.role,
-      contextKey: workerContextKey(task, 0),
+      contextKey: expectedTaskContextKey(task, 0),
       task,
     },
     context: context(),

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createContinuityPreparation } from "../src/backends/continuity.js";
+import { expectedTaskContextKey } from "./backend-helpers.js";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -13,7 +14,6 @@ import {
   ClaudeSdkWorker,
   noopRoutineEffects,
   probeRetention,
-  workerContextKey,
   type ClaudeSdkQueryFn,
   type ClaudeSdkStartupFn,
   type InstructionTask,
@@ -2475,7 +2475,7 @@ describe("ClaudeSdkWorker", () => {
       backend,
       routine(first, {
         id: "routine-node-first",
-        contextKey: workerContextKey(first, 0),
+        contextKey: expectedTaskContextKey(first, 0),
       }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
@@ -2485,7 +2485,7 @@ describe("ClaudeSdkWorker", () => {
       backend,
       routine(sibling, {
         id: "routine-node-sibling",
-        contextKey: workerContextKey(sibling, 0),
+        contextKey: expectedTaskContextKey(sibling, 0),
       }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
@@ -2495,7 +2495,7 @@ describe("ClaudeSdkWorker", () => {
       backend,
       routine(returning, {
         id: "routine-node-returning",
-        contextKey: workerContextKey(returning, 0),
+        contextKey: expectedTaskContextKey(returning, 0),
       }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
@@ -2532,7 +2532,7 @@ describe("ClaudeSdkWorker", () => {
       },
       host,
     );
-    await host.state.put(task.arcRunId, workerContextKey(task, 0), {
+    await host.state.put(task.arcRunId, expectedTaskContextKey(task, 0), {
       schema: 1,
       sessionId: "session-prev",
       cwd: workspace,
@@ -2543,7 +2543,7 @@ describe("ClaudeSdkWorker", () => {
     // must not re-render the dialog the server session already holds.
     await runBackend(
       backend,
-      routine(task, { contextKey: workerContextKey(task, 0) }),
+      routine(task, { contextKey: expectedTaskContextKey(task, 0) }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
       noopDiagnostics,
@@ -2574,7 +2574,7 @@ describe("ClaudeSdkWorker", () => {
       },
       host,
     );
-    await host.state.put(task.arcRunId, workerContextKey(task, 0), {
+    await host.state.put(task.arcRunId, expectedTaskContextKey(task, 0), {
       schema: 1,
       sessionId: "session-before-reentry",
       cwd: workspace,
@@ -2583,7 +2583,7 @@ describe("ClaudeSdkWorker", () => {
 
     await runBackend(
       backend,
-      routine(task, { contextKey: workerContextKey(task, 1) }),
+      routine(task, { contextKey: expectedTaskContextKey(task, 1) }),
       context({ workspacePath: workspace }),
       noopRoutineEffects(),
       noopDiagnostics,
@@ -3555,7 +3555,7 @@ describe("Claude SDK worker adapter continuity", () => {
   it("loads matching Claude continuity once inside a fresh invocation", async () => {
     const task = await firstTask();
     const host = continuityHost();
-    const key = workerContextKey(task, 0);
+    const key = expectedTaskContextKey(task, 0);
     await host.state.put(task.arcRunId, key, {
       schema: 1,
       sessionId: "session-prior",
@@ -3600,7 +3600,7 @@ describe("Claude SDK worker adapter continuity", () => {
 
     const stored = await host.state.get(
       task.arcRunId,
-      workerContextKey(task, 0),
+      expectedTaskContextKey(task, 0),
     );
     expect(stored).toMatchObject({
       schema: 1,
@@ -3632,7 +3632,7 @@ describe("Claude SDK worker adapter continuity", () => {
       code: "provider-rejected",
     });
     await expect(
-      host.state.get(task.arcRunId, workerContextKey(task, 0)),
+      host.state.get(task.arcRunId, expectedTaskContextKey(task, 0)),
     ).resolves.toMatchObject({
       schema: 1,
       sessionId: "session-before-failure",
@@ -3792,7 +3792,7 @@ async function runClaudeWorker(
       id: routineId,
       arcRunId: task.arcRunId,
       role: task.role,
-      contextKey: workerContextKey(task, 0),
+      contextKey: expectedTaskContextKey(task, 0),
       task,
     },
     context: context(),
@@ -4068,7 +4068,7 @@ describe("Claude invocation continuity boundary", () => {
       kind: "role",
       role: task.role,
     });
-    const contextKey = workerContextKey(task, 0);
+    const contextKey = expectedTaskContextKey(task, 0);
     let completed = false;
     const pending = worker
       .run({

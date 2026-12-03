@@ -72,6 +72,7 @@ import {
   type PrepareContinuity,
   type ResolveClaudeContinuityIdentity,
 } from "./continuity.js";
+import { LocalWorkerExecution } from "./local-worker-execution.js";
 import {
   answersForQuestionForm,
   appendManagedWorkerToolDiagnostic,
@@ -853,6 +854,9 @@ export function createClaudeSdkBackendForTesting(
         },
         prepare,
       );
+      const commands = new LocalWorkerExecution({
+        cwd: config.cwd ?? options.cwd,
+      });
       return {
         async run(input) {
           try {
@@ -863,8 +867,19 @@ export function createClaudeSdkBackendForTesting(
             throw error;
           }
         },
+        command: (input) => commands.command(input),
         disposeRoutine: (input) => worker.disposeRoutine(input),
-        stop: () => worker.stop(),
+        stop: async () => {
+          const results = await Promise.allSettled([
+            commands.stop(),
+            worker.stop(),
+          ]);
+          const errors = results.flatMap((result) =>
+            result.status === "rejected" ? [result.reason] : [],
+          );
+          if (errors.length)
+            throw new AggregateError(errors, "Worker cleanup failed.");
+        },
       };
     },
   });

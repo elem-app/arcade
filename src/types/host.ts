@@ -175,6 +175,8 @@ export type RunFrontier = {
   };
   /** All parsed tasks returned for this frontier. */
   tasks: readonly Task[];
+  /** Host-calculated context keys, indexed by taskId(task). */
+  taskContextKeys: Readonly<Record<string, string>>;
   /** Uncaught interruption the frontier rests on, when one ended the lap. */
   interruption?: { id: string; reason: string };
   /** Position changes acknowledged while settling to this frontier. */
@@ -182,13 +184,11 @@ export type RunFrontier = {
 };
 
 /**
- * Which matchable arcs an inbound activates when the trigger matches several.
+ * How an inbound selects matching Arcs for activation.
  *
- * - `first`: activate one (the first match) — the pre-fan-out default, so
- *   existing single-activation callers are unchanged.
- * - `all`: activate every matchable arc concurrently (autopivot).
- * - `choose`: when >1 arc matches, stage a host-level arc-choice handshake so
- *   the client selects the subset to activate.
+ * - `first`: select the first match in probe order (the arc host default).
+ * - `all`: select every match.
+ * - `choose`: stage one arc-choice handshake per match, including a sole match.
  */
 export type ActivationPolicy = "first" | "all" | "choose";
 
@@ -313,6 +313,7 @@ export type ArcHostStep =
       arcRunId: ArcRunId;
       handshakeId: string;
       arcRef: ArcRef;
+      arcDescription?: string;
       requirement: ActivationRequirement;
     }
   | { kind: "rejected"; arcRef: ArcRef; reason: string };

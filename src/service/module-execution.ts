@@ -19,6 +19,14 @@ import {
 } from "../types/host-module.js";
 import { captureCalls } from "./host-call-recording.js";
 
+/** Pinned environment and identity for one live admitted host call. */
+export type ModuleWorkContext = {
+  role: string;
+  contextKey: string;
+  workspacePath: string;
+  workspaceBundle: Readonly<Record<string, string>>;
+};
+
 /** Public call facts staged with the acknowledgment commit. */
 export type HostCallPublication = Pick<
   HostCall,
@@ -36,6 +44,7 @@ export class ModuleExecution {
   readonly #submitted = new Set<string>();
   readonly #published = new Set<string>();
   #cleanup?: Promise<void>;
+  readonly #workContexts = new Map<string, ModuleWorkContext>();
 
   constructor(
     readonly arcRunId: ArcRunId,
@@ -56,6 +65,26 @@ export class ModuleExecution {
   /** Close admission synchronously before waiting for host serialization. */
   abort(): void {
     this.controller.abort();
+    this.#workContexts.clear();
+  }
+
+  /** Resolve a live call using its exact execution lifetime and issued route. */
+  workContext(
+    hostCallId: string,
+    role: string,
+    contextKey: string,
+    signal: AbortSignal,
+  ): ModuleWorkContext {
+    this.assertOpen();
+    const context = this.#workContexts.get(hostCallId);
+    if (
+      signal !== this.controller.signal ||
+      !context ||
+      context.role !== role ||
+      context.contextKey !== contextKey
+    )
+      throw new Error("Invalid module work ownership.");
+    return structuredClone(context);
   }
 
   release(): Promise<void> {
@@ -81,6 +110,7 @@ export class ModuleExecution {
     context: HostModuleContext,
     traversals: ArcTraversalSet,
     commit: (publications?: readonly HostCallPublication[]) => Promise<void>,
+    prepareWork: (call: HostCall) => Promise<ModuleWorkContext>,
     waitForModule?: WaitForModuleAcknowledgments,
   ): Promise<ActionPoisonReason | undefined> {
     this.assertOpen();
@@ -120,11 +150,29 @@ export class ModuleExecution {
       batches.set(module, batch);
     }
     if (!batches.size) return;
+    const prepared = new Map<string, ModuleWorkContext>();
+    for (const batch of batches.values()) {
+      for (const record of batch) {
+        const id = record.call.hostCallId;
+        prepared.set(
+          id,
+          this.#workContexts.get(id) ?? (await prepareWork(record.call)),
+        );
+        this.assertOpen();
+      }
+    }
     await commit();
+    this.assertOpen();
+    for (const [id, context] of prepared)
+      this.#workContexts.set(id, structuredClone(context));
     for (const [module, batch] of batches) {
       this.assertOpen();
       this.#participatingModules.add(module);
       const submissions = batch.map((record) => ({
+        worker: {
+          role: prepared.get(record.call.hostCallId)!.role,
+          contextKey: prepared.get(record.call.hostCallId)!.contextKey,
+        },
         call: structuredClone(record.call),
         effects: structuredClone(record.effects),
         context:

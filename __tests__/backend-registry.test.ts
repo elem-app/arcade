@@ -1,5 +1,6 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { expectedTaskContextKey } from "./backend-helpers.js";
 import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
 
 import { describe, expect, it, vi } from "vitest";
@@ -17,7 +18,6 @@ import {
 import {
   FileRoutineDiagnosticsStore,
   InMemoryHistoryStore,
-  workerContextKey,
   WorkerHubService,
   type ArcHostService,
 } from "../src/testing.js";
@@ -559,7 +559,10 @@ describe("backend registry", () => {
     );
     expect(run).toHaveBeenCalledOnce();
     expect(run.mock.calls[0]![0]).toMatchObject({
-      routine: { arcRunId, contextKey: workerContextKey(routine.task, 0) },
+      routine: {
+        arcRunId,
+        contextKey: expectedTaskContextKey(routine.task, 0),
+      },
       context: {
         workspacePath: (await arcHost.getRunWorkspaceContext(arcRunId))
           .workspacePath,

@@ -33,6 +33,17 @@ export type HostModuleEffect = {
     | { kind: "failure"; reason: string };
 };
 
+/** Process work issued by a registered host module for its admitted call. */
+export type HostModuleWork = {
+  hostCallId: string;
+  role: string;
+  contextKey: string;
+  executable: string;
+  args?: readonly string[];
+  /** UTF-8 input; the input stream closes after writing. */
+  stdin?: string;
+};
+
 /** Module-facing host call occurrence. */
 export type HostCall = {
   hostCallId: string;
@@ -62,6 +73,8 @@ export type HostModule = {
       call: HostCall;
       effects: readonly HostModuleEffect[];
       context: HostModuleContext;
+      /** Host-issued worker selection and context identity for this occurrence. */
+      worker: { role: string; contextKey: string };
     }[],
     options: {
       /** Current action run or volatile trigger probe whose execution owns this batch. */
@@ -207,4 +220,25 @@ export function assertHostModuleState(
         );
     }
   }
+}
+
+/** Validate module work without including payloads in errors. */
+export function assertHostModuleWork(
+  value: unknown,
+): asserts value is HostModuleWork {
+  const work = value as HostModuleWork | undefined;
+  const text = (v: unknown): v is string =>
+    typeof v === "string" && v.length > 0 && !v.includes("\0");
+  if (
+    !work ||
+    !text(work.hostCallId) ||
+    !text(work.role) ||
+    !text(work.contextKey) ||
+    !text(work.executable) ||
+    (work.args !== undefined &&
+      (!Array.isArray(work.args) ||
+        work.args.some((v) => typeof v !== "string" || v.includes("\0")))) ||
+    (work.stdin !== undefined && typeof work.stdin !== "string")
+  )
+    throw new TypeError("Invalid host module work.");
 }

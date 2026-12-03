@@ -1,6 +1,7 @@
 import type { ZodType } from "zod";
 
 import type { ArcadeLogger } from "../logging.js";
+import type { CommandInput, CommandResult } from "./command.js";
 import type { ArcRunId } from "./core.js";
 import type { JsonValue } from "./json.js";
 import type { RoutineInput, RoutineReport } from "./routine.js";
@@ -64,6 +65,8 @@ export interface WorkerHost {
  */
 export interface Worker {
   run(input: RoutineInput): Promise<RoutineReport>;
+  /** Execute trusted module work; reject unsupported policy and settle after cleanup. */
+  command?(input: CommandInput): Promise<CommandResult>;
   /**
    * Idempotently release this routine's ownership after its invocation settles.
    * Backends may retain reusable resources in bounded idle caches, detached

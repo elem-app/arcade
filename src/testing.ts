@@ -157,8 +157,7 @@ export { renderInstructionTaskText } from "./service/task-renderer.js";
 export {
   semanticTaskSourceRef,
   taskSourceRef,
-  workerContextKey,
-  workerContextOwner,
+  workerContextKeyForOwner,
 } from "./service/worker-context.js";
 export type { Connector } from "./types/connector.js";
 
@@ -271,6 +270,7 @@ export type {
   HostCallRecord,
   HostModuleEffect,
   HostModuleState,
+  HostModuleWork,
 } from "./types/host-module.js";
 
 export { probeRetention } from "./utils/retention-probe.js";
@@ -280,3 +280,5 @@ export type {
   ServiceRetention,
   WorkerHubRetention,
 } from "./utils/retention-registry.js";
+
+export type { CommandInput, CommandResult } from "./types/command.js";

@@ -72,6 +72,7 @@ import type {
   RunChoiceCandidate,
 } from "../types/handshake.js";
 import type {
+  HostCall,
   HostModule,
   HostModuleEffect,
   HostModuleState,
@@ -113,7 +114,7 @@ import {
   type RegeneratedReplay,
   type TriggerReplayStep,
 } from "../types/replay.js";
-import type { RoutineReport } from "../types/routine.js";
+import type { RoutineContext, RoutineReport } from "../types/routine.js";
 import type {
   ContextIsolation,
   InstructionIssue,
@@ -122,6 +123,7 @@ import type {
   SemanticTask,
   TaskDisposition,
 } from "../types/task.js";
+import { taskId } from "../types/task.js";
 import { KeyedSerializer } from "../utils/keyed-serializer.js";
 import {
   readRetention,
@@ -130,11 +132,16 @@ import {
   type HandshakeStoreRetention,
   type KeyedSerializerRetention,
 } from "../utils/retention-registry.js";
-import { createDocumentRuntime } from "./document-runtime.js";
+import {
+  createDocumentRuntime,
+  nodeInfo,
+  type NodeInfo,
+} from "./document-runtime.js";
 import { HandshakeStore } from "./handshake.js";
 import { audienceDeclaration } from "./host-module-declarations.js";
 import {
   ModuleExecution,
+  type ModuleWorkContext,
   type WaitForModuleAcknowledgments,
 } from "./module-execution.js";
 import {
@@ -158,7 +165,11 @@ import {
   observationResultSchema,
 } from "./semantic-schema.js";
 import type { WorkEventService } from "./work-events.js";
-import { semanticTaskSourceRef } from "./worker-context.js";
+import {
+  semanticTaskSourceRef,
+  taskSourceRef,
+  workerContextKeyForOwner,
+} from "./worker-context.js";
 
 const DEFAULT_ARC_MANIFEST: ArcManifest = {
   workspaceScope: "run",
@@ -185,10 +196,7 @@ export type ArcRegistrationInput =
       replace?: never;
     };
 
-/**
- * Arc node metadata.
- */
-export type NodeInfo = { name: string; description?: string };
+export type { NodeInfo } from "./document-runtime.js";
 
 type RegisteredArc = {
   availability: { available: boolean };
@@ -1416,10 +1424,7 @@ export class ArcHostService {
           : `Arc run ${arcRunId} snapshot has no node for source ref ${ref}.`,
       );
     }
-    return {
-      name: node.identifier,
-      description: node.description,
-    };
+    return nodeInfo(node);
   }
 
   /**
@@ -1453,6 +1458,84 @@ export class ArcHostService {
       : preparation;
   }
 
+  /** Validate a module's issued route and return its pinned execution environment. */
+  getModuleWorkContext(
+    arcRunId: ArcRunId,
+    hostCallId: string,
+    role: string,
+    contextKey: string,
+    signal: AbortSignal,
+  ): ModuleWorkContext {
+    const execution = this.#moduleExecutions.get(arcRunId);
+    if (!execution) throw new Error("Module execution is no longer live.");
+    return execution.workContext(hostCallId, role, contextKey, signal);
+  }
+
+  #assertModuleExecution(arcRunId: ArcRunId, execution: ModuleExecution): void {
+    if (this.#moduleExecutions.get(arcRunId) !== execution)
+      throw new Error("Module execution was replaced.");
+    execution.assertOpen();
+  }
+
+  async #prepareActionModuleWork(
+    arcRunId: ArcRunId,
+    execution: ModuleExecution,
+    state: ArcRunRuntimeState,
+  ): Promise<(call: HostCall) => Promise<ModuleWorkContext>> {
+    const environment = await this.#actionWorkspaceContext(state);
+    const runtime = await this.#runtimeForSnapshot(state.snapshotId);
+    this.#assertModuleExecution(arcRunId, execution);
+    return async (call) => {
+      const role = roleFromHostParams(call.hostParams);
+      const isolation = this.#effectiveContextIsolation(
+        state,
+        runtime,
+        call.sourceRef,
+      );
+      this.#assertModuleExecution(arcRunId, execution);
+      return {
+        ...environment,
+        role,
+        contextKey: this.#actionContextKey(
+          arcRunId,
+          state,
+          role,
+          call.sourceRef,
+          isolation,
+        ),
+      };
+    };
+  }
+
+  #actionContextKey(
+    arcRunId: ArcRunId,
+    state: ArcRunRuntimeState,
+    role: string,
+    sourceRef: NodeRef,
+    isolation: ContextIsolation,
+  ): string {
+    return workerContextKeyForOwner(
+      arcRunId,
+      state.reactivationCount,
+      isolation === "role"
+        ? { kind: "role", role }
+        : { kind: "node", role, sourceRef },
+    );
+  }
+
+  async #actionWorkspaceContext(
+    state: ArcRunRuntimeState,
+  ): Promise<RoutineContext> {
+    const { manifest } = await this.#sourceRecordForSnapshot(
+      state.snapshotId,
+      state.arcRef,
+    );
+    return {
+      workspacePath: state.workspacePath,
+      workspaceBundle: { ...manifest.bundle },
+    };
+  }
+
   async getRunWorkspaceContext(arcRunId: ArcRunId): Promise<{
     workspacePath: string;
     workspaceBundle: Record<string, string>;
@@ -1461,29 +1544,20 @@ export class ArcHostService {
     const action = this.#liveAction(arcRunId);
     const live = this.#liveSessions.get(arcRunKey(arcRunId));
     if (action) {
-      const { manifest } = await this.#sourceRecordForSnapshot(
-        action.state.snapshotId,
-        action.state.arcRef,
-      );
       return {
-        workspacePath: action.state.workspacePath,
-        workspaceBundle: { ...manifest.bundle },
+        ...(await this.#actionWorkspaceContext(action.state)),
         reactivationCount: action.state.reactivationCount,
       };
     }
     if (live?.kind === "triggering") {
-      const roots =
-        live.origin?.kind === "deflected"
-          ? [live.origin.state.arcRef]
-          : [...new Set(this.#triggerRootGroups(live.brief).flat())];
-      const root = roots.length === 1 ? roots[0] : undefined;
-      const bundle = root
-        ? (await this.#sourceRecordForSnapshot(live.snapshotId, root)).manifest
-            .bundle
-        : {};
       return {
-        workspacePath: live.workspacePath,
-        workspaceBundle: { ...bundle },
+        ...(await this.#triggerWorkspaceContext(live.brief, {
+          snapshotId: live.snapshotId,
+          root:
+            live.origin?.kind === "deflected"
+              ? live.origin.state.arcRef
+              : undefined,
+        })),
         reactivationCount: 0,
       };
     }
@@ -1492,13 +1566,8 @@ export class ArcHostService {
     if (!state || state.frozen) {
       throw new Error(`Arc run ${arcRunId} has no workspace context.`);
     }
-    const { manifest } = await this.#sourceRecordForSnapshot(
-      state.snapshotId,
-      state.arcRef,
-    );
     return {
-      workspacePath: state.workspacePath,
-      workspaceBundle: { ...manifest.bundle },
+      ...(await this.#actionWorkspaceContext(state)),
       reactivationCount: state.reactivationCount,
     };
   }
@@ -1952,6 +2021,7 @@ export class ArcHostService {
             snapshotId:
               origin.kind === "deflected" ? origin.state.snapshotId : undefined,
             recordIds: origin.kind === "fresh" ? origin.recordIds : undefined,
+            root: origin.kind === "deflected" ? origin.state.arcRef : undefined,
           },
         );
         if (batch.request.signal?.aborted) throw new AdmissionCancelled();
@@ -2025,23 +2095,31 @@ export class ArcHostService {
       };
       group.order = Math.min(group.order, originOrder);
       if (origin.kind === "fresh") {
+        const registration = origin.arcs.get(match.arcRef);
+        if (!registration)
+          throw new Error(`Missing captured registration for ${match.arcRef}.`);
+        const arcDescription = recorder.nodeInfoForRef(
+          match.arcRef,
+        ).description;
         const selection: PendingTriggerSelection = {
           ...pendingTriggerSelection(
             `arc-run:${randomUUID()}`,
             match,
             planned.snapshotId,
           ),
+          ...(arcDescription !== undefined ? { arcDescription } : {}),
           triggerSteps: [...triggerSteps],
         };
-        const registration = origin.arcs.get(match.arcRef);
-        if (!registration)
-          throw new Error(`Missing captured registration for ${match.arcRef}.`);
         this.#freshRegistrations.set(selection, registration);
         group.fresh = selection;
       } else if (match.arcRef === origin.state.arcRef) {
+        const arcDescription = recorder.nodeInfoForRef(
+          match.arcRef,
+        ).description;
         group.reentries.push({
           arcRunId: origin.state.arcRunId,
           arcRef: origin.state.arcRef,
+          ...(arcDescription !== undefined ? { arcDescription } : {}),
           deps: [...match.deps],
           snapshotId: origin.state.snapshotId,
           traversals: structuredClone(match.traversals),
@@ -2085,8 +2163,6 @@ export class ArcHostService {
     );
     const selected =
       batch.request.activationPolicy === "first" ? groups.slice(0, 1) : groups;
-    const choose =
-      batch.request.activationPolicy === "choose" && selected.length > 1;
     const steps: ArcHostStep[] = [];
 
     try {
@@ -2099,7 +2175,7 @@ export class ArcHostService {
           break;
         const placeholder =
           group.fresh ?? this.#placeholderSelection(group.reentries[0]!);
-        if (choose) {
+        if (batch.request.activationPolicy === "choose") {
           steps.push(
             this.#handshakeStep(
               this.#stageArcChoiceHandshake(
@@ -2215,9 +2291,11 @@ export class ArcHostService {
   #placeholderSelection(
     selection: PendingReentrySelection,
   ): PendingTriggerSelection {
+    const { arcDescription } = selection;
     return {
       arcRunId: `arc-run:${randomUUID()}`,
       arcRef: selection.arcRef,
+      ...(arcDescription !== undefined ? { arcDescription } : {}),
       deps: selection.deps,
       snapshotId: selection.snapshotId,
       traversals: selection.traversals,
@@ -3188,6 +3266,10 @@ export class ArcHostService {
             : undefined,
         recordIds:
           live.origin?.kind === "fresh" ? live.origin.recordIds : undefined,
+        root:
+          live.origin?.kind === "deflected"
+            ? live.origin.state.arcRef
+            : undefined,
       },
     );
     if (!ownsProbe()) {
@@ -3444,6 +3526,7 @@ export class ArcHostService {
       arcRefs?: readonly ArcRef[];
       snapshotId?: ArcDocumentSnapshotId;
       recordIds?: ReadonlyMap<string, string>;
+      root?: ArcRef;
     } = {},
   ): Promise<TriggerPlanResult> {
     return this.#planTriggerFromBrief(
@@ -3453,8 +3536,110 @@ export class ArcHostService {
         arcRefs: opts.arcRefs,
       }),
       dialog,
-      { snapshotId: opts.snapshotId, recordIds: opts.recordIds },
+      {
+        snapshotId: opts.snapshotId,
+        recordIds: opts.recordIds,
+        root: opts.root,
+      },
     );
+  }
+
+  async #triggerWorkspaceContext(
+    brief: BareTriggerBrief,
+    opts: {
+      snapshotId?: ArcDocumentSnapshotId;
+      recordIds?: ReadonlyMap<string, string>;
+      root?: ArcRef;
+    },
+  ): Promise<RoutineContext> {
+    const roots = opts.root
+      ? [opts.root]
+      : [...new Set(this.#triggerRootGroups(brief).flat())];
+    let bundle: Readonly<Record<string, string>> = {};
+    if (roots.length === 1) {
+      const root = roots[0]!;
+      if (opts.snapshotId)
+        bundle = (await this.#sourceRecordForSnapshot(opts.snapshotId, root))
+          .manifest.bundle;
+      else {
+        const recordId = opts.recordIds?.get(toArcRefParts(root).source);
+        const record = recordId
+          ? await this.#store.getArcDocumentRecord(recordId)
+          : undefined;
+        if (!record) throw new Error("Trigger source record is unavailable.");
+        bundle = record.manifest.bundle;
+      }
+    }
+    return {
+      workspacePath: process.cwd(),
+      workspaceBundle: { ...bundle },
+    };
+  }
+
+  #triggerContextKey(
+    arcRunId: ArcRunId,
+    role: string,
+    batchId: string,
+  ): string {
+    return workerContextKeyForOwner(arcRunId, 0, {
+      kind: "trigger",
+      role,
+      batchId,
+    });
+  }
+
+  #triggerSemanticBatches(arcRunId: ArcRunId, brief: TriggerBrief) {
+    const byRole = new Map<string, SemanticRequest[]>();
+    for (const request of semanticRequestsFromBrief(brief)) {
+      const requests = byRole.get(request.role) ?? [];
+      requests.push(request);
+      byRole.set(request.role, requests);
+    }
+    return [...byRole].map(([role, requests]) => {
+      const batchId = semanticBatchId(
+        arcRunId,
+        "trigger",
+        role,
+        requests.map((request) => request.briefId),
+      );
+      return {
+        role,
+        requests,
+        batchId,
+        contextKey: this.#triggerContextKey(arcRunId, role, batchId),
+      };
+    });
+  }
+
+  async #prepareTriggerModuleWork(
+    arcRunId: ArcRunId,
+    execution: ModuleExecution,
+    brief: TriggerBrief,
+    opts: {
+      snapshotId?: ArcDocumentSnapshotId;
+      recordIds?: ReadonlyMap<string, string>;
+      root?: ArcRef;
+    },
+  ): Promise<(call: HostCall) => Promise<ModuleWorkContext>> {
+    const environment = await this.#triggerWorkspaceContext(brief, opts);
+    this.#assertModuleExecution(arcRunId, execution);
+    const batches = this.#triggerSemanticBatches(arcRunId, brief);
+    const frontierId = this.#frontierId(brief);
+    return async (call) => {
+      const role = roleFromHostParams(call.hostParams);
+      const contextKey =
+        batches.find((batch) => batch.role === role)?.contextKey ??
+        this.#triggerContextKey(
+          arcRunId,
+          role,
+          moduleBatchId(frontierId, role),
+        );
+      return {
+        ...environment,
+        role,
+        contextKey,
+      };
+    };
   }
 
   async #planTriggerFromBrief(
@@ -3465,20 +3650,27 @@ export class ArcHostService {
     opts: {
       snapshotId?: ArcDocumentSnapshotId;
       recordIds?: ReadonlyMap<string, string>;
+      root?: ArcRef;
     } = {},
   ): Promise<TriggerPlanResult> {
     let brief: TriggerBrief = initial;
     for (let step = 0; step <= MAX_TRIGGER_STEPS; step += 1) {
       if (brief.hostCalls.length > 0) {
-        const failure = await this.#moduleExecutions
-          .get(arcRunId)!
-          .submit(
-            recorder.hostModuleState,
-            brief.hostCalls,
-            {},
-            brief.traversals,
-            () => recorder.captureHostModuleState(brief),
-          );
+        const execution = this.#moduleExecutions.get(arcRunId)!;
+        const prepareWork = await this.#prepareTriggerModuleWork(
+          arcRunId,
+          execution,
+          brief,
+          opts,
+        );
+        const failure = await execution.submit(
+          recorder.hostModuleState,
+          brief.hostCalls,
+          {},
+          brief.traversals,
+          () => recorder.captureHostModuleState(brief),
+          prepareWork,
+        );
         if (failure) {
           this.#logger.info("arc_host.host_module.submission_failed", {
             arcRunId,
@@ -4388,7 +4580,13 @@ export class ArcHostService {
             );
         continue;
       }
-      const failure = await this.#moduleExecutions.get(arcRunId)!.submit(
+      const moduleExecution = this.#moduleExecutions.get(arcRunId)!;
+      const prepareWork = await this.#prepareActionModuleWork(
+        arcRunId,
+        moduleExecution,
+        state,
+      );
+      const failure = await moduleExecution.submit(
         state.hostModules,
         brief.hostCalls,
         { arcRunId, arcRef: state.arcRef },
@@ -4405,6 +4603,7 @@ export class ArcHostService {
           }
           await publishState(state);
         },
+        prepareWork,
         this.#moduleWaits.get(arcRunId),
       );
 
@@ -4620,6 +4819,7 @@ export class ArcHostService {
         instructions: [],
       },
       tasks: [],
+      taskContextKeys: {},
       ...(interruption ? { interruption } : {}),
       transitions: [...transitions],
     };
@@ -4632,13 +4832,15 @@ export class ArcHostService {
     dialog: Dialog,
     transitions: readonly RunTransition[] = [],
   ): Promise<RunFrontier> {
+    const runtime = await this.#runtimeForSnapshot(state.snapshotId);
     const allowedDispositions = allowedDispositionsFromMoves(
       brief.allowedMoves,
     );
     const { instruction, instructionIssues, postcheckingInstructions } =
-      await this.#agentInstructionFromActionBrief(
+      this.#agentInstructionFromActionBrief(
         arcRunId,
         state,
+        runtime,
         brief,
         dialog,
         allowedDispositions,
@@ -4657,22 +4859,61 @@ export class ArcHostService {
           ...(item.postcheck?.observationIds ?? []),
         ]),
     );
-    const semanticTasks = await semanticTasksFromBrief({
-      stage: "action",
-      arcRunId,
-      dialog,
-      contextIsolationForSourceRef: (sourceRef) =>
-        this.#effectiveContextIsolation(state, sourceRef),
+    const requests = semanticRequestsFromBrief({
       judgments: brief.judgments.filter(
         (item) => !deferredPostcheckIds.has(item.id),
       ),
       observations: brief.observations.filter(
         (item) => !deferredPostcheckIds.has(item.id),
       ),
-      postcheckingInstructions,
-      allowedDispositions,
     });
+    const byRole = new Map<string, SemanticTaskGroup[]>();
+    for (const request of requests) {
+      const activeInstruction = postcheckingInstructions.get(request.briefId);
+      const groups = byRole.get(request.role) ?? [];
+      const current = groups.find(
+        (group) => group.activeInstruction === activeInstruction,
+      );
+      if (current) current.requests.push(request);
+      else
+        groups.push({
+          role: request.role,
+          activeInstruction,
+          requests: [request],
+        });
+      byRole.set(request.role, groups);
+    }
+    const semanticTasks: SemanticTask[] = [...byRole.values()]
+      .flat()
+      .map((group) => {
+        const batchId = semanticBatchId(
+          arcRunId,
+          "action",
+          group.role,
+          group.requests.map((request) => request.briefId),
+        );
+        const sourceRef = semanticTaskSourceRef({
+          ...group,
+          stage: "action",
+          batchId,
+        });
+        return {
+          ...group,
+          kind: "semantic",
+          stage: "action",
+          batchId,
+          arcRunId,
+          dialog,
+          contextIsolation: this.#effectiveContextIsolation(
+            state,
+            runtime,
+            sourceRef,
+          ),
+          allowedDispositions,
+        };
+      });
     const status = statusFromBrief(state.arcRef, brief);
+    const tasks = instruction ? [...semanticTasks, instruction] : semanticTasks;
     return {
       status,
       frontierId: this.#frontierId(brief, arcRunId),
@@ -4691,7 +4932,19 @@ export class ArcHostService {
         observations: brief.observations,
         instructions: brief.instructions,
       },
-      tasks: instruction ? [...semanticTasks, instruction] : semanticTasks,
+      tasks,
+      taskContextKeys: Object.fromEntries(
+        tasks.map((task) => [
+          taskId(task),
+          this.#actionContextKey(
+            arcRunId,
+            state,
+            task.role,
+            taskSourceRef(task),
+            task.contextIsolation,
+          ),
+        ]),
+      ),
       transitions: [...transitions],
     };
   }
@@ -4703,16 +4956,20 @@ export class ArcHostService {
     brief: TriggerBrief,
     dialog: Dialog,
   ): Promise<RunFrontier> {
-    const semanticTasks = await semanticTasksFromBrief({
-      stage: "trigger",
-      arcRunId,
-      dialog,
-      contextIsolationForSourceRef: () => "role",
-      judgments: brief.judgments,
-      observations: brief.observations,
-      postcheckingInstructions: new Map(),
-      allowedDispositions: [],
-    });
+    const batches = this.#triggerSemanticBatches(arcRunId, brief);
+    const semanticTasks: SemanticTask[] = batches.map(
+      ({ role, requests, batchId }) => ({
+        kind: "semantic",
+        stage: "trigger",
+        role,
+        requests,
+        batchId,
+        arcRunId,
+        dialog,
+        contextIsolation: "role",
+        allowedDispositions: [],
+      }),
+    );
     return {
       status: semanticTasks.length ? "ready" : "blocked",
       frontierId: this.#frontierId(brief),
@@ -4730,6 +4987,9 @@ export class ArcHostService {
         instructions: [],
       },
       tasks: semanticTasks,
+      taskContextKeys: Object.fromEntries(
+        batches.map((batch) => [batch.batchId, batch.contextKey]),
+      ),
       transitions: [],
     };
   }
@@ -4754,11 +5014,11 @@ export class ArcHostService {
     return roleFromHostParams(node?.hostParams);
   }
 
-  async #effectiveContextIsolation(
+  #effectiveContextIsolation(
     state: ArcRunRuntimeState,
+    runtime: Runtime,
     ref: NodeRef,
-  ): Promise<ContextIsolation> {
-    const runtime = await this.#runtimeForSnapshot(state.snapshotId);
+  ): ContextIsolation {
     const node = runtime.nodeForRef(ref);
     if (!node) {
       throw new Error(
@@ -4771,17 +5031,18 @@ export class ArcHostService {
     );
   }
 
-  async #agentInstructionFromActionBrief(
+  #agentInstructionFromActionBrief(
     arcRunId: ArcRunId,
     state: ArcRunRuntimeState,
+    runtime: Runtime,
     actionBrief: ActionBrief,
     dialog: Dialog,
     allowedDispositions: readonly TaskDisposition[],
-  ): Promise<{
+  ): {
     instruction?: InstructionTask;
     postcheckingInstructions: Map<BriefId, InstructionTask>;
     instructionIssues: InstructionIssue[];
-  }> {
+  } {
     const parsedItems: ParsedInstructionItem[] = [];
     const instructionIssues: InstructionIssue[] = [];
     for (const item of actionBrief.instructions) {
@@ -4809,21 +5070,22 @@ export class ArcHostService {
         active: actionBrief.active,
         arcRunId,
         dialog,
-        contextIsolation: await this.#effectiveContextIsolation(
+        contextIsolation: this.#effectiveContextIsolation(
           state,
+          runtime,
           sourceRef,
         ),
         allowedDispositions,
       });
     }
-    const postcheckingInstructions = await buildPostcheckingInstructions({
+    const postcheckingInstructions = buildPostcheckingInstructions({
       items: parsedItems,
       traversals: actionBrief.traversals,
       active: actionBrief.active,
       arcRunId,
       dialog,
       contextIsolationForSourceRef: (sourceRef) =>
-        this.#effectiveContextIsolation(state, sourceRef),
+        this.#effectiveContextIsolation(state, runtime, sourceRef),
       allowedDispositions,
     });
     return { instruction, postcheckingInstructions, instructionIssues };
@@ -5178,11 +5440,13 @@ export class ArcHostService {
     if (!requirement) {
       throw new Error(`Staged handshake ${handshake.id} has no requirement.`);
     }
+    const { arcRunId, arcDescription } = handshake.triggerSelection;
     return {
       kind: "handshake",
-      arcRunId: handshake.triggerSelection.arcRunId,
+      arcRunId,
       handshakeId: handshake.id,
       arcRef: handshake.arcRef,
+      ...(arcDescription !== undefined ? { arcDescription } : {}),
       requirement,
     };
   }
@@ -5413,6 +5677,7 @@ function idleFrontier(arcRunId: ArcRunId): RunFrontier {
       instructions: [],
     },
     tasks: [],
+    taskContextKeys: {},
     transitions: [],
   };
 }
@@ -5433,17 +5698,15 @@ function allowedDispositionsFromMoves(
   ).filter((disposition) => moves.includes(disposition));
 }
 
-async function buildPostcheckingInstructions(args: {
+function buildPostcheckingInstructions(args: {
   items: readonly ParsedInstructionItem[];
   traversals: ArcTraversalSet;
   active: NodeRef;
   arcRunId: ArcRunId;
   dialog: Dialog;
-  contextIsolationForSourceRef: (
-    sourceRef: NodeRef,
-  ) => ContextIsolation | Promise<ContextIsolation>;
+  contextIsolationForSourceRef: (sourceRef: NodeRef) => ContextIsolation;
   allowedDispositions: readonly TaskDisposition[];
-}): Promise<Map<BriefId, InstructionTask>> {
+}): Map<BriefId, InstructionTask> {
   const postcheckingInstructions = new Map<BriefId, InstructionTask>();
   for (const item of args.items) {
     const postcheck = item.brief.postcheck;
@@ -5455,7 +5718,7 @@ async function buildPostcheckingInstructions(args: {
       active: args.active,
       arcRunId: args.arcRunId,
       dialog: args.dialog,
-      contextIsolation: await args.contextIsolationForSourceRef(sourceRef),
+      contextIsolation: args.contextIsolationForSourceRef(sourceRef),
       allowedDispositions: args.allowedDispositions,
     });
     for (const briefId of [
@@ -5469,22 +5732,15 @@ async function buildPostcheckingInstructions(args: {
   return postcheckingInstructions;
 }
 
-async function semanticTasksFromBrief(args: {
-  stage: SemanticTask["stage"];
-  arcRunId: ArcRunId;
-  dialog: Dialog;
-  contextIsolationForSourceRef: (
-    sourceRef: NodeRef,
-  ) => ContextIsolation | Promise<ContextIsolation>;
+/** Build semantic request payloads and tool schemas in brief order. */
+function semanticRequestsFromBrief(brief: {
   judgments: readonly TriggerBrief["judgments"][number][];
   observations: readonly TriggerBrief["observations"][number][];
-  postcheckingInstructions: ReadonlyMap<BriefId, InstructionTask>;
-  allowedDispositions: readonly TaskDisposition[];
-}): Promise<SemanticTask[]> {
-  const byRole = new Map<string, SemanticTaskGroup[]>();
+}): SemanticRequest[] {
+  const requests: SemanticRequest[] = [];
   let ordinal = 0;
 
-  for (const judgment of args.judgments) {
+  for (const judgment of brief.judgments) {
     ordinal += 1;
     const role = roleFromHostParams(judgment.hostParams);
     const request: SemanticRequest = {
@@ -5514,15 +5770,10 @@ async function semanticTasksFromBrief(args: {
         strict: true,
       },
     };
-    appendSemanticRequest(
-      byRole,
-      role,
-      request,
-      args.postcheckingInstructions.get(request.briefId),
-    );
+    requests.push(request);
   }
 
-  for (const observation of args.observations) {
+  for (const observation of brief.observations) {
     ordinal += 1;
     const role = roleFromHostParams(observation.hostParams);
     const request: SemanticRequest =
@@ -5570,40 +5821,10 @@ async function semanticTasksFromBrief(args: {
               strict: true,
             },
           };
-    appendSemanticRequest(
-      byRole,
-      role,
-      request,
-      args.postcheckingInstructions.get(request.briefId),
-    );
+    requests.push(request);
   }
 
-  const groups = [...byRole.values()].flat();
-  return Promise.all(
-    groups.map(async ({ role, requests, activeInstruction }) => {
-      const batchId = `semantic:${args.arcRunId}:${args.stage}:${role}:${requests
-        .map((request) => request.briefId)
-        .join(",")}`;
-      const sourceRef = semanticTaskSourceRef({
-        stage: args.stage,
-        batchId,
-        requests,
-        activeInstruction,
-      });
-      return {
-        kind: "semantic",
-        batchId,
-        role,
-        stage: args.stage,
-        arcRunId: args.arcRunId,
-        dialog: args.dialog,
-        requests,
-        contextIsolation: await args.contextIsolationForSourceRef(sourceRef),
-        activeInstruction,
-        allowedDispositions: args.allowedDispositions,
-      };
-    }),
-  );
+  return requests;
 }
 
 type SemanticTaskGroup = {
@@ -5611,24 +5832,6 @@ type SemanticTaskGroup = {
   activeInstruction?: InstructionTask;
   requests: SemanticRequest[];
 };
-
-function appendSemanticRequest(
-  byRole: Map<string, SemanticTaskGroup[]>,
-  role: string,
-  request: SemanticRequest,
-  activeInstruction: InstructionTask | undefined,
-): void {
-  const groups = byRole.get(role) ?? [];
-  const current = groups.find(
-    (group) => group.activeInstruction === activeInstruction,
-  );
-  if (current) {
-    current.requests.push(request);
-    return;
-  }
-  groups.push({ role, activeInstruction, requests: [request] });
-  byRole.set(role, groups);
-}
 
 function roleFromHostParams(params: PayloadValue): string {
   if (!isPayloadObject(params)) return DEFAULT_WORKER_ROLE;
@@ -6075,4 +6278,18 @@ function assertAdvanceTriggerInput(input: AdvanceTriggerInput): void {
     throw new TypeError(
       "Skip requires an object with a frontierId and a separate dialog projector, without feedback.",
     );
+}
+
+/** Identify a trigger role with host calls but no semantic requests. */
+function moduleBatchId(frontierId: string, role: string): string {
+  return `module:${JSON.stringify([frontierId, role])}`;
+}
+
+function semanticBatchId(
+  arcRunId: ArcRunId,
+  stage: SemanticTask["stage"],
+  role: string,
+  ids: readonly string[],
+): string {
+  return `semantic:${arcRunId}:${stage}:${role}:${ids.join(",")}`;
 }

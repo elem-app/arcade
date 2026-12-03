@@ -24,6 +24,7 @@ export type RunChoiceCandidate = {
 export type PendingReentrySelection = {
   arcRunId: ArcRunId;
   arcRef: ArcRef;
+  arcDescription?: string;
   deps: readonly ArcRef[];
   snapshotId: ArcDocumentSnapshotId;
   traversals: ArcTraversalSet;
@@ -58,6 +59,7 @@ export type ActivationRequirement =
 export type PendingTriggerSelection = {
   arcRunId: ArcRunId;
   arcRef: ArcRef;
+  arcDescription?: string;
   deps: readonly ArcRef[];
   snapshotId: ArcDocumentSnapshotId;
   traversals: ArcTraversalSet;

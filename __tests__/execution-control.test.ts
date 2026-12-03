@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { expectedTaskContextKey } from "./backend-helpers.js";
 import { createTestArcHost } from "./work-event-fixtures.js";
 
 import { describe, expect, it, vi } from "vitest";
@@ -45,7 +46,6 @@ import {
   probeRetention,
   RoutinePausedError,
   taskId,
-  workerContextKey,
   WorkerHubService,
   WorkEventService,
 } from "../src/testing.js";
@@ -956,7 +956,7 @@ function Main() {
       updatedAt: timestamp,
       backendDetails: {
         backend: "claude-sdk",
-        sessionKey: workerContextKey(task, 0),
+        sessionKey: expectedTaskContextKey(task, 0),
         sessionId: "session-before-reconstruction",
         cwd: runContext.workspacePath,
         model: "claude-opus-4-7",

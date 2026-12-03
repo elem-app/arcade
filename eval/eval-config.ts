@@ -31,6 +31,8 @@ import type {
 import { registerEvalCleanup, writeEvalEvidence } from "./case-runtime.js";
 
 type EvalWorkerHubOptions = WorkerHubServiceOptions & {
+  /** Distinguish evidence when one case starts multiple independent hubs. */
+  evidencePrefix?: string;
   piAgentOptions?: PiAgentBackendOptions;
   bindings?: {
     default?: string;
@@ -52,6 +54,7 @@ export async function createWorkerHubEvalRuntime(
   options: EvalWorkerHubOptions,
 ): Promise<WorkerHubService> {
   const {
+    evidencePrefix = "",
     piAgentOptions,
     bindings,
     fastTriggerBackend,
@@ -150,9 +153,13 @@ export async function createWorkerHubEvalRuntime(
       )
     ).flat();
     await Promise.all([
-      writeEvalEvidence("routines.json", routines),
-      writeEvalEvidence("outbounds.jsonl", outbounds, "jsonl"),
-      writeEvalEvidence("work-events.jsonl", workEvents, "jsonl"),
+      writeEvalEvidence(`${evidencePrefix}routines.json`, routines),
+      writeEvalEvidence(`${evidencePrefix}outbounds.jsonl`, outbounds, "jsonl"),
+      writeEvalEvidence(
+        `${evidencePrefix}work-events.jsonl`,
+        workEvents,
+        "jsonl",
+      ),
     ]);
   });
   registerEvalCleanup(async () => workerHub.stop());

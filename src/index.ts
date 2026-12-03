@@ -86,6 +86,7 @@ export type {
   HostCallRecord,
   HostModuleEffect,
   HostModuleState,
+  HostModuleWork,
 } from "./types/host-module.js";
 export type {
   AdvanceActionInput,
@@ -174,3 +175,5 @@ export type {
   WorkerSlot,
   WorkerSlotKind,
 } from "./types/worker-slot.js";
+
+export type { CommandInput, CommandResult } from "./types/command.js";
