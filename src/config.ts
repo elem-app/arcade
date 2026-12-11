@@ -15,6 +15,7 @@ const WorkersSchema = RawWorkersConfigSchema.default({}).transform(
 
 const ArcHostSchema = z.object({
   snapshotRuntimeCacheSize: z.number().int().nonnegative().default(32),
+  documentRecordCacheSize: z.number().int().nonnegative().default(32),
 });
 
 const LoggingSchema = z.object({
@@ -38,7 +39,10 @@ const ArcadeConfigShape = {
   dataDir: z.string().default(".arcade-data"),
   arcsDir: z.string().default(".arcade/arcs"),
   workers: WorkersSchema,
-  arcHost: ArcHostSchema.default({ snapshotRuntimeCacheSize: 32 }),
+  arcHost: ArcHostSchema.default({
+    snapshotRuntimeCacheSize: 32,
+    documentRecordCacheSize: 32,
+  }),
   logging: LoggingSchema.default({ level: "info", format: "json" }),
 };
 

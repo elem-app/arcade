@@ -92,7 +92,11 @@ describe("Explicit trigger control", () => {
     "fences a released probe across %s with a %s plan while its sibling remains live",
     async (boundary, plan) => {
       const store = new InMemoryArcHostStore();
-      const host = await createTestArcHost({ store });
+      // Keep the storage boundary observable when this case gates a record read.
+      const host = await createTestArcHost({
+        store,
+        documentRecordCacheSize: 0,
+      });
       const entered = deferred();
       const unblock = deferred();
       const answer = (

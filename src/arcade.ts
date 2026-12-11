@@ -91,6 +91,7 @@ export async function startArcade(
     executionControl: options.workerHubStore,
     artifactRoot: `${config.dataDir}/artifacts`,
     snapshotRuntimeCacheSize: config.arcHost.snapshotRuntimeCacheSize,
+    documentRecordCacheSize: config.arcHost.documentRecordCacheSize,
     replayStore: options.replayStore,
     logger,
   });

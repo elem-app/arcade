@@ -22,6 +22,7 @@ Arcade config describes service storage, worker-slot bindings, Arc discovery, an
 | `secrets.provider` | unset | Secret provider. Currently supports `env`. |
 | `secrets.env` | `{}` | Mapping from Arcade logical secret refs to process environment variable names. |
 | `arcHost.snapshotRuntimeCacheSize` | `32` | Maximum completed entries in each of the immutable snapshot-data and compiled-runtime caches. Each cache retains up to this count and may contain different snapshot IDs. Set to `0` to retain neither; concurrent requests can still share an in-flight data load. |
+| `arcHost.documentRecordCacheSize` | `32` | Maximum migrated and validated document records retained by immutable record ID, shared across snapshots and other host reads. Hits reuse private records without rereading, cloning or migrating them. Set to `0` to retain no completed records; concurrent reads of the same record still share an in-flight load. |
 | `logging.level` | `info` | Arcade log verbosity: `silent`, `info`, or `debug`. |
 | `logging.format` | `json` | Arcade log output format: `json` or `pretty`. |
 

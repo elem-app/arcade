@@ -60,7 +60,7 @@ async function snapshotReadFixture(
     | InMemoryArcHostStore
     | JsonFileArcHostStore = new InMemoryArcHostStore(),
 ) {
-  const host = await createTestArcHost({ store });
+  const host = await createTestArcHost({ store, documentRecordCacheSize: 0 });
   await host.registerArcs([
     {
       source: "root",
@@ -91,7 +91,10 @@ describe("Snapshot read caching", () => {
     "reuses warm live trigger snapshot reads with %s",
     async (roots) => {
       const store = new InMemoryArcHostStore();
-      const host = await createTestArcHost({ store });
+      const host = await createTestArcHost({
+        store,
+        documentRecordCacheSize: 0,
+      });
       await host.registerArc(
         "trigger-cache",
         parse(`"arc";
@@ -150,7 +153,10 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
     async (boundary) => {
       const { host, store, driver, reads, ref } = await snapshotReadFixture();
       await host.stop();
-      const restarted = await createTestArcHost({ store });
+      const restarted = await createTestArcHost({
+        store,
+        documentRecordCacheSize: 0,
+      });
       const entered = deferred();
       const release = deferred();
       if (boundary === "snapshot") {
@@ -202,7 +208,10 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
     });
     const firstState = await store.getState(arcRunKey(driver.arcRunId));
     await host.stop();
-    const restarted = await createTestArcHost({ store });
+    const restarted = await createTestArcHost({
+      store,
+      documentRecordCacheSize: 0,
+    });
     const entered = deferred();
     const release = deferred();
     reads.snapshot.mockImplementation(async (id) => {
@@ -238,7 +247,10 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
     async (failure) => {
       const { host, store, driver, reads, ref } = await snapshotReadFixture();
       await host.stop();
-      const restarted = await createTestArcHost({ store });
+      const restarted = await createTestArcHost({
+        store,
+        documentRecordCacheSize: 0,
+      });
       const entered = deferred();
       const release = deferred();
       reads.record.mockImplementation(async (id) => {
@@ -300,7 +312,10 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
   it("retries missing snapshots and rejects a source absent from a complete snapshot", async () => {
     const { host, store, driver, reads, ref } = await snapshotReadFixture();
     await host.stop();
-    const restarted = await createTestArcHost({ store });
+    const restarted = await createTestArcHost({
+      store,
+      documentRecordCacheSize: 0,
+    });
     try {
       reads.snapshot.mockResolvedValueOnce(undefined);
       await expect(
@@ -335,6 +350,7 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
       await host.stop();
       const restarted = await createTestArcHost({
         store,
+        documentRecordCacheSize: 0,
         snapshotRuntimeCacheSize: 2,
       });
       try {
@@ -366,6 +382,7 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
     await host.stop();
     const restarted = await createTestArcHost({
       store,
+      documentRecordCacheSize: 0,
       snapshotRuntimeCacheSize: 1,
     });
     try {
@@ -388,6 +405,7 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
     await host.stop();
     const restarted = await createTestArcHost({
       store,
+      documentRecordCacheSize: 0,
       snapshotRuntimeCacheSize: 0,
     });
     const entered = deferred();
@@ -428,6 +446,7 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
       const store = new InMemoryArcHostStore();
       const host = await createTestArcHost({
         store,
+        documentRecordCacheSize: 0,
         snapshotRuntimeCacheSize: 0,
       });
       await host.registerArc(
@@ -548,7 +567,10 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
         dir ? new JsonFileArcHostStore({ dir }) : undefined,
       );
       await host.stop();
-      const restarted = await createTestArcHost({ store });
+      const restarted = await createTestArcHost({
+        store,
+        documentRecordCacheSize: 0,
+      });
       try {
         reads.reset();
         expect(

@@ -30,13 +30,14 @@ export type ArcHostRetention = {
     | "admissionOperations"
     | "moduleExecutions"
     | "snapshotLoads"
+    | "documentLoads"
     | "actionMutations"
     | "reentrySerializations"
     | "handshakeResolutions"
     | "registryMutations"
   >;
   registrations: Counts<"arcs" | "hostModules" | "documentRecords">;
-  caches: Counts<"snapshotData" | "snapshotRuntimes">;
+  caches: Counts<"snapshotData" | "snapshotRuntimes" | "documentRecords">;
 };
 
 export type WorkerHubRetention = {

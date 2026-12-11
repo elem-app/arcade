@@ -18,8 +18,8 @@ importers:
         specifier: 0.80.6
         version: 0.80.6(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.23.1)(zod@4.4.3)
       '@elem-app/arc':
-        specifier: git+ssh://git@github.com/elem-app/arc.git#v0.18.0
-        version: https://codeload.github.com/elem-app/arc/tar.gz/da7247fcfc3328344be94200b81b64e8750f71eb
+        specifier: git+ssh://git@github.com/elem-app/arc.git#v0.19.0
+        version: https://codeload.github.com/elem-app/arc/tar.gz/160a46949eb6bc7450c80b3ca86eb96a4f056cc8
       '@js-temporal/polyfill':
         specifier: ^0.5.1
         version: 0.5.1
@@ -288,9 +288,9 @@ packages:
     engines: {node: '>=22.19.0'}
     hasBin: true
 
-  '@elem-app/arc@https://codeload.github.com/elem-app/arc/tar.gz/da7247fcfc3328344be94200b81b64e8750f71eb':
-    resolution: {gitHosted: true, integrity: sha512-ccEHNI2MsN+S7CCr3bFYZYOqqaQB14ZDdBs1KWllSyUCPtdHCqRY3hAK12IZJGgGWUV1zZ3sc5Ti6VZXRNuJgg==, tarball: https://codeload.github.com/elem-app/arc/tar.gz/da7247fcfc3328344be94200b81b64e8750f71eb}
-    version: 0.18.0
+  '@elem-app/arc@https://codeload.github.com/elem-app/arc/tar.gz/160a46949eb6bc7450c80b3ca86eb96a4f056cc8':
+    resolution: {gitHosted: true, integrity: sha512-CAzSgjVkVdj7rGTdSM5bnjf8QBnetxvZ4ut5fgZELMB8dNZMEStuVORJxBUEZLI+U+aBPQy2q8GSJEnpX3zCEA==, tarball: https://codeload.github.com/elem-app/arc/tar.gz/160a46949eb6bc7450c80b3ca86eb96a4f056cc8}
+    version: 0.19.0
 
   '@emnapi/core@1.10.0':
     resolution: {integrity: sha512-yq6OkJ4p82CAfPl0u9mQebQHKPJkY7WrIuk205cTYnYe+k2Z8YBh11FrbRG/H6ihirqcacOgl2BIO8oyMQLeXw==}
@@ -2274,7 +2274,7 @@ snapshots:
       - ws
       - zod
 
-  '@elem-app/arc@https://codeload.github.com/elem-app/arc/tar.gz/da7247fcfc3328344be94200b81b64e8750f71eb':
+  '@elem-app/arc@https://codeload.github.com/elem-app/arc/tar.gz/160a46949eb6bc7450c80b3ca86eb96a4f056cc8':
     dependencies:
       acorn: 8.16.0
       acorn-walk: 8.3.5

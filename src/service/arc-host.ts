@@ -86,6 +86,7 @@ import type {
   AdvanceActionInput,
   AdvanceTriggerInput,
   ArcDocumentRecord,
+  ArcDocumentRecordId,
   ArcDocumentSnapshot,
   ArcHostStep,
   ArcRunState,
@@ -132,6 +133,7 @@ import {
   type HandshakeStoreRetention,
   type KeyedSerializerRetention,
 } from "../utils/retention-registry.js";
+import { migrateDocument } from "./document-migrations/index.js";
 import {
   createDocumentRuntime,
   nodeInfo,
@@ -371,6 +373,7 @@ const MAX_SETTLE_STEPS = 32;
 const MAX_SETTLE_TRANSITIONS = 256;
 const MAX_TRIGGER_STEPS = 8;
 const DEFAULT_SNAPSHOT_RUNTIME_CACHE_SIZE = 32;
+const DEFAULT_DOCUMENT_RECORD_CACHE_SIZE = 32;
 
 export type ArcHostServiceIssue =
   | {
@@ -400,6 +403,8 @@ export type ArcHostServiceOptions = {
    * one snapshot can still share their in-flight data load.
    */
   snapshotRuntimeCacheSize?: number;
+  /** Maximum migrated document records retained by ID. Defaults to 32; 0 shares only pending loads. */
+  documentRecordCacheSize?: number;
   /**
    * Optional replay store. When supplied, the host records the trigger/action
    * brief and report streams plus the action checkpoints for each run, enabling
@@ -463,6 +468,12 @@ export class ArcHostService {
     ArcDocumentSnapshotId,
     Promise<SnapshotData>
   >();
+  /** Detached records shared read-only by private consumers. */
+  readonly #documentRecords = new Map<ArcDocumentRecordId, ArcDocumentRecord>();
+  readonly #documentLoads = new Map<
+    ArcDocumentRecordId,
+    Promise<ArcDocumentRecord | undefined>
+  >();
   readonly #arcs = new Map<ArcRef, RegisteredArc>();
   readonly #hostModules = new Map<string, HostModule>();
   readonly #latestDocumentRecordIds = new Map<string, string>();
@@ -481,6 +492,7 @@ export class ArcHostService {
   readonly #handshakes: HandshakeStore;
   readonly #replayStore: ReplayStore | undefined;
   readonly #snapshotRuntimeCacheSize: number;
+  readonly #documentRecordCacheSize: number;
 
   /** Create an Arc host bound to the supplied durable state store. */
   constructor(opts: ArcHostServiceOptions) {
@@ -498,6 +510,12 @@ export class ArcHostService {
         opts.snapshotRuntimeCacheSize ?? DEFAULT_SNAPSHOT_RUNTIME_CACHE_SIZE,
       ),
     );
+    this.#documentRecordCacheSize = Math.max(
+      0,
+      Math.trunc(
+        opts.documentRecordCacheSize ?? DEFAULT_DOCUMENT_RECORD_CACHE_SIZE,
+      ),
+    );
     this.#hostModules.set("audience", {
       declaration: structuredClone(audienceDeclaration),
     });
@@ -509,6 +527,7 @@ export class ArcHostService {
   beginStop(): void {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#documentRecords.clear();
     const errors: unknown[] = [];
     try {
       this.#handshakes.stop();
@@ -601,6 +620,7 @@ export class ArcHostService {
         admissionOperations: this.#admissionOperations.size,
         moduleExecutions: this.#moduleExecutions.size,
         snapshotLoads: this.#snapshotLoads.size,
+        documentLoads: this.#documentLoads.size,
         actionMutations: readRetention<KeyedSerializerRetention>(
           this.#actionMutations,
         ).keys,
@@ -622,6 +642,7 @@ export class ArcHostService {
       caches: {
         snapshotData: this.#snapshotData.size,
         snapshotRuntimes: this.#snapshotRuntimes.size,
+        documentRecords: this.#documentRecords.size,
       },
     };
   }
@@ -1206,7 +1227,7 @@ export class ArcHostService {
     for (const source of pending) {
       if (documents.has(source)) continue;
       const id = ids.get(source);
-      const record = id && (await this.#store.getArcDocumentRecord(id));
+      const record = id && (await this.#loadDocumentRecord(id));
       if (!record) throw new Error(`Missing document for ${source}.`);
       const document = structuredClone(record.document);
       documents.set(source, document);
@@ -3564,7 +3585,7 @@ export class ArcHostService {
       else {
         const recordId = opts.recordIds?.get(toArcRefParts(root).source);
         const record = recordId
-          ? await this.#store.getArcDocumentRecord(recordId)
+          ? await this.#loadDocumentRecord(recordId)
           : undefined;
         if (!record) throw new Error("Trigger source record is unavailable.");
         bundle = record.manifest.bundle;
@@ -3828,7 +3849,7 @@ export class ArcHostService {
         );
       }
       documents.push(recordId);
-      const record = await this.#store.getArcDocumentRecord(recordId);
+      const record = await this.#loadDocumentRecord(recordId);
       if (!record) {
         throw new Error(`Arc document record not found: ${recordId}`);
       }
@@ -3920,6 +3941,57 @@ export class ArcHostService {
     }
   }
 
+  async #loadDocumentRecord(
+    id: ArcDocumentRecordId,
+  ): Promise<ArcDocumentRecord | undefined> {
+    const cached = this.#documentRecords.get(id);
+    if (cached) {
+      this.#documentRecords.delete(id);
+      this.#documentRecords.set(id, cached);
+      return cached;
+    }
+    const pending = this.#documentLoads.get(id);
+    if (pending) return pending;
+
+    const loading = this.#readDocumentRecord(id);
+    this.#documentLoads.set(id, loading);
+    try {
+      const record = await loading;
+      if (record && !this.#stopped && this.#documentRecordCacheSize > 0) {
+        this.#documentRecords.set(id, record);
+        while (this.#documentRecords.size > this.#documentRecordCacheSize) {
+          const oldest = this.#documentRecords.keys().next().value;
+          if (oldest === undefined) break;
+          this.#documentRecords.delete(oldest);
+        }
+      }
+      return record;
+    } finally {
+      if (this.#documentLoads.get(id) === loading)
+        this.#documentLoads.delete(id);
+    }
+  }
+
+  async #readDocumentRecord(
+    id: ArcDocumentRecordId,
+  ): Promise<ArcDocumentRecord | undefined> {
+    const stored = await this.#store.getArcDocumentRecord(id);
+    if (stored === undefined) return undefined;
+    try {
+      const { document, ...metadata } = stored;
+      return {
+        ...structuredClone(metadata),
+        manifest: parseArcManifest(stored.manifest),
+        document: migrateDocument(document),
+      };
+    } catch (cause) {
+      throw new Error(
+        `Cannot load Arc document record ${id} for source ${JSON.stringify(stored.source)}: ${cause instanceof Error ? cause.message : String(cause)}`,
+        { cause },
+      );
+    }
+  }
+
   async #loadSnapshotData(
     snapshotId: ArcDocumentSnapshotId,
   ): Promise<SnapshotData> {
@@ -3929,11 +4001,8 @@ export class ArcHostService {
     const snapshot = structuredClone(stored);
     const recordsBySource = new Map<string, ArcDocumentRecord>();
     for (const id of snapshot.documents) {
-      const storedRecord = await this.#store.getArcDocumentRecord(id);
-      if (!storedRecord)
-        throw new Error(`Arc document record not found: ${id}`);
-      const record = structuredClone(storedRecord);
-      record.manifest = parseArcManifest(record.manifest);
+      const record = await this.#loadDocumentRecord(id);
+      if (!record) throw new Error(`Arc document record not found: ${id}`);
       recordsBySource.set(record.source, record);
     }
     return { snapshot, recordsBySource };
@@ -5412,7 +5481,7 @@ export class ArcHostService {
 
     const snapshotDocuments = new Map<string, Document>();
     for (const recordId of snapshot.documents) {
-      const record = await this.#store.getArcDocumentRecord(recordId);
+      const record = await this.#loadDocumentRecord(recordId);
       if (record) snapshotDocuments.set(record.source, record.document);
     }
 

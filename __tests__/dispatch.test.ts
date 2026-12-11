@@ -124,9 +124,9 @@ function Main() {
                 record: 0,
               }))
             : [
-                { state: 0, snapshot: 1, record: 1 },
+                { state: 0, snapshot: 1, record: 0 },
                 { state: 0, snapshot: 0, record: 0 },
-                { state: 0, snapshot: 1, record: 1 },
+                { state: 0, snapshot: 1, record: 0 },
                 { state: 0, snapshot: 0, record: 0 },
                 ...Array.from({ length: 4 }, () => ({
                   state: 0,

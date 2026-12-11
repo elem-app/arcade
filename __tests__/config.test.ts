@@ -10,12 +10,33 @@ import {
 } from "../src/config.js";
 
 describe("parseArcadeConfig", () => {
+  it("configures document record retention independently from snapshot caches", () => {
+    for (const capacity of [0, 3]) {
+      expect(
+        parseArcadeConfig(
+          JSON.stringify({ arcHost: { documentRecordCacheSize: capacity } }),
+          "cache.jsonc",
+        ).arcHost,
+      ).toEqual({
+        documentRecordCacheSize: capacity,
+        snapshotRuntimeCacheSize: 32,
+      });
+    }
+    for (const capacity of [-1, 1.5, "3"]) {
+      expect(() =>
+        parseArcadeConfig(
+          JSON.stringify({ arcHost: { documentRecordCacheSize: capacity } }),
+          "cache.jsonc",
+        ),
+      ).toThrow();
+    }
+  });
   it("keeps connector configuration outside the Arcade library config", () => {
     expect(parseArcadeConfig("{}", "arcade.jsonc")).toEqual({
       dataDir: ".arcade-data",
       arcsDir: ".arcade/arcs",
       workers: { roles: {} },
-      arcHost: { snapshotRuntimeCacheSize: 32 },
+      arcHost: { snapshotRuntimeCacheSize: 32, documentRecordCacheSize: 32 },
       logging: { level: "info", format: "json" },
     });
     expect(() =>
@@ -50,7 +71,7 @@ describe("parseAppConfig", () => {
       dataDir: ".arcade-data",
       arcsDir: ".arcade/arcs",
       workers: { roles: {} },
-      arcHost: { snapshotRuntimeCacheSize: 32 },
+      arcHost: { snapshotRuntimeCacheSize: 32, documentRecordCacheSize: 32 },
       logging: { level: "info", format: "json" },
     });
   });

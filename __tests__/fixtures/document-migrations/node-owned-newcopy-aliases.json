@@ -1,0 +1,523 @@
+{
+  "provenance": {
+    "revision": "7a5aa854a5327ea092d09ceab2a8d99dec4791e7",
+    "method": "Parsed sources and captured pending local/imported copy traversals with isolated historical parser/runtime; acknowledged transition briefs and the local instruction."
+  },
+  "documents": [
+    {
+      "source": "main",
+      "text": "\"arc\"; import { Helper } from \"helper\"; function Main() { this.trigger = () => true; $enter(newcopy(Local)); $enter(newcopy(Helper)); function Local() { $instruct(\"local work\"); } }",
+      "document": {
+        "imports": [
+          {
+            "importedName": "Helper",
+            "localName": "Helper",
+            "source": "helper",
+            "loc": {
+              "start": {
+                "line": 1,
+                "column": 17
+              },
+              "end": {
+                "line": 1,
+                "column": 23
+              }
+            }
+          }
+        ],
+        "hostModules": [],
+        "roots": [
+          {
+            "identifier": "Main",
+            "forgetfulEntry": false,
+            "writeDiffMode": "advance",
+            "cells": [],
+            "statements": [
+              {
+                "id": "body/0",
+                "kind": "enter-node",
+                "target": {
+                  "identifier": "Local",
+                  "imported": false,
+                  "mode": "newcopy"
+                },
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 86
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 108
+                  }
+                }
+              },
+              {
+                "id": "body/1",
+                "kind": "enter-node",
+                "target": {
+                  "identifier": "Helper",
+                  "imported": true,
+                  "mode": "newcopy"
+                },
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 110
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 133
+                  }
+                }
+              }
+            ],
+            "children": [
+              {
+                "identifier": "Local",
+                "forgetfulEntry": false,
+                "writeDiffMode": "advance",
+                "cells": [],
+                "statements": [
+                  {
+                    "id": "body/0",
+                    "kind": "instruction",
+                    "mode": "once",
+                    "template": {
+                      "kind": "literal",
+                      "value": "local work"
+                    },
+                    "loc": {
+                      "start": {
+                        "line": 1,
+                        "column": 154
+                      },
+                      "end": {
+                        "line": 1,
+                        "column": 177
+                      }
+                    }
+                  }
+                ],
+                "children": [],
+                "newcopyAliases": [],
+                "imports": ["Helper"],
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 135
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 180
+                  }
+                }
+              }
+            ],
+            "newcopyAliases": [
+              {
+                "identifier": "Local#body/0",
+                "target": "Local",
+                "imported": false
+              },
+              {
+                "identifier": "Helper#body/1",
+                "target": "Helper",
+                "imported": true
+              }
+            ],
+            "imports": ["Helper"],
+            "trigger": [
+              {
+                "id": "trigger/0",
+                "kind": "return",
+                "value": {
+                  "kind": "literal",
+                  "value": true
+                },
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 80
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 84
+                  }
+                }
+              }
+            ],
+            "loc": {
+              "start": {
+                "line": 1,
+                "column": 41
+              },
+              "end": {
+                "line": 1,
+                "column": 182
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "source": "helper",
+      "text": "\"arc\"; import { Leaf } from \"leaf\"; function Helper() { $instruct(\"imported work\"); $enter(Leaf); }",
+      "document": {
+        "imports": [
+          {
+            "importedName": "Leaf",
+            "localName": "Leaf",
+            "source": "leaf",
+            "loc": {
+              "start": {
+                "line": 1,
+                "column": 17
+              },
+              "end": {
+                "line": 1,
+                "column": 21
+              }
+            }
+          }
+        ],
+        "hostModules": [],
+        "roots": [
+          {
+            "identifier": "Helper",
+            "forgetfulEntry": false,
+            "writeDiffMode": "advance",
+            "cells": [],
+            "statements": [
+              {
+                "id": "body/0",
+                "kind": "instruction",
+                "mode": "once",
+                "template": {
+                  "kind": "literal",
+                  "value": "imported work"
+                },
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 57
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 83
+                  }
+                }
+              },
+              {
+                "id": "body/1",
+                "kind": "enter-node",
+                "target": {
+                  "identifier": "Leaf",
+                  "imported": true,
+                  "mode": "canonical"
+                },
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 85
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 97
+                  }
+                }
+              }
+            ],
+            "children": [],
+            "newcopyAliases": [],
+            "imports": ["Leaf"],
+            "loc": {
+              "start": {
+                "line": 1,
+                "column": 37
+              },
+              "end": {
+                "line": 1,
+                "column": 100
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "source": "leaf",
+      "text": "\"arc\"; function Leaf() { $instruct(\"leaf work\"); }",
+      "document": {
+        "imports": [],
+        "hostModules": [],
+        "roots": [
+          {
+            "identifier": "Leaf",
+            "forgetfulEntry": false,
+            "writeDiffMode": "advance",
+            "cells": [],
+            "statements": [
+              {
+                "id": "body/0",
+                "kind": "instruction",
+                "mode": "once",
+                "template": {
+                  "kind": "literal",
+                  "value": "leaf work"
+                },
+                "loc": {
+                  "start": {
+                    "line": 1,
+                    "column": 26
+                  },
+                  "end": {
+                    "line": 1,
+                    "column": 48
+                  }
+                }
+              }
+            ],
+            "children": [],
+            "newcopyAliases": [],
+            "imports": [],
+            "loc": {
+              "start": {
+                "line": 1,
+                "column": 8
+              },
+              "end": {
+                "line": 1,
+                "column": 51
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "dialog": {
+    "cursor": {
+      "user": 0,
+      "self": 0
+    },
+    "lastTurns": []
+  },
+  "cases": [
+    {
+      "name": "local",
+      "traversals": [
+        {
+          "enterCount": 1,
+          "guardCompleted": false,
+          "cells": {},
+          "frame": {
+            "actionStates": {
+              "body/0": {
+                "kind": "enter-node",
+                "status": "pending",
+                "stagedReturns": {},
+                "enterPhase": "target",
+                "preSnapshot": {
+                  "cells": {},
+                  "nodeStates": {},
+                  "channels": {},
+                  "unresolvedKeys": [],
+                  "capturingSeg": "body"
+                }
+              }
+            },
+            "evaluatorActionStates": {},
+            "pinTapes": {
+              "body": {}
+            }
+          },
+          "ownedChildren": [],
+          "ephemeralChildren": [
+            {
+              "enterCount": 1,
+              "guardCompleted": true,
+              "cells": {},
+              "frame": {
+                "actionStates": {
+                  "body/0": {
+                    "kind": "instruction",
+                    "status": "pending",
+                    "preSnapshot": {
+                      "cells": {},
+                      "nodeStates": {},
+                      "channels": {},
+                      "unresolvedKeys": [],
+                      "capturingSeg": "body"
+                    },
+                    "instructionPhase": "apply"
+                  }
+                },
+                "evaluatorActionStates": {},
+                "pinTapes": {
+                  "body": {}
+                }
+              },
+              "ownedChildren": [],
+              "ephemeralChildren": [],
+              "refChildren": [],
+              "enteredBy": {
+                "callerRef": "node:main:Main",
+                "actionId": "body/0"
+              },
+              "enterChannels": {
+                "args": {},
+                "returns": {},
+                "stagedReturns": {}
+              },
+              "ref": "node:main:Main.Local%23body%2F0"
+            }
+          ],
+          "refChildren": [],
+          "enterChannels": {
+            "args": {},
+            "returns": {},
+            "stagedReturns": {}
+          },
+          "ref": "arc:main:Main",
+          "phase": "entered",
+          "activeFrame": {
+            "activeRef": "node:main:Main.Local%23body%2F0",
+            "activeSeg": {
+              "kind": "deflectWhen",
+              "owner": "body/0"
+            }
+          }
+        }
+      ],
+      "instructions": [
+        {
+          "id": "instruction:[arc:main:Main]:[node:main:Main.Local%23body%2F0]:body/0",
+          "sourceRef": "node:main:Main.Local%23body%2F0",
+          "mode": "once",
+          "phase": "apply",
+          "text": "local work"
+        }
+      ]
+    },
+    {
+      "name": "imported",
+      "traversals": [
+        {
+          "enterCount": 1,
+          "guardCompleted": false,
+          "cells": {},
+          "frame": {
+            "actionStates": {
+              "body/0": {
+                "kind": "enter-node",
+                "status": "resolved"
+              },
+              "body/1": {
+                "kind": "enter-node",
+                "status": "pending",
+                "stagedReturns": {},
+                "enterPhase": "target",
+                "preSnapshot": {
+                  "cells": {},
+                  "nodeStates": {},
+                  "channels": {},
+                  "unresolvedKeys": [],
+                  "capturingSeg": "body"
+                }
+              }
+            },
+            "evaluatorActionStates": {},
+            "pinTapes": {
+              "body": {}
+            }
+          },
+          "ownedChildren": [],
+          "ephemeralChildren": [
+            {
+              "enterCount": 1,
+              "guardCompleted": true,
+              "state": "covered",
+              "cells": {},
+              "frame": {
+                "actionStates": {
+                  "body/0": {
+                    "kind": "instruction",
+                    "status": "resolved"
+                  }
+                },
+                "evaluatorActionStates": {},
+                "pinTapes": {}
+              },
+              "ownedChildren": [],
+              "ephemeralChildren": [],
+              "refChildren": [],
+              "enterChannels": {
+                "args": {},
+                "returns": {},
+                "stagedReturns": {}
+              },
+              "ref": "node:main:Main.Local%23body%2F0"
+            },
+            {
+              "enterCount": 1,
+              "guardCompleted": true,
+              "cells": {},
+              "frame": {
+                "actionStates": {
+                  "body/0": {
+                    "kind": "instruction",
+                    "status": "pending",
+                    "instructionPhase": "apply"
+                  }
+                },
+                "evaluatorActionStates": {},
+                "pinTapes": {
+                  "body": {}
+                }
+              },
+              "ownedChildren": [],
+              "ephemeralChildren": [],
+              "refChildren": [],
+              "enteredBy": {
+                "callerRef": "node:main:Main",
+                "actionId": "body/1"
+              },
+              "enterChannels": {
+                "args": {},
+                "returns": {},
+                "stagedReturns": {}
+              },
+              "ref": "node:main:Main.Helper%23body%2F1"
+            }
+          ],
+          "refChildren": [],
+          "enterChannels": {
+            "args": {},
+            "returns": {},
+            "stagedReturns": {}
+          },
+          "ref": "arc:main:Main",
+          "phase": "entered",
+          "activeFrame": {
+            "activeRef": "node:main:Main.Helper%23body%2F1",
+            "activeSeg": {
+              "kind": "deflectWhen",
+              "owner": "body/0"
+            }
+          }
+        }
+      ],
+      "instructions": [
+        {
+          "id": "instruction:[arc:main:Main]:[node:main:Main.Helper%23body%2F1]:body/0",
+          "sourceRef": "node:main:Main.Helper%23body%2F1",
+          "mode": "once",
+          "phase": "apply",
+          "text": "imported work"
+        }
+      ]
+    }
+  ]
+}
