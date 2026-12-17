@@ -18,7 +18,7 @@ import {
   makeWorkerHub,
   waitFor,
 } from "./helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 function gate() {
   let resolve!: () => void;
@@ -122,10 +122,7 @@ it.each(["replace source", "release execution"] as const)(
     );
     const pending = host.begin({
       principal: "owner",
-      projectDialog: async () => ({
-        cursor: { user: 0, self: 0 },
-        lastTurns: [],
-      }),
+      message: userMessage("start"),
     });
     // Observe either supported outcome without leaving cancellation unhandled.
     const outcome = pending.then(
@@ -635,10 +632,7 @@ it("shares a trigger role batch key and captures the multi-root workspace before
   try {
     const steps = await host.begin({
       principal: "owner",
-      projectDialog: async () => ({
-        cursor: { user: 0, self: 0 },
-        lastTurns: [],
-      }),
+      message: userMessage("start"),
     });
     const trigger = steps.find((step) => step.kind === "trigger");
     expect(trigger?.kind).toBe("trigger");
@@ -751,10 +745,7 @@ it.each(["role", "node"] as const)(
     try {
       const steps = await host.begin({
         principal: "owner",
-        projectDialog: async () => ({
-          cursor: { user: 0, self: 0 },
-          lastTurns: [],
-        }),
+        message: userMessage("start"),
       });
       const action = steps.find((step) => step.kind === "action");
       if (action?.kind !== "action") throw new Error("Expected action.");

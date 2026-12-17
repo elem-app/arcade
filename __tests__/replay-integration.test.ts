@@ -1,16 +1,33 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { parse } from "@elem-app/arc/parser";
-import { describe, expect, it } from "vitest";
-import { moduleHubFor, workEventsFor } from "./work-event-fixtures.js";
+import { describe, expect, it, vi } from "vitest";
+
+import type { RoutineDescriptor } from "../src/types/routine.js";
+import {
+  createTestArcHost,
+  moduleHubFor,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 import {
   ArcHostService,
   arcRunKey,
   DEFAULT_WORKER_ROLE,
   handoffCheckpoint,
+  InMemoryArcHostStore,
+  InMemoryHistoryStore,
   InMemoryReplayStore,
+  JsonFileArcHostStore,
+  JsonFileHistoryStore,
+  JsonFileReplayStore,
   type ArcRef,
   type ArcRunId,
   type ReplayStep,
+  type RoleWorker,
 } from "../src/testing.js";
 import {
   firstActivation,
@@ -23,6 +40,7 @@ import {
   answeringWorker,
   makeReplayHost,
   REPLAY_OWNER,
+  replayStores,
   TestingOperatorConnector,
 } from "./replay-helpers.js";
 
@@ -131,7 +149,7 @@ describe("replay end-to-end via the hub + a testing operator connector", () => {
     const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
     const input = {
       principal: REPLAY_OWNER,
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     };
     try {
       const first = (await host.begin(input))[0];
@@ -139,11 +157,9 @@ describe("replay end-to-end via the hub + a testing operator connector", () => {
       const gate = (await host.begin(input))[0];
       if (gate?.kind !== "handshake")
         throw new Error("Expected reentry choice");
-      const second = await host.resolveHandshake(
-        gate.handshakeId,
-        { runChoice: { action: "join", arcRunId: first.arcRunId } },
-        { projectDialog: input.projectDialog },
-      );
+      const second = await host.resolveHandshake(gate.handshakeId, {
+        runChoice: { action: "join", arcRunId: first.arcRunId },
+      });
       expect(second).toMatchObject({
         status: "ok",
         step: { kind: "action", reactivationCount: 1 },
@@ -417,6 +433,109 @@ it("replay.jump dispatches only changed work after a replayed instruction comple
   }
 });
 
+it.each(["memory", "json"] as const)(
+  "replay.jump dispatches private history across candidate role changes in %s storage",
+  async (kind) => {
+    const dir = await mkdtemp(join(tmpdir(), "jump-roles-"));
+    const stores = replayStores(kind, dir);
+    const host = await createTestArcHost(stores);
+    const worker = vi.fn<RoleWorker>(async (task) => {
+      if (task.kind !== "instruction") throw new Error("Expected instruction");
+      if (task.texts[0] === "Collect") {
+        for (const role of ["search", "review"])
+          await host.recordMessage(task.arcRunId, {
+            from: { kind: "role", role },
+            to: { kind: "audience", name: "originator" },
+            content: role + " notes",
+          });
+      } else if (task.texts[0] === "Original") {
+        await host.recordMessage(task.arcRunId, userMessage("source only"));
+      }
+      return { outcome: "completed" };
+    });
+    const { workerHub, historyStore } = makeWorkerHub({
+      arcHost: host,
+      workers: { search: worker, review: worker },
+    });
+    const script = (body: string) =>
+      parse(`"arc";
+      function Main() {
+        this.trigger = () => true;
+        this.hostParams = {workerRole:"search"};
+        $instruct("Collect");
+        ${body}
+      }`);
+    const completed = (id: ArcRunId) =>
+      waitFor(
+        async () =>
+          (await stores.store.getState(arcRunKey(id)))?.lifecycle ===
+          "completed",
+      );
+    try {
+      await host.registerArc("source", script('$instruct("Original");'));
+      const id = await firstActivation(
+        workerHub.submitInbound({
+          content: "shared",
+          metadata: { principal: REPLAY_OWNER },
+        }),
+      );
+      await completed(id);
+      const original = await historyStore.listEntries(id);
+      expect(original.map((entry) => entry.content)).toEqual([
+        "shared",
+        "search notes",
+        "review notes",
+        "source only",
+      ]);
+      await host.registerArc(
+        "candidate",
+        script(`
+        $instruct("Revise");
+        $enter(Review);
+        $instruct("Finish");
+        function Review() {
+          this.hostParams = {workerRole:"review"};
+          $instruct("Check");
+        }
+      `),
+      );
+      const jump = await host.jump(id, "arc:candidate:Main");
+      if (jump.status !== "compatible") throw new Error(jump.reason);
+      expect(jump.handoff).toBe("diverged");
+      expect(await historyStore.listEntries(jump.arcRunId)).toEqual(
+        original.slice(0, 3),
+      );
+      await workerHub.resume(jump.arcRunId);
+      await completed(jump.arcRunId);
+      const tasks = worker.mock.calls
+        .map(([task]) => task)
+        .filter((task) => task.arcRunId === jump.arcRunId);
+      const expected = (role: string, text: string) => ({
+        role,
+        texts: [text],
+        dialog: {
+          view: role,
+          cursor: { user: 1, self: 1 },
+          lastTurns: [
+            { role: "user", message: "shared" },
+            { role: "self", message: role + " notes" },
+          ],
+        },
+      });
+      expect(tasks).toMatchObject([
+        expected("search", "Revise"),
+        expected("review", "Check"),
+        expected("search", "Finish"),
+      ]);
+      expect(await historyStore.listEntries(id)).toEqual(original);
+    } finally {
+      await workerHub.stop();
+      await host.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 it("replay.jump never repeats a completed host operation when the following instruction changes", async () => {
   const { host } = await makeReplayHost();
   let executions = 0;
@@ -501,3 +620,289 @@ it("replay.jump never repeats a completed host operation when the following inst
     await host.stop();
   }
 });
+
+it.each(["memory", "json"])(
+  "restores the exact shared and private history across repeated rewinds with %s storage",
+  async (storage) => {
+    const root = await mkdtemp(join(tmpdir(), "rewind-history-"));
+    const stores = () =>
+      storage === "json"
+        ? {
+            historyStore: new JsonFileHistoryStore({
+              dir: join(root, "history"),
+            }),
+            replayStore: new JsonFileReplayStore({ dir: join(root, "replay") }),
+          }
+        : {
+            historyStore: new InMemoryHistoryStore(),
+            replayStore: new InMemoryReplayStore(),
+          };
+    const { historyStore, replayStore } = stores();
+    const store =
+      storage === "json"
+        ? new JsonFileArcHostStore({ dir: join(root, "host") })
+        : new InMemoryArcHostStore();
+    const host = await createTestArcHost({ store, replayStore, historyStore });
+    const seen: unknown[] = [];
+    const worker: RoleWorker = async (task) => {
+      if (seen.length === 0) {
+        for (const id of ["search", "review"])
+          await host.recordMessage(task.arcRunId, {
+            from: { kind: "role", role: id },
+            to: { kind: "audience", name: "originator" },
+            content: id,
+          });
+      } else if (seen.length === 1) {
+        await host.recordMessage(task.arcRunId, {
+          from: { kind: "role", role: "search" },
+          to: { kind: "audience", name: "originator" },
+          content: "abandoned",
+        });
+      }
+      seen.push(task.dialog);
+      return { outcome: "completed" };
+    };
+    const { workerHub } = makeWorkerHub({
+      arcHost: host,
+      workers: { search: worker, review: worker },
+    });
+    try {
+      await host.registerArc(
+        "project",
+        parse(`"arc";
+    function Project() {
+      this.trigger = () => {return true;};
+      this.hostParams = {workerRole:"search"};
+      $instruct(\`First\`);
+      $instruct(\`Second\`);
+      $enter(Review);
+      function Review() {
+        this.hostParams = {workerRole:"review"};
+        $instruct(\`Review\`);
+      }
+    }`),
+      );
+      const id = await firstActivation(
+        workerHub.submitInbound({
+          content: "shared",
+          metadata: { principal: REPLAY_OWNER },
+        }),
+      );
+      const completed = (run: ArcRunId) =>
+        waitFor(
+          async () =>
+            (await store.getState(arcRunKey(run)))?.lifecycle === "completed",
+        );
+      await completed(id);
+      await host.recordMessage(id, {
+        from: { kind: "audience", name: "originator" },
+        to: { kind: "arcade" },
+        content: "later",
+      });
+      const source = await historyStore.listEntries(id);
+      const checkpoints = await replayStore.listCheckpoints(id);
+      expect(checkpoints.map((c) => c.historyLength)).toEqual([
+        1, 1, 3, 4, 4, 4, 4,
+      ]);
+      const position = checkpoints[2]!.position;
+      const { arcRunId: fork } = await host.rewind(id, position);
+      expect(await historyStore.listEntries(fork)).toEqual(source.slice(0, 3));
+      await workerHub.resume(fork);
+      await completed(fork);
+      for (const [i, view] of ["search", "review"].entries())
+        expect(seen[3 + i]).toEqual({
+          view,
+          cursor: { user: 1, self: 1 },
+          lastTurns: [
+            { role: "user", message: "shared" },
+            { role: "self", message: view },
+          ],
+        });
+      const reopened =
+        storage === "json" ? stores() : { historyStore, replayStore };
+      const restarted = await createTestArcHost({ store, ...reopened });
+      const again = await restarted.rewind(fork, checkpoints[0]!.position);
+      expect(await reopened.historyStore.listEntries(again.arcRunId)).toEqual(
+        source.slice(0, 1),
+      );
+      const before = await host.listRunViews();
+      const append = historyStore.appendEntry.bind(historyStore);
+      const write = vi
+        .spyOn(historyStore, "appendEntry")
+        .mockImplementationOnce(append)
+        .mockRejectedValueOnce(new Error("copy failed"));
+      await expect(host.rewind(id, position)).rejects.toThrow("copy failed");
+      const failed = write.mock.calls[0]![0];
+      expect(await historyStore.listEntries(failed)).toEqual([]);
+      expect(await replayStore.listSteps(failed)).toEqual([]);
+      expect(await historyStore.listEntries(id)).toEqual(source);
+      for (const historyLength of [undefined, -1, 1.5]) {
+        const invalid = structuredClone(checkpoints);
+        Reflect.set(invalid[2]!, "historyLength", historyLength);
+        vi.spyOn(replayStore, "listCheckpoints").mockResolvedValueOnce(invalid);
+        await expect(host.rewind(id, position)).rejects.toThrow(/history/);
+      }
+      await historyStore.deleteRunData(id);
+      await expect(
+        host.verifyReplay(id, "arc:project:Project"),
+      ).rejects.toThrow(/history/);
+      await expect(host.rewind(id, position)).rejects.toThrow(/history/);
+      expect(await host.listRunViews()).toEqual(before);
+    } finally {
+      await workerHub.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(["role", "node"] as const)(
+  "routes nested role overrides and replays private dialog reads under %s isolation",
+  async (isolation) => {
+    const { host, replay, store } = await makeReplayHost();
+    const seen: RoutineDescriptor[] = [];
+    const { workerHub } = makeWorkerHub({
+      arcHost: host,
+      workerSlots: { default: "shared" },
+      fastTriggerBackend: null,
+      backends: {
+        shared: {
+          supportedSlotKinds: new Set(["default"]),
+          createWorker: () => ({
+            disposeRoutine: async () => {},
+            run: async ({ routine }) => {
+              const { task, role, arcRunId } = routine;
+              seen.push(routine);
+              if (seen.length === 1) {
+                for (const recipient of ["writer", "reviewer", "auditor"]) {
+                  await host.recordMessage(arcRunId, {
+                    ...userMessage(`${recipient} private`),
+                    to: { kind: "role", role: recipient },
+                  });
+                }
+              }
+              if (task.kind === "instruction") {
+                if (role === "reviewer") {
+                  await host.recordMessage(arcRunId, {
+                    from: { kind: "role", role },
+                    to: { kind: "audience", name: "originator" },
+                    content: "reviewer response",
+                  });
+                  await host.recordMessage(arcRunId, {
+                    ...userMessage("audit update"),
+                    to: { kind: "role", role: "auditor" },
+                  });
+                }
+                return { outcome: "completed" };
+              }
+              const request = task.requests[0]!;
+              return {
+                outcome: "completed",
+                semantic:
+                  request.kind === "judgment"
+                    ? { judgments: { [request.briefId]: true } }
+                    : {
+                        observations: {
+                          [request.briefId]: {
+                            status: "resolved",
+                            value: true,
+                          },
+                        },
+                      },
+              };
+            },
+          }),
+        },
+      },
+    });
+    try {
+      const script = `"arc"; function Main(){
+        this.trigger=()=>true;
+        this.hostParams={workerRole:"writer",contextIsolation:"${isolation}"};
+        let mark=Dialog.Cursor();
+        let approved=Bool();
+        $instruct("Prepare");
+        mark.$set(Dialog.cursor);
+        $instructLoop(\`Review \${Dialog.lastUserMessage}\`,{
+          hostParams:{workerRole:"reviewer"},
+          resolveWhen:()=>{
+            $observe(approved,\`Audit \${Dialog.lastUserMessage}\`,{hostParams:{workerRole:"auditor"}});
+            return approved && judge(\`Done \${Dialog.lastUserMessage}?\`);
+          }
+        });
+        if (Dialog.cursor.selfTurnsSince(mark)==0) $instruct(\`Publish \${Dialog.lastUserMessage}\`);
+      }`;
+      await host.registerArc("roles", parse(script));
+      const id = await firstActivation(
+        workerHub.submitInbound({
+          content: "shared",
+          metadata: { principal: REPLAY_OWNER },
+        }),
+      );
+      await waitFor(
+        async () =>
+          (await store.getState(arcRunKey(id)))?.lifecycle === "completed",
+      );
+      expect(seen.map((item) => item.role)).toEqual([
+        "writer",
+        "reviewer",
+        "auditor",
+        "reviewer",
+        "writer",
+      ]);
+      for (const { role, task } of seen) {
+        expect(task.contextIsolation).toBe(isolation);
+        expect(task.dialog.view).toBe(role);
+        expect(task.role).toBe(role);
+      }
+      const keys = seen.map((item) => item.contextKey);
+      expect(new Set(keys).size).toBe(3);
+      expect(keys[4]).toBe(keys[0]);
+      expect(keys[3]).toBe(keys[1]);
+      expect(seen[1]!.task).toMatchObject({
+        texts: ["Review reviewer private"],
+      });
+      const audit = seen[2]!.task;
+      expect(audit).not.toHaveProperty("activeInstruction");
+      expect(audit.dialog.lastTurns.map((t) => t.message)).toEqual([
+        "shared",
+        "auditor private",
+        "audit update",
+      ]);
+      expect(audit).toMatchObject({
+        requests: [{ question: "Audit auditor private" }],
+      });
+      expect(seen[3]!.task).toMatchObject({
+        requests: [{ question: "Done reviewer private?" }],
+        activeInstruction: {
+          role: "reviewer",
+          dialog: { cursor: { self: 1 } },
+        },
+      });
+      expect(seen[4]!.task).toMatchObject({
+        texts: ["Publish writer private"],
+        dialog: { cursor: { user: 2, self: 0 } },
+      });
+      const steps = await replay.listSteps(id);
+      for (const step of steps) expect(step).not.toHaveProperty("dialog");
+      expect(
+        (await replay.listCheckpoints(id)).map((cp) => cp.historyLength),
+      ).toEqual([1, 1, 4, 6, 6, 6, 6]);
+      await host.recordMessage(id, userMessage("later"));
+      expect(await host.verifyReplay(id, "arc:roles:Main")).toMatchObject({
+        status: "compatible",
+        handoff: "reproduced",
+      });
+      await host.registerArc(
+        "changed",
+        parse(script.replace('workerRole:"auditor"', 'workerRole:"writer"')),
+      );
+      expect(await host.verifyReplay(id, "arc:changed:Main")).toMatchObject({
+        status: "compatible",
+        handoff: "diverged",
+      });
+    } finally {
+      await workerHub.stop();
+      await host.stop();
+    }
+  },
+);

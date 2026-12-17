@@ -3,7 +3,7 @@ import { toArcRef, toNodeRef } from "@elem-app/arc/runtime";
 import { describe, expect, it } from "vitest";
 
 import { arcRunKey } from "../src/testing.js";
-import { beginActivatedDriver, projectorFor } from "./arc-host-helpers.js";
+import { beginActivatedDriver } from "./arc-host-helpers.js";
 import { makeReplayHost, userDialog } from "./replay-helpers.js";
 import { createTestArcHost } from "./work-event-fixtures.js";
 
@@ -51,7 +51,6 @@ describe("required deflection host acknowledgement", () => {
         expect(acknowledgements).toBe(0);
         driver = (
           await driver.advance({
-            dialog,
             input: {
               instructionCoverage: {},
               reports: [
@@ -98,7 +97,6 @@ describe("required deflection host acknowledgement", () => {
       const restored = await createTestArcHost({ store, replayStore: replay });
       const [restoredStep] = await restored.begin({
         arcRunId: driver.arcRunId,
-        projectDialog: projectorFor(dialog),
       });
       if (restoredStep?.kind !== "action")
         throw new Error("Expected action step.");
@@ -107,7 +105,7 @@ describe("required deflection host acknowledgement", () => {
         restoredStep.frontier.frontierId,
         {
           instructionCoverage: {},
-          projectDialog: projectorFor(dialog),
+
           reports: [
             {
               outcome: "completed",
@@ -136,7 +134,6 @@ describe("required deflection host acknowledgement", () => {
     const dialog = userDialog("start");
     const driver = await beginActivatedDriver(host, dialog);
     await driver.advance({
-      dialog,
       input: {
         instructionCoverage: {},
         reports: [

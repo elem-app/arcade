@@ -3,8 +3,8 @@ import type {
   ActionReport,
   ArcRef,
   ArcTraversalSet,
-  Dialog,
   NodeRef,
+  ProjectDialog,
   Runtime,
   TerminalBrief,
   TriggerBrief,
@@ -25,6 +25,7 @@ import type {
   TriggerReplayStep,
   TriggerReportStep,
 } from "../types/replay.js";
+import type { DialogSnapshot } from "./dialog-projection.js";
 import { nodeInfo, type NodeInfo } from "./document-runtime.js";
 import {
   recordActionOutput,
@@ -63,6 +64,12 @@ export class RecordingRuntime {
   readonly #arcRunId: ArcRunId;
   readonly #reactivationCount: number;
 
+  // Each recorder drives one execution. Select the snapshot immediately before
+  // the synchronous runtime call, using the same boundary for the replay record.
+  #snapshot!: DialogSnapshot;
+  readonly #projectDialog: ProjectDialog = (params) =>
+    this.#snapshot.projectDialog(params);
+
   #hostModules: HostModuleState = { calls: [] };
 
   /** Bind canonical host module facts independently of optional replay history. */
@@ -81,7 +88,7 @@ export class RecordingRuntime {
   >();
   readonly #actionBriefPosition = new WeakMap<
     ActionBrief | TerminalBrief,
-    ActionReplayPosition
+    { position: ActionReplayPosition; historyLength: number }
   >();
 
   constructor(
@@ -107,10 +114,15 @@ export class RecordingRuntime {
   /** Begin a trigger probe; buffers its start inputs and first brief. */
   async startTrigger(
     traversals: ArcTraversalSet,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     opts: { arcRefs?: readonly ArcRef[] } = {},
   ): Promise<TriggerBrief> {
-    const brief = this.#runtime.startTrigger(traversals, dialog, opts);
+    this.#snapshot = snapshot;
+    const brief = this.#runtime.startTrigger(
+      traversals,
+      this.#projectDialog,
+      opts,
+    );
     this.#triggerBuffer.push(
       recordTriggerStart(
         {
@@ -118,7 +130,7 @@ export class RecordingRuntime {
           index: 0,
           reactivationCount: this.#reactivationCount,
         },
-        dialog,
+        { start: 0, end: snapshot.historyLength },
         opts.arcRefs,
       ),
     );
@@ -130,7 +142,7 @@ export class RecordingRuntime {
     };
     this.#triggerBriefPosition.set(brief, position);
     this.#triggerBuffer.push(
-      recordTriggerOutput(position, brief, dialog, this.#hostModules),
+      recordTriggerOutput(position, brief, this.#hostModules),
     );
     return brief;
   }
@@ -139,20 +151,21 @@ export class RecordingRuntime {
   async progressTrigger(
     brief: TriggerBrief,
     report: TriggerReport,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     origin: TriggerReportStep["origin"],
     moduleEffect?: HostModuleEffect,
   ): Promise<TriggerBrief> {
     const position = this.#triggerBriefPosition.get(brief);
     if (!position)
       throw new Error("Recording trigger progress for an unknown brief.");
-    const next = this.#runtime.progressTrigger(brief, report, dialog);
+    this.#snapshot = snapshot;
+    const next = this.#runtime.progressTrigger(brief, report);
     const admitted = this.#advanceHostModules(next, moduleEffect);
     this.#triggerBuffer.push(
       recordReport({
         kind: "trigger-report",
         position,
-        dialog,
+        historyRange: { start: 0, end: snapshot.historyLength },
         report,
         origin,
         ...(admitted ? { moduleEffect } : {}),
@@ -167,7 +180,7 @@ export class RecordingRuntime {
       };
       this.#triggerBriefPosition.set(next, nextPosition);
       this.#triggerBuffer.push(
-        recordTriggerOutput(nextPosition, next, dialog, this.#hostModules),
+        recordTriggerOutput(nextPosition, next, this.#hostModules),
       );
     }
     return next;
@@ -184,9 +197,10 @@ export class RecordingRuntime {
   probeTrigger(
     brief: TriggerBrief,
     report: TriggerReport,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
   ): TriggerBrief {
-    return this.#runtime.progressTrigger(brief, report, dialog);
+    this.#snapshot = snapshot;
+    return this.#runtime.progressTrigger(brief, report);
   }
 
   /**
@@ -205,7 +219,10 @@ export class RecordingRuntime {
    * Action checkpoint 0 (the trigger stage's terminal traversals) is seeded by
    * the first `start` call, so this only flushes the trigger stream.
    */
-  async flushTrigger(steps: readonly TriggerReplayStep[]): Promise<void> {
+  async flushTrigger(
+    steps: readonly TriggerReplayStep[],
+    base: number,
+  ): Promise<void> {
     for (const record of [...steps]
       .reverse()
       .find((step) => step.kind === "trigger-brief")?.hostModules.calls ?? []) {
@@ -218,7 +235,16 @@ export class RecordingRuntime {
     }
     if (!this.#replayStore) return;
     for (const step of steps) {
-      await this.#replayStore.appendStep(this.#arcRunId, step);
+      // The buffer is probe-relative and may be shared by several selected runs.
+      await this.#replayStore.appendStep(
+        this.#arcRunId,
+        step.kind === "trigger-brief"
+          ? step
+          : {
+              ...step,
+              historyRange: { start: base, end: base + step.historyRange.end },
+            },
+      );
     }
   }
 
@@ -232,17 +258,17 @@ export class RecordingRuntime {
    */
   async start(
     traversals: ArcTraversalSet,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
   ): Promise<ActionBrief | TerminalBrief> {
-    const brief = this.#runtime.start(traversals, dialog);
+    this.#snapshot = snapshot;
+    const brief = this.#runtime.start(traversals, this.#projectDialog);
     this.#advanceHostModules(brief, undefined, true);
     if (!this.#replayStore) return brief;
 
     const matched = await this.#findCheckpointPosition(traversals);
     if (matched === undefined) {
-      await this.#putCheckpoint(0, traversals);
-      await this.#recordActionOutput(1, brief, dialog);
-      this.#actionBriefPosition.set(brief, this.#actionPosition(1));
+      await this.#putCheckpoint(0, traversals, snapshot.historyLength);
+      await this.#recordActionOutput(1, brief, snapshot.historyLength);
       return brief;
     }
     // Sleep start can update this checkpoint before the run commit succeeds.
@@ -258,8 +284,7 @@ export class RecordingRuntime {
     );
     // A successor at the activation seed has not recorded its first output yet.
     if (matched === 0) {
-      await this.#recordActionOutput(1, brief, dialog);
-      this.#actionBriefPosition.set(brief, this.#actionPosition(1));
+      await this.#recordActionOutput(1, brief, snapshot.historyLength);
       return brief;
     }
     if (
@@ -270,15 +295,17 @@ export class RecordingRuntime {
       )
     ) {
       const index = matched + 1;
-      await this.#recordActionOutput(index, brief, dialog);
-      this.#actionBriefPosition.set(brief, this.#actionPosition(index));
+      await this.#recordActionOutput(index, brief, snapshot.historyLength);
       return brief;
     }
     // Re-entry: the brief and its checkpoint at this position are already
     // recorded. Bind the freshly emitted brief object to its position without
-    // re-recording — the recorded step's dialog may differ from this reactivation's.
+    // re-recording — preserve the original checkpoint boundary.
     const index = matched;
-    this.#actionBriefPosition.set(brief, this.#actionPosition(index));
+    this.#actionBriefPosition.set(brief, {
+      position: this.#actionPosition(index),
+      historyLength: snapshot.historyLength,
+    });
     return brief;
   }
 
@@ -289,7 +316,7 @@ export class RecordingRuntime {
   async progress(
     brief: ActionBrief,
     report: ActionReport,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     origin: ActionReportStep["origin"],
     opts: {
       /** Checks execution admission immediately before runtime progress. */
@@ -303,14 +330,15 @@ export class RecordingRuntime {
     } = {},
   ): Promise<ActionBrief | TerminalBrief> {
     const position = this.#replayStore
-      ? (this.#actionBriefPosition.get(brief) ??
+      ? (this.#actionBriefPosition.get(brief)?.position ??
         (await this.#derivePosition(brief.traversals)))
       : undefined;
     if (this.#replayStore && position === undefined)
       throw new Error("Recording action progress for an unknown brief.");
     opts.beforeProgress?.();
     const validation = validateActionReport(brief, report);
-    const next = this.#runtime.progress(brief, report, dialog);
+    this.#snapshot = snapshot;
+    const next = this.#runtime.progress(brief, report);
     const admitted = this.#advanceHostModules(
       next,
       validation.rejected ? undefined : opts.moduleEffect,
@@ -320,14 +348,13 @@ export class RecordingRuntime {
       await this.#recordActionReport(
         position.index,
         report,
-        dialog,
         origin,
         admitted ? opts.moduleEffect : undefined,
       );
-      await this.#recordActionOutput(position.index + 1, next, dialog);
-      this.#actionBriefPosition.set(
+      await this.#recordActionOutput(
+        position.index + 1,
         next,
-        this.#actionPosition(position.index + 1),
+        snapshot.historyLength,
       );
     }
     return next;
@@ -369,38 +396,45 @@ export class RecordingRuntime {
       return;
     }
     if (!("canProgress" in brief) || !this.#replayStore) return;
-    const position = this.#actionBriefPosition.get(brief);
-    if (!position)
+    const recorded = this.#actionBriefPosition.get(brief);
+    if (!recorded)
       throw new Error("Capturing host module state for an unknown output.");
+    const { position, historyLength } = recorded;
     if (brief.canProgress)
       await this.#replayStore.updateCheckpointHostModules(
         this.#arcRunId,
         position,
         structuredClone(this.#hostModules),
       );
-    else await this.#putCheckpoint(position.index, brief.traversals);
+    else
+      await this.#putCheckpoint(
+        position.index,
+        brief.traversals,
+        historyLength,
+      );
   }
 
   async #recordActionOutput(
     index: number,
     brief: ActionBrief | TerminalBrief,
-    dialog: Dialog,
+    historyLength: number,
   ): Promise<void> {
     if (!this.#replayStore) return;
     const position = this.#actionPosition(index);
+    this.#actionBriefPosition.set(brief, { position, historyLength });
     await this.#replayStore.appendStep(
       this.#arcRunId,
-      recordActionOutput(position, brief, dialog),
+      recordActionOutput(position, brief),
     );
     // Terminal host module retirement belongs to the host; it captures that checkpoint
     // after applying its lifecycle policy and before committing run state.
-    if (brief.canProgress) await this.#putCheckpoint(index, brief.traversals);
+    if (brief.canProgress)
+      await this.#putCheckpoint(index, brief.traversals, historyLength);
   }
 
   async #recordActionReport(
     index: number,
     report: ActionReport,
-    dialog: Dialog,
     origin: ActionReportStep["origin"],
     moduleEffect?: HostModuleEffect,
   ): Promise<void> {
@@ -410,7 +444,6 @@ export class RecordingRuntime {
       recordReport({
         kind: "action-report",
         position: this.#actionPosition(index),
-        dialog,
         report,
         origin,
         ...(moduleEffect === undefined ? {} : { moduleEffect }),
@@ -421,6 +454,7 @@ export class RecordingRuntime {
   async #putCheckpoint(
     index: number,
     traversals: ArcTraversalSet,
+    historyLength: number,
   ): Promise<void> {
     if (!this.#replayStore) return;
     await this.#replayStore.putCheckpoint(
@@ -429,6 +463,7 @@ export class RecordingRuntime {
         this.#actionPosition(index),
         traversals,
         this.#hostModules,
+        historyLength,
       ),
     );
   }

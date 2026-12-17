@@ -1,14 +1,19 @@
 import { parse } from "@elem-app/arc/parser";
 import { toArcRef } from "@elem-app/arc/runtime";
 import { describe, expect, it, vi } from "vitest";
-import { createTestArcHost, workEventsFor } from "./work-event-fixtures.js";
+import {
+  createTestArcHost,
+  historyFor,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 import {
   ArcHostService,
   DEFAULT_WORKER_ROLE,
   HandshakeStore,
   InMemoryArcHostStore,
-  InMemoryHistoryStore,
+  InMemoryReplayStore,
   probeRetention,
   projectDialog,
   type InboundLifecycleEvent,
@@ -729,7 +734,7 @@ describe("Inbound submission and messaging", () => {
           contextIsolation: "role",
         });
       }
-      const historyStore = new InMemoryHistoryStore();
+      const historyStore = historyFor(arcHost);
       const historyEntered = deferred();
       const releaseHistory = deferred();
       const cleanupEntered = deferred();
@@ -747,13 +752,13 @@ describe("Inbound submission and messaging", () => {
           return append(arcRunId, entry);
         },
       );
-      const releaseAction = arcHost.releaseAction.bind(arcHost);
-      vi.spyOn(arcHost, "releaseAction").mockImplementation(async (...args) => {
-        if (outcome === "failed" && args[0] === firstRunId) {
+      const cleanup = historyStore.deleteRunData.bind(historyStore);
+      vi.spyOn(historyStore, "deleteRunData").mockImplementation(async (id) => {
+        if (outcome === "failed" && id === firstRunId) {
           cleanupEntered.resolve();
           await releaseCleanup.promise;
         }
-        return releaseAction(...args);
+        return cleanup(id);
       });
       const worker = vi.fn<RoleWorker>(async () => {
         await releaseWorkers.promise;
@@ -761,7 +766,6 @@ describe("Inbound submission and messaging", () => {
       });
       const { workerHub } = makeWorkerHub({
         arcHost,
-        historyStore,
         workers: { researcher: worker },
       });
       let first: Promise<unknown> | undefined;
@@ -867,21 +871,15 @@ describe("Inbound submission and messaging", () => {
       contextIsolation: "role",
     });
     await arcHost.registerArc("second", parse(WATCH_SOURCE));
-    const historyStore = new InMemoryHistoryStore();
-    const historyEntered = deferred();
-    const releaseHistory = deferred();
-    const append = historyStore.appendEntry.bind(historyStore);
-    vi.spyOn(historyStore, "appendEntry").mockImplementationOnce(
-      async (...args) => {
-        historyEntered.resolve();
-        await releaseHistory.promise;
-        return append(...args);
-      },
-    );
-    const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
+    const workerStarted = deferred();
+    const releaseWorker = deferred();
+    const worker = vi.fn<RoleWorker>(async () => {
+      workerStarted.resolve();
+      await releaseWorker.promise;
+      return { outcome: "completed" };
+    });
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
     try {
@@ -894,7 +892,11 @@ describe("Inbound submission and messaging", () => {
       const gate = (await iterator.next()).value;
       if (gate?.kind !== "handshake-required")
         throw new Error("Expected the first branch's workspace handshake");
-      await historyEntered.promise;
+      await workerStarted.promise;
+      const activated = (await iterator.next()).value;
+      if (activated?.kind !== "activated")
+        throw new Error("Expected activation");
+      expect(activated.reactivationCount).toBe(0);
       await expect(
         workerHub.handshake(gate.handshakeId, { decline: true }),
       ).resolves.toEqual({ status: "ok" });
@@ -907,11 +909,8 @@ describe("Inbound submission and messaging", () => {
         handshakeId: gate.handshakeId,
         outcome: "declined",
       });
-      releaseHistory.resolve();
-      const activated = (await iterator.next()).value;
-      if (activated?.kind !== "activated")
-        throw new Error("Expected the initial fork's remaining activation");
-      expect(activated.reactivationCount).toBe(0);
+      releaseWorker.resolve();
+
       await expect(iterator.next()).resolves.toEqual({
         done: true,
         value: undefined,
@@ -922,7 +921,7 @@ describe("Inbound submission and messaging", () => {
       });
       expect(worker).toHaveBeenCalledTimes(1);
     } finally {
-      releaseHistory.resolve();
+      releaseWorker.resolve();
       await workerHub.stop();
       await arcHost.stop();
     }
@@ -1134,11 +1133,10 @@ function Main() {
   it("records outbound answers in history without starting a new turn", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const begin = vi.spyOn(arcHost, "begin");
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     let answer: Promise<string | void>;
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: {
         researcher: async (_task, _context, effects) => {
           answer = effects.emit({
@@ -1184,15 +1182,15 @@ function Main() {
     expect(entries).toContainEqual(
       expect.objectContaining({
         from: { kind: "audience", name: "supervisor", ofRole: "researcher" },
-        to: { kind: "role", id: "researcher" },
+        to: { kind: "role", role: "researcher" },
         content: "42",
       }),
     );
     expect(
-      projectDialog(entries, { roleId: "researcher" }).lastTurns.at(-1),
+      projectDialog(entries, { role: "researcher" }).lastTurns.at(-1),
     ).toEqual({ role: "self", message: "(forwarded from supervisor) 42" });
     expect(
-      projectDialog(entries, { roleId: "archivist" }).lastTurns,
+      projectDialog(entries, { role: "archivist" }).lastTurns,
     ).not.toContainEqual({
       role: "self",
       message: "(forwarded from supervisor) 42",
@@ -1202,11 +1200,10 @@ function Main() {
   it("projects originator answers as user turns", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const begin = vi.spyOn(arcHost, "begin");
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     let answer: Promise<string | void>;
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: {
         researcher: async (_task, _context, effects) => {
           answer = effects.emit({
@@ -1252,29 +1249,28 @@ function Main() {
     expect(entries).toContainEqual(
       expect.objectContaining({
         from: { kind: "audience", name: "originator" },
-        to: { kind: "role", id: "researcher" },
+        to: { kind: "role", role: "researcher" },
         content: "yes, proceed",
       }),
     );
     expect(
-      projectDialog(entries, { roleId: "researcher" }).lastTurns.at(-1),
+      projectDialog(entries, { role: "researcher" }).lastTurns.at(-1),
     ).toEqual({ role: "user", message: "yes, proceed" });
     // The originator's answer is private to the asker, not a run-level turn.
     expect(
-      projectDialog(entries, { roleId: "archivist" }).lastTurns,
+      projectDialog(entries, { role: "archivist" }).lastTurns,
     ).not.toContainEqual({ role: "user", message: "yes, proceed" });
   });
 
   it("rejects stale ask-targeted inbound without starting a new turn", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const begin = vi.spyOn(arcHost, "begin");
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const worker = vi.fn<RoleWorker>(async () => ({
       outcome: "completed",
     }));
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
 
@@ -1303,7 +1299,7 @@ function Main() {
     const { logger, records } = createCapturingLogger("info");
     const arcHost = await createTestArcHost({ store, logger });
     await arcHost.registerArc("greet", parse(GREET_SOURCE));
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const calls: string[] = [];
     const begin = vi
       .spyOn(arcHost, "begin")
@@ -1316,7 +1312,6 @@ function Main() {
     }));
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { greeter: worker },
     });
 
@@ -1359,11 +1354,10 @@ function Main() {
 
   it("rejects generic run-targeted inbound before history or the arc host", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
 
@@ -1396,11 +1390,10 @@ function Main() {
   it("rejects free inbound carrying ask correlation before the arc host", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const begin = vi.spyOn(arcHost, "begin");
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
 
@@ -1428,11 +1421,10 @@ function Main() {
   it("treats outboundMessageId as opaque free metadata and never as targeted correlation", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const begin = vi.spyOn(arcHost, "begin");
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
 
@@ -1474,7 +1466,7 @@ function Main() {
   it("attaches to an active run immediately without actioning or history mutation", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const begin = vi.spyOn(arcHost, "begin");
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     let releaseWorker!: () => void;
     let markWorkerStarted!: () => void;
     const workerStarted = new Promise<void>((resolve) => {
@@ -1489,7 +1481,6 @@ function Main() {
     );
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
     const outbound = vi.fn();
@@ -1642,7 +1633,7 @@ function Main() {
 
   it("attaches while a worker waits on an ask without re-asking or invoking another worker", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     let askId: string | undefined;
     let markAskSeen!: () => void;
     const askSeen = new Promise<void>((resolve) => {
@@ -1658,7 +1649,6 @@ function Main() {
     });
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
     workerHub.registerOutboundHandler(
@@ -2313,11 +2303,10 @@ function Main() {
     const { logger, records } = createCapturingLogger("info");
     const arcHost = await createTestArcHost({ store, logger });
     await arcHost.registerArc("greet", parse(GREET_SOURCE));
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const emitted: OutboundMessage[] = [];
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: {
         greeter: async () => ({ outcome: "completed" }),
       },
@@ -2374,7 +2363,7 @@ describe("source deletion during admission", () => {
       if (kind === "run-choice")
         await host.begin({
           principal: ALICE_OWNER,
-          projectDialog: async () => dialog,
+          message: userMessage(dialog),
         });
       if (kind === "arc-choice") await host.registerArc("sibling", source);
       const { workerHub } = makeWorkerHub({ arcHost: host });
@@ -2451,7 +2440,7 @@ describe("source deletion during admission", () => {
     await host.registerArc("removed", source);
     const [started] = await host.begin({
       principal: ALICE_OWNER,
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     });
     if (started?.kind !== "action") throw new Error("Expected action");
     const { workerHub } = makeWorkerHub({ arcHost: host });
@@ -2572,7 +2561,7 @@ describe("source deletion during admission", () => {
           ? (
               await host.begin({
                 principal: ALICE_OWNER,
-                projectDialog: async () => dialog,
+                message: userMessage(dialog),
               })
             )[0]
           : undefined;
@@ -2708,4 +2697,96 @@ describe("source deletion during admission", () => {
       await workerHub.stop();
     }
   });
+});
+
+it("carries the whole trigger conversation through later rounds and into each activated run", async () => {
+  const replay = new InMemoryReplayStore();
+  const host = await createTestArcHost({
+    store: new InMemoryArcHostStore(),
+    replayStore: replay,
+  });
+  const history = historyFor(host);
+  const asked = deferred<OutboundMessage>();
+  const rounds: string[][] = [];
+  const actions = new Map<string, { id: string; turns: string[] }>();
+  const worker: RoleWorker = async (task, _context, effects) => {
+    const turns = task.dialog.lastTurns.map((turn) => turn.message);
+    if (task.kind === "semantic") {
+      rounds.push(turns);
+      if (rounds.length === 1)
+        await effects.emit({
+          situation: { audience: "originator", cause: "question" },
+          content: "Which scope?",
+        });
+      return {
+        outcome: "completed",
+        semantic: {
+          judgments: Object.fromEntries(
+            task.requests.map((r) => [r.briefId, true]),
+          ),
+        },
+      };
+    }
+    actions.set(task.role, { id: task.arcRunId, turns });
+    return { outcome: "completed" };
+  };
+  const { workerHub } = makeWorkerHub({
+    arcHost: host,
+    workers: { [DEFAULT_WORKER_ROLE]: worker, other: worker },
+  });
+  try {
+    await host.registerArc(
+      "probe",
+      parse(`"arc";
+      function Main(){ this.trigger=()=>judge("first?") && judge("second?"); $instruct("Do work."); }
+      function Sibling(){ this.trigger=()=>true; this.hostParams={workerRole:"other"}; $instruct("Sibling task."); }
+    `),
+    );
+    workerHub.registerOutboundHandler(
+      { role: "*", audience: "*", cause: "*" },
+      (message) => asked.resolve(message),
+    );
+    const pending = collectAsync(
+      workerHub.submitInbound({
+        content: "run",
+        metadata: { principal: ALICE_OWNER, activationPolicy: "all" },
+      }),
+    );
+    const question = await asked.promise;
+    await collectAsync(
+      workerHub.submitInbound({
+        arcRunId: question.arcRunId,
+        content: "quarterly",
+        metadata: { askId: question.metadata!.askId },
+      }),
+    );
+    expect(
+      (await pending).filter((event) => event.kind === "activated"),
+    ).toHaveLength(2);
+    await waitFor(() => actions.size === 2);
+    const conversation = ["run", "Which scope?", "quarterly"];
+    expect(rounds).toEqual([["run"], conversation]);
+    const main = actions.get(DEFAULT_WORKER_ROLE)!;
+    const sibling = actions.get("other")!;
+    expect(main.turns).toEqual(conversation);
+    expect(sibling.turns).toEqual(["run"]);
+    expect(await history.listEntries(question.arcRunId)).toEqual([]);
+    const entries = await history.listEntries(main.id);
+    expect(entries.map((entry) => entry.content)).toEqual(conversation);
+    expect(await history.listEntries(sibling.id)).toEqual(entries);
+    for (const { id } of actions.values()) {
+      expect((await replay.listCheckpoints(id))[0]?.historyLength).toBe(3);
+    }
+    await host.recordMessage(main.id, userMessage("later"));
+    expect(await history.listEntries(sibling.id)).toEqual(entries);
+    const fork = await host.rewind(main.id, {
+      stage: "action",
+      index: 1,
+      reactivationCount: 0,
+    });
+    expect(await history.listEntries(fork.arcRunId)).toEqual(entries);
+  } finally {
+    await workerHub.stop();
+    await host.stop();
+  }
 });

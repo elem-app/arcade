@@ -12,15 +12,12 @@ import {
   WorkEventService,
   probeRetention,
 } from "../src/testing.js";
-import {
-  beginActivatedDriver,
-  beginDriver,
-  projectorFor,
-} from "./arc-host-helpers.js";
+import { beginActivatedDriver, beginDriver } from "./arc-host-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {
   createTestArcHost,
   moduleHubFor,
+  userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
 
@@ -476,7 +473,6 @@ describe("Host module and execution-control work events", () => {
         const input = {
           hostCallId: record.call.hostCallId,
           hostCallOutcome: { kind: "resolution" as const, value: 1 },
-          projectDialog: projectorFor(moduleEventDialog),
         };
         const next = await host.advanceAction(
           driver.arcRunId,
@@ -559,7 +555,6 @@ describe("Host module and execution-control work events", () => {
             host.advanceAction(driver.arcRunId, driver.frontier.frontierId, {
               hostCallId: record.call.hostCallId,
               hostCallOutcome: { kind: "resolution", value: 1 },
-              projectDialog: projectorFor(moduleEventDialog),
             }),
           ).rejects.toThrow("publication commit failed");
         }
@@ -591,7 +586,6 @@ describe("Host module and execution-control work events", () => {
             outcome === "failure"
               ? { kind: "failure", reason: "failed" }
               : { kind: "resolution", value: "wrong type" },
-          projectDialog: projectorFor(moduleEventDialog),
         });
         const events = await workEventsFor(host).list(driver.arcRunId);
         expect(
@@ -639,11 +633,7 @@ describe("Host module and execution-control work events", () => {
         store,
       );
       try {
-        const driver = await beginDriver(
-          restored.host,
-          initial.arcRunId,
-          moduleEventDialog,
-        );
+        const driver = await beginDriver(restored.host, initial.arcRunId);
         const record = (await store.getState(arcRunKey(driver.arcRunId)))!
           .hostModules.calls[0]!;
         const calls = (
@@ -662,7 +652,6 @@ describe("Host module and execution-control work events", () => {
           {
             hostCallId: record.call.hostCallId,
             hostCallOutcome: { kind: "resolution", value: 1 },
-            projectDialog: projectorFor(moduleEventDialog),
           },
         );
         expect(
@@ -691,7 +680,7 @@ describe("Host module and execution-control work events", () => {
       );
       const first = await beginActivatedDriver(host, moduleEventDialog);
       await host.releaseAction(first.arcRunId, first.frontier.frontierId);
-      await beginDriver(host, first.arcRunId, moduleEventDialog);
+      await beginDriver(host, first.arcRunId);
       expect(
         events.some((event) => event.kind.startsWith("host-module:")),
       ).toBe(false);
@@ -767,8 +756,7 @@ describe("Host module and execution-control work events", () => {
         )!;
         clock.advanceTo(1100);
         clock.fireDue();
-        driver = (await driver.deliverEffects({ dialog: moduleEventDialog }))
-          .driver;
+        driver = (await driver.deliverEffects()).driver;
         const judgment = driver.frontier.briefs.judgments[0]!;
         const before = await workEventsFor(host).list(driver.arcRunId);
         expect(
@@ -778,12 +766,10 @@ describe("Host module and execution-control work events", () => {
         ).toEqual(["resolution", "interruption"]);
         clock.advanceTo(1200);
         clock.fireDue();
-        driver = (await driver.deliverEffects({ dialog: moduleEventDialog }))
-          .driver;
+        driver = (await driver.deliverEffects()).driver;
         expect(await workEventsFor(host).list(driver.arcRunId)).toEqual(before);
         driver = (
           await driver.advance({
-            dialog: moduleEventDialog,
             input: {
               reports: [
                 {
@@ -824,14 +810,13 @@ describe("Host module and execution-control work events", () => {
             {
               reports: [],
               instructionCoverage: {},
-              projectDialog: projectorFor(moduleEventDialog),
             },
           );
           expect(await workEventsFor(host).list(driver.arcRunId)).toEqual(
             after,
           );
           await host.releaseAction(driver.arcRunId, driver.frontier.frontierId);
-          await beginDriver(host, driver.arcRunId, moduleEventDialog);
+          await beginDriver(host, driver.arcRunId);
           const renewed = (await workEventsFor(host).list(driver.arcRunId))
             .slice(after.length)
             .filter((event) => event.kind === "host-module:call");
@@ -873,7 +858,6 @@ describe("Host module and execution-control work events", () => {
           await write(key, state);
         };
         const advancing = driver.advance({
-          dialog: moduleEventDialog,
           input: {
             reports: [
               {
@@ -897,7 +881,6 @@ describe("Host module and execution-control work events", () => {
             {
               reports: [],
               instructionCoverage: {},
-              projectDialog: projectorFor(moduleEventDialog),
             },
           );
         }
@@ -1501,10 +1484,7 @@ describe("Run work event publication", () => {
     });
     await host.begin({
       principal: "operator-owner",
-      projectDialog: projectorFor({
-        cursor: { user: 0, self: 0 },
-        lastTurns: [],
-      }),
+      message: userMessage("start"),
     });
     await waitFor(() => events.at(-1)?.kind === "run:completed");
     expect(events[0]).toMatchObject({ kind: "run:started", route: "fresh" });
@@ -1514,10 +1494,6 @@ describe("Run work event publication", () => {
     await expect(
       host.begin({
         arcRunId: events[0]!.arcRunId,
-        projectDialog: projectorFor({
-          cursor: { user: 0, self: 0 },
-          lastTurns: [],
-        }),
       }),
     ).resolves.toEqual([]);
     expect(events).toHaveLength(eventCount);
@@ -1850,10 +1826,7 @@ describe("Run work event publication", () => {
       });
     const steps = await host.begin({
       principal: ALICE_OWNER,
-      projectDialog: projectorFor({
-        cursor: { user: 0, self: 0 },
-        lastTurns: [],
-      }),
+      message: userMessage("start"),
     });
     readInstruction.mockRestore();
     const step = steps[0];
@@ -1888,7 +1861,6 @@ describe("Run work event publication", () => {
     };
     await expect(
       driver.advance({
-        dialog,
         input: {
           reports: [],
           instructionCoverage: {

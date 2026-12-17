@@ -14,6 +14,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
+import { userMessage } from "./work-event-fixtures.js";
 
 import {
   alignActionReplay,
@@ -140,10 +141,9 @@ describe("exact self-replay (determinism anchor)", () => {
           document: parse('"arc"; function C(){this.trigger=()=>judge("C?");}'),
         },
       ]);
-      const projectDialog = async () => userDialog("start");
       const [trigger] = await env.host.begin({
         principal: REPLAY_OWNER,
-        projectDialog,
+        message: userMessage("start"),
       });
       if (trigger?.kind !== "trigger")
         throw new Error("Expected trigger judgments.");
@@ -154,7 +154,6 @@ describe("exact self-replay (determinism anchor)", () => {
         "C?",
       ]);
       const [run] = await env.host.advanceTrigger(trigger.arcRunId, {
-        projectDialog,
         reports: [
           {
             outcome: "completed",
@@ -216,7 +215,7 @@ describe("exact self-replay (determinism anchor)", () => {
       const runs = await env.host.begin({
         principal: REPLAY_OWNER,
         activationPolicy: "all",
-        projectDialog: async () => userDialog("start"),
+        message: userMessage("start"),
       });
       const actions = runs.filter((s) => s.kind === "action");
       expect(actions.map((s) => s.frontier.arcRef)).toEqual([a, b]);
@@ -234,7 +233,6 @@ describe("exact self-replay (determinism anchor)", () => {
   });
   it("preserves untargeted root order when different kinds of trigger work converge on judgments", async () => {
     const env = await makeReplayHost();
-    const projectDialog = async () => userDialog("start");
     try {
       await env.host.registerArc(
         "entry",
@@ -244,13 +242,12 @@ describe("exact self-replay (determinism anchor)", () => {
       );
       const [first] = await env.host.begin({
         principal: REPLAY_OWNER,
-        projectDialog,
+        message: userMessage("start"),
       });
       if (first?.kind !== "trigger")
         throw new Error("Expected an observation and a judgment.");
       const { observations, judgments } = first.frontier.briefs;
       const [second] = await env.host.advanceTrigger(first.arcRunId, {
-        projectDialog,
         reports: [
           {
             outcome: "completed",
@@ -268,7 +265,6 @@ describe("exact self-replay (determinism anchor)", () => {
       const ready = second.frontier.briefs.judgments;
       expect(ready.map((j) => j.question)).toEqual(["A ready?", "B ready?"]);
       const [action] = await env.host.advanceTrigger(second.arcRunId, {
-        projectDialog,
         reports: [
           {
             outcome: "completed",
@@ -299,7 +295,7 @@ describe("exact self-replay (determinism anchor)", () => {
       const steps = await env.host.begin({
         principal: REPLAY_OWNER,
         arcRefs: [ref],
-        projectDialog: async () => userDialog("start"),
+        message: userMessage("start"),
       });
       const step = steps[0];
       if (step?.kind !== "action") throw new Error("Expected selected action.");
@@ -311,7 +307,7 @@ describe("exact self-replay (determinism anchor)", () => {
       expect(recorded[0]).toEqual({
         kind: "trigger-start",
         position: { stage: "trigger", index: 0, reactivationCount: 0 },
-        dialog: userDialog("start"),
+        historyRange: { start: 0, end: 1 },
         arcRefs: [ref],
       });
       await env.host.registerArc(
@@ -374,7 +370,7 @@ describe("exact self-replay (determinism anchor)", () => {
         const [step] = await env.host.begin({
           principal: REPLAY_OWNER,
           arcRefs: scope === "selected" ? [main] : undefined,
-          projectDialog: async () => userDialog("start"),
+          message: userMessage("start"),
         });
         if (step?.kind !== "action")
           throw new Error("Expected an activated run.");
@@ -463,8 +459,8 @@ function Main() {
   ) {
     const runtime = runtimeFor(body, before);
     const dialog = userDialog("ready");
-    const seed = runtime.startTrigger([], dialog).traversals;
-    const first = runtime.start(seed, dialog);
+    const seed = runtime.startTrigger([], () => dialog).traversals;
+    const first = runtime.start(seed, () => dialog);
     if (!first.canProgress) throw new Error("Expected guided work");
     const position = {
       stage: "action",
@@ -472,20 +468,25 @@ function Main() {
       reactivationCount: 0,
     } as const;
     return alignActionReplay({
+      history: [userMessage(dialog)],
       snapshotRuntime: runtimeFor(body, after),
       seedTraversals: seed,
       iso: createReplayIso(),
       reactivationCount: 0,
-      steps: [
-        { kind: "action-brief", position, dialog, brief: stripBrief(first) },
-      ],
+      steps: [{ kind: "action-brief", position, brief: stripBrief(first) }],
       checkpoints: [
         {
           position: { ...position, index: 0 },
+          historyLength: 1,
           traversals: seed,
           hostModules: { calls: [] },
         },
-        { position, traversals: first.traversals, hostModules: { calls: [] } },
+        {
+          position,
+          historyLength: 1,
+          traversals: first.traversals,
+          hostModules: { calls: [] },
+        },
       ],
     });
   }
@@ -897,7 +898,7 @@ describe("handshake-activated runs are trigger-replayable", () => {
     const dialog = userDialog("hi");
     const begun = await env.host.begin({
       principal: REPLAY_OWNER,
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     });
     const handshakes = begun.filter((step) => step.kind === "handshake");
     expect(handshakes).toHaveLength(1);
@@ -905,11 +906,9 @@ describe("handshake-activated runs are trigger-replayable", () => {
     if (handshake?.kind !== "handshake") return;
 
     const workspace = await mkdtemp(join(tmpdir(), "arcade-replay-ws-"));
-    const resolved = await env.host.resolveHandshake(
-      handshake.handshakeId,
-      { workspace },
-      { projectDialog: async () => dialog },
-    );
+    const resolved = await env.host.resolveHandshake(handshake.handshakeId, {
+      workspace,
+    });
     assert(
       resolved.status === "ok" && resolved.step.kind === "action",
       "Expected resolution to return an action step.",
@@ -964,7 +963,7 @@ describe("a semantic fan-out replicates its trigger stream and survives a rename
     const begun = await env.host.begin({
       principal: REPLAY_OWNER,
       activationPolicy: "all",
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     });
     const triggers = begun.filter((step) => step.kind === "trigger");
     expect(triggers).toHaveLength(1);
@@ -972,7 +971,6 @@ describe("a semantic fan-out replicates its trigger stream and survives a rename
     if (trig?.kind !== "trigger") return;
 
     const advanced = await env.host.advanceTrigger(trig.arcRunId, {
-      projectDialog: async () => dialog,
       reports: [
         {
           outcome: "completed",
@@ -1063,12 +1061,11 @@ describe("a fanned-out run diverges mid-body against an edited arc", () => {
     const begun = await env.host.begin({
       principal: REPLAY_OWNER,
       activationPolicy: "all",
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     });
     const trig = begun.find((step) => step.kind === "trigger");
     if (trig?.kind !== "trigger") throw new Error("expected a trigger step");
     const advanced = await env.host.advanceTrigger(trig.arcRunId, {
-      projectDialog: async () => dialog,
       reports: [
         {
           outcome: "completed",
@@ -1105,7 +1102,7 @@ describe("a fanned-out run diverges mid-body against an edited arc", () => {
         step.frontier.frontierId,
         {
           instructionCoverage: {},
-          projectDialog: async () => dialog,
+
           reports: judgments.map((j) => ({
             outcome: "completed" as const,
             semantic: { judgments: { [j.id]: true } },
@@ -1315,7 +1312,7 @@ function Never() {
 
     const outcome = await env.host.begin({
       principal: REPLAY_OWNER,
-      projectDialog: async () => userDialog("nope"),
+      message: userMessage("nope"),
     });
     expect(outcome).toEqual([]);
     // No run was activated, so the in-memory trigger buffer was dropped: there

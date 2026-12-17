@@ -9,7 +9,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { Backend, RoutineInput, RoutineReport } from "../src/index.js";
 import {
   FileRoutineDiagnosticsStore,
-  InMemoryHistoryStore,
   WorkerHubService,
   type ArcHostService,
 } from "../src/testing.js";
@@ -236,10 +235,10 @@ function Watch() {
     await vi.waitFor(() => expect(inputs).toHaveLength(2));
     await arcHost.registerArc("judged", parse(JUDGED_TRIGGER_SOURCE));
     const trigger = collectAsync(
-      workerHub.submitInbound({
-        content: "start",
-        metadata: { principal: ALICE_OWNER },
-      }),
+      workerHub.submitInbound(
+        { content: "start", metadata: { principal: ALICE_OWNER } },
+        { arcRefs: [toArcRef("judged", "Judged")] },
+      ),
     );
     try {
       await vi.waitFor(() => expect(inputs).toHaveLength(3));
@@ -365,7 +364,6 @@ async function createWorkerHub(
   arcHost ??= await makeArcHost();
   return new WorkerHubService({
     arcHost,
-    historyStore: new InMemoryHistoryStore(),
     routineStore: routineStore ?? executionControlFor(arcHost),
     workEvents: workEventsFor(arcHost),
     routineDiagnosticsStore: new FileRoutineDiagnosticsStore(

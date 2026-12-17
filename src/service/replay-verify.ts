@@ -10,6 +10,7 @@ import type {
   NodeRef,
   ObservationBrief,
   ObservationGroupBrief,
+  ProjectDialog,
   Runtime,
   RuntimeIssue,
   TerminalBrief,
@@ -23,6 +24,7 @@ import {
 } from "@elem-app/arc/runtime";
 
 import { structurallyEqual } from "../storage/base.js";
+import type { HistoryMessage } from "../types/history.js";
 import {
   assertHostModuleState,
   type HostModuleState,
@@ -44,6 +46,7 @@ import type {
   TriggerReplayStep,
 } from "../types/replay.js";
 import { stripBrief } from "../types/replay.js";
+import { bindDialogSnapshot } from "./dialog-projection.js";
 import { advanceHostModuleState, assertReplayEffect } from "./replay-state.js";
 
 /** Result of replaying the recorded trigger stream against a candidate runtime. */
@@ -171,6 +174,7 @@ export function stageReplayIso(parent: ReplayIso): {
 export function alignTriggerReplay(args: {
   triggerRuntime: Runtime;
   steps: readonly ReplayStep[];
+  history: readonly HistoryMessage[];
   candidateArcRef: ArcRef;
   iso: ReplayIso;
   reactivationCount: number;
@@ -208,16 +212,21 @@ export function alignTriggerReplay(args: {
   let position = positionAt(0);
   let hostModules = structuredClone(args.hostModules ?? { calls: [] });
   try {
-    let dialog = start.dialog;
+    let historyRange = start.historyRange;
+    const probeSnapshot = () =>
+      bindDialogSnapshot(
+        args.history.slice(historyRange.start, historyRange.end),
+      );
+    let snapshot = probeSnapshot();
     let generated = triggerRuntime.startTrigger(
       args.seedTraversals ?? [],
-      dialog,
+      (params) => snapshot.projectDialog(params),
       { arcRefs },
     );
     regenerated.push({
       kind: "trigger-start",
       position,
-      dialog,
+      historyRange,
       ...(start.arcRefs === undefined ? {} : { arcRefs }),
     });
     hostModules = advanceHostModuleState(
@@ -242,7 +251,6 @@ export function alignTriggerReplay(args: {
       regenerated.push({
         kind: "trigger-brief",
         position,
-        dialog,
         brief: stripBrief(generated),
         hostModules: structuredClone(hostModules),
       });
@@ -254,11 +262,9 @@ export function alignTriggerReplay(args: {
       const rewritten = rewriteTriggerReport(report.report, iso);
       assertTriggerApplicable(rewritten, generated, position);
       assertReplayEffect(report.moduleEffect, rewritten, hostModules);
-      const next = triggerRuntime.progressTrigger(
-        generated,
-        rewritten,
-        report.dialog,
-      );
+      historyRange = report.historyRange;
+      snapshot = probeSnapshot();
+      const next = triggerRuntime.progressTrigger(generated, rewritten);
       const projected = advanceHostModuleState(
         hostModules,
         next,
@@ -276,7 +282,6 @@ export function alignTriggerReplay(args: {
       });
       generated = next;
       hostModules = projected.hostModules;
-      dialog = report.dialog;
       index += 1;
     }
     // Fan-out recordings can need an explicit selection when source and candidate coexist.
@@ -287,12 +292,12 @@ export function alignTriggerReplay(args: {
           `Candidate ${candidateArcRef} is not matchable.`,
           positionAt(index),
         );
-      const next = triggerRuntime.progressTrigger(generated, report, dialog);
+      const next = triggerRuntime.progressTrigger(generated, report);
       hostModules = advanceHostModuleState(hostModules, next).hostModules;
       regenerated.push({
         kind: "trigger-report",
         position: positionAt(index),
-        dialog,
+        historyRange,
         report,
         origin: "host-preferred-match",
       });
@@ -301,7 +306,6 @@ export function alignTriggerReplay(args: {
       regenerated.push({
         kind: "trigger-brief",
         position: positionAt(index),
-        dialog,
         brief: stripBrief(generated),
         hostModules: structuredClone(hostModules),
       });
@@ -335,6 +339,7 @@ export function alignTriggerReplay(args: {
 export function alignActionReplay(args: {
   snapshotRuntime: Runtime;
   steps: readonly ReplayStep[];
+  history: readonly HistoryMessage[];
   checkpoints: readonly ReplayCheckpoint[];
   seedTraversals: ArcTraversalSet;
   hostModules?: HostModuleState;
@@ -390,6 +395,7 @@ export function alignActionReplay(args: {
   assertSeedHostModules(hostModules, seed.hostModules);
   let continuation: ReplayCheckpoint = {
     position: actionPosition(0),
+    historyLength: seed.historyLength,
     traversals: seedTraversals,
     hostModules: structuredClone(hostModules),
   };
@@ -404,8 +410,17 @@ export function alignActionReplay(args: {
   if (untilPosition?.index === 0 || !outputs.has(1))
     return handoff("reproduced");
 
-  let dialog = outputs.get(1)!.dialog;
-  let generated = snapshotRuntime.start(seedTraversals, dialog);
+  // The input of a report or restart belongs to the output it produced.
+  const snapshotAt = (index: number) => {
+    const checkpoint = checkpoints.get(index);
+    if (!checkpoint)
+      throw new Error(`Missing replay checkpoint at action:${index}.`);
+    return bindDialogSnapshot(args.history.slice(0, checkpoint.historyLength));
+  };
+  let snapshot = snapshotAt(1);
+  const projectDialog: ProjectDialog = (params) =>
+    snapshot.projectDialog(params);
+  let generated = snapshotRuntime.start(seedTraversals, projectDialog);
   hostModules = advanceHostModuleState(
     hostModules,
     generated,
@@ -421,28 +436,28 @@ export function alignActionReplay(args: {
         ? {
             kind: "action-brief",
             position,
-            dialog,
             brief: stripBrief(generated),
           }
         : {
             kind: "terminal-brief",
             position,
-            dialog,
             brief: stripBrief(generated),
           },
     );
-    continuation = {
-      position,
-      traversals: generated.traversals,
-      hostModules: structuredClone(hostModules),
-    };
-    regeneratedCheckpoints.push(continuation);
     const source = outputs.get(index);
     const checkpoint = checkpoints.get(index);
     if (!source || !checkpoint)
       throw new Error(
         `Missing recorded output or checkpoint at action:${index}.`,
       );
+    // Even a divergent output was reached using the source inputs at this position.
+    continuation = {
+      position,
+      historyLength: checkpoint.historyLength,
+      traversals: generated.traversals,
+      hostModules: structuredClone(hostModules),
+    };
+    regeneratedCheckpoints.push(continuation);
     const boundary = stageReplayIso(iso);
     try {
       if (
@@ -474,8 +489,8 @@ export function alignActionReplay(args: {
       const next = outputs.get(index + 1);
       if (generated.outcome !== "interrupted" || !next)
         return handoff("reproduced");
-      dialog = next.dialog;
-      generated = snapshotRuntime.start(generated.traversals, dialog);
+      snapshot = snapshotAt(index + 1);
+      generated = snapshotRuntime.start(generated.traversals, projectDialog);
       hostModules = advanceHostModuleState(
         hostModules,
         generated,
@@ -495,7 +510,8 @@ export function alignActionReplay(args: {
       throw error;
     }
     assertReplayEffect(report.moduleEffect, rewritten, hostModules);
-    const next = snapshotRuntime.progress(generated, rewritten, report.dialog);
+    snapshot = snapshotAt(index + 1);
+    const next = snapshotRuntime.progress(generated, rewritten);
     const projected = advanceHostModuleState(
       hostModules,
       next,
@@ -510,7 +526,6 @@ export function alignActionReplay(args: {
     });
     hostModules = projected.hostModules;
     generated = next;
-    dialog = report.dialog;
     index += 1;
   }
 }

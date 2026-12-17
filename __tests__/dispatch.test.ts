@@ -5,6 +5,7 @@ import { expectedTaskContextKey } from "./backend-helpers.js";
 import {
   createTestArcHost,
   executionControlFor,
+  userMessage,
 } from "./work-event-fixtures.js";
 
 import { parse } from "@elem-app/arc/parser";
@@ -1393,8 +1394,7 @@ function Main() {
     vi.spyOn(arcHost, "advanceAction").mockImplementation(
       async (arcRunId, _frontierId, input) => {
         if (!syntheticStep) throw new Error("missing synthetic step");
-        const { projectDialog: _projectDialog, ...report } = input;
-        advanceInputs.push(report);
+        advanceInputs.push(input);
         return {
           ...syntheticStep,
           arcRunId,
@@ -1635,17 +1635,15 @@ it.each(["live", "reconstructed"] as const)(
       cursor: { user: 1, self: 0 },
       lastTurns: [{ role: "user" as const, message: "start" }],
     };
-    const projectDialog = async () => dialog;
     const [probe] = await host.begin({
       principal: ALICE_OWNER,
-      projectDialog,
+      message: userMessage(dialog),
     });
     if (probe?.kind !== "trigger") throw new Error("Expected semantic trigger");
     await expect(
       host.nodeInfoForRef(toNodeRef("retained", ["Absent"]), probe.arcRunId),
     ).rejects.toThrow("has no node");
     const [initial] = await host.advanceTrigger(probe.arcRunId, {
-      projectDialog,
       reports: [
         {
           outcome: "completed",

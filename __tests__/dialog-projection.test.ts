@@ -5,14 +5,15 @@ import { describe, expect, it } from "vitest";
 
 import { DEFAULT_WORKER_ROLE } from "../src/constants.js";
 import {
-  answerHistoryEntry,
+  answerHistoryMessage,
+  bindDialogSnapshot,
+  inboundHistoryMessage,
   projectDialog,
-  projectInboundDialog,
 } from "../src/service/dialog-projection.js";
 import type { HistoryCursor } from "../src/storage/base.js";
 import { InMemoryHistoryStore } from "../src/storage/in-memory.js";
 import { JsonFileHistoryStore } from "../src/storage/json-file.js";
-import type { HistoryEntry } from "../src/types/messaging.js";
+import type { HistoryEntry } from "../src/types/history.js";
 
 const NOW = "2026-05-21T00:00:00.000Z";
 
@@ -27,6 +28,19 @@ function entry(partial: Partial<HistoryEntry>): HistoryEntry {
 }
 
 describe("projectDialog", () => {
+  it("keeps a lazy role projection at the captured history end", () => {
+    const log = [entry({ content: "first" })];
+    const initial = bindDialogSnapshot(log);
+    log.push(entry({ content: "later" }));
+    expect(initial.historyLength).toBe(1);
+    expect(initial.forRole("reviewer").lastTurns).toEqual([
+      { role: "self", message: "first" },
+    ]);
+    expect(bindDialogSnapshot(log).forRole("reviewer").lastTurns).toHaveLength(
+      2,
+    );
+  });
+
   it("maps originator-inbound entries to user-side dialog turns", () => {
     const entries: HistoryEntry[] = [
       entry({
@@ -36,7 +50,7 @@ describe("projectDialog", () => {
       }),
     ];
 
-    const dialog = projectDialog(entries, { roleId: "researcher" });
+    const dialog = projectDialog(entries, { role: "researcher" });
     expect(dialog.lastTurns).toEqual([{ role: "user", message: "hi" }]);
     expect(dialog.cursor).toEqual({ user: 1, self: 0 });
   });
@@ -49,13 +63,13 @@ describe("projectDialog", () => {
         content: "go",
       }),
       entry({
-        from: { kind: "role", id: "researcher" },
+        from: { kind: "role", role: "researcher" },
         to: { kind: "audience", name: "originator" },
         content: "doing it",
       }),
     ];
 
-    const dialog = projectDialog(entries, { roleId: "researcher" });
+    const dialog = projectDialog(entries, { role: "researcher" });
     expect(dialog.lastTurns).toEqual([
       { role: "user", message: "go" },
       { role: "self", message: "doing it" },
@@ -64,14 +78,14 @@ describe("projectDialog", () => {
   });
 
   it("keeps a role's reply to the originator private to that role", () => {
-    const entries: HistoryEntry[] = [
+    const entries = [
       entry({
         from: { kind: "audience", name: "originator" },
         to: { kind: "arcade" },
         content: "go",
       }),
       entry({
-        from: { kind: "role", id: "researcher" },
+        from: { kind: "role", role: "researcher" },
         to: { kind: "audience", name: "originator" },
         content: "researcher reply",
       }),
@@ -79,12 +93,12 @@ describe("projectDialog", () => {
 
     // Another role sees the principal's turn but not the researcher's reply —
     // roles do not interfere with each other's outbound.
-    const otherDialog = projectDialog(entries, { roleId: "scribbler" });
+    const otherDialog = projectDialog(entries, { role: "scribbler" });
     expect(otherDialog.lastTurns).toEqual([{ role: "user", message: "go" }]);
   });
 
   it("treats an unscoped audience reply to arcade as universally visible self speech", () => {
-    const entries: HistoryEntry[] = [
+    const entries = [
       entry({
         from: { kind: "audience", name: "broadcast" },
         to: { kind: "arcade" },
@@ -92,8 +106,8 @@ describe("projectDialog", () => {
       }),
     ];
 
-    for (const roleId of ["researcher", "scribbler"]) {
-      expect(projectDialog(entries, { roleId }).lastTurns).toEqual([
+    for (const role of ["researcher", "scribbler"]) {
+      expect(projectDialog(entries, { role }).lastTurns).toEqual([
         {
           role: "self",
           message: "(forwarded from broadcast) run-level notice",
@@ -103,62 +117,62 @@ describe("projectDialog", () => {
   });
 
   it("hides audience-scoped traffic from unrelated roles", () => {
-    const entries: HistoryEntry[] = [
+    const entries = [
       entry({
         from: { kind: "audience", name: "originator" },
         to: { kind: "arcade" },
         content: "go",
       }),
       entry({
-        from: { kind: "role", id: "scribbler" },
+        from: { kind: "role", role: "scribbler" },
         to: { kind: "audience", name: "supervisor", ofRole: "scribbler" },
         content: "need sign-off",
       }),
       entry({
         from: { kind: "audience", name: "supervisor", ofRole: "scribbler" },
-        to: { kind: "role", id: "scribbler" },
+        to: { kind: "role", role: "scribbler" },
         content: "approved",
       }),
     ];
 
-    const scribblerDialog = projectDialog(entries, { roleId: "scribbler" });
+    const scribblerDialog = projectDialog(entries, { role: "scribbler" });
     expect(scribblerDialog.lastTurns).toEqual([
       { role: "user", message: "go" },
       { role: "self", message: "need sign-off" },
       { role: "self", message: "(forwarded from supervisor) approved" },
     ]);
 
-    const otherDialog = projectDialog(entries, { roleId: "researcher" });
+    const otherDialog = projectDialog(entries, { role: "researcher" });
     expect(otherDialog.lastTurns).toEqual([{ role: "user", message: "go" }]);
   });
 
   it("treats originator speech as universally visible across roles", () => {
-    const entries: HistoryEntry[] = [
+    const entries = [
       entry({
         from: { kind: "audience", name: "originator" },
         to: { kind: "arcade" },
         content: "hello",
       }),
     ];
-    expect(projectDialog(entries, { roleId: "a" }).lastTurns).toHaveLength(1);
-    expect(projectDialog(entries, { roleId: "b" }).lastTurns).toHaveLength(1);
+    expect(projectDialog(entries, { role: "a" }).lastTurns).toHaveLength(1);
+    expect(projectDialog(entries, { role: "b" }).lastTurns).toHaveLength(1);
   });
 
   it("marks an audience reply to a role as forwarded but leaves the role's own outbound unmarked", () => {
-    const entries: HistoryEntry[] = [
+    const entries = [
       entry({
-        from: { kind: "role", id: "scribbler" },
+        from: { kind: "role", role: "scribbler" },
         to: { kind: "audience", name: "supervisor", ofRole: "scribbler" },
         content: "need sign-off",
       }),
       entry({
         from: { kind: "audience", name: "supervisor", ofRole: "scribbler" },
-        to: { kind: "role", id: "scribbler" },
+        to: { kind: "role", role: "scribbler" },
         content: "approved",
       }),
     ];
 
-    const dialog = projectDialog(entries, { roleId: "scribbler" });
+    const dialog = projectDialog(entries, { role: "scribbler" });
     expect(dialog.lastTurns).toEqual([
       { role: "self", message: "need sign-off" },
       { role: "self", message: "(forwarded from supervisor) approved" },
@@ -166,60 +180,57 @@ describe("projectDialog", () => {
   });
 
   it("routes an originator answer to the asking role as private user speech", () => {
-    const entries: HistoryEntry[] = [
-      answerHistoryEntry(
+    const entries = [
+      answerHistoryMessage(
         "yes, proceed",
         { name: "originator" },
         "researcher",
-        NOW,
       ),
     ];
 
-    expect(projectDialog(entries, { roleId: "researcher" }).lastTurns).toEqual([
+    expect(projectDialog(entries, { role: "researcher" }).lastTurns).toEqual([
       { role: "user", message: "yes, proceed" },
     ]);
     // Another role does not see a reply directed at the asker.
     expect(
-      projectDialog(entries, { roleId: "scribbler" }).lastTurns,
+      projectDialog(entries, { role: "scribbler" }).lastTurns,
     ).toHaveLength(0);
   });
 
   it("forwards an audience answer to the asking role as marked self speech", () => {
-    const entries: HistoryEntry[] = [
-      answerHistoryEntry(
+    const entries = [
+      answerHistoryMessage(
         "approved",
         { name: "supervisor", ofRole: "researcher" },
         "researcher",
-        NOW,
       ),
     ];
 
-    expect(projectDialog(entries, { roleId: "researcher" }).lastTurns).toEqual([
+    expect(projectDialog(entries, { role: "researcher" }).lastTurns).toEqual([
       { role: "self", message: "(forwarded from supervisor) approved" },
     ]);
   });
 
   it("keeps a role's private outbound and private answer out of another role's dialog", () => {
-    const entries: HistoryEntry[] = [
+    const entries = [
       entry({
         from: { kind: "audience", name: "originator" },
         to: { kind: "arcade" },
         content: "go",
       }),
       entry({
-        from: { kind: "role", id: "researcher" },
+        from: { kind: "role", role: "researcher" },
         to: { kind: "audience", name: "supervisor", ofRole: "researcher" },
         content: "researcher-private-outbound",
       }),
-      answerHistoryEntry(
+      answerHistoryMessage(
         "researcher-private-answer",
         { name: "supervisor", ofRole: "researcher" },
         "researcher",
-        NOW,
       ),
     ];
 
-    const researcher = projectDialog(entries, { roleId: "researcher" })
+    const researcher = projectDialog(entries, { role: "researcher" })
       .lastTurns.map((turn) => turn.message)
       .join("\n");
     expect(researcher).toContain("researcher-private-outbound");
@@ -227,7 +238,7 @@ describe("projectDialog", () => {
 
     // The unrelated role sees only the shared originator turn — neither the
     // private outbound nor the private answer leaks across roles.
-    expect(projectDialog(entries, { roleId: "scribbler" }).lastTurns).toEqual([
+    expect(projectDialog(entries, { role: "scribbler" }).lastTurns).toEqual([
       { role: "user", message: "go" },
     ]);
   });
@@ -314,26 +325,26 @@ it("seeks directly to saved file history cursors across formats after reopening"
 describe("view stamping", () => {
   it("stamps non-default projections with the worker role as the view", () => {
     const entries = [entry({ content: "hello" })];
-    const projected = projectDialog(entries, { roleId: "reviewer" });
+    const projected = projectDialog(entries, { role: "reviewer" });
     expect(projected.view).toBe("reviewer");
   });
 
   it("spells the default worker role's view as absence", () => {
     const entries = [entry({ content: "hello" })];
-    const projected = projectDialog(entries, { roleId: DEFAULT_WORKER_ROLE });
+    const projected = projectDialog(entries, { role: DEFAULT_WORKER_ROLE });
     expect(projected.view).toBeUndefined();
     expect("view" in projected).toBe(false);
   });
 
   it("stamps inbound projections the same way", () => {
-    const inboundForReviewer = projectInboundDialog(
-      { content: "hi" },
-      { roleId: "reviewer" },
+    const inboundForReviewer = projectDialog(
+      [inboundHistoryMessage({ content: "hi" })],
+      { role: "reviewer" },
     );
     expect(inboundForReviewer.view).toBe("reviewer");
-    const inboundForDefault = projectInboundDialog(
-      { content: "hi" },
-      { roleId: DEFAULT_WORKER_ROLE },
+    const inboundForDefault = projectDialog(
+      [inboundHistoryMessage({ content: "hi" })],
+      { role: DEFAULT_WORKER_ROLE },
     );
     expect(inboundForDefault.view).toBeUndefined();
   });

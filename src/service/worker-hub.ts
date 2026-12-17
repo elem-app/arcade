@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 
-import type { ArcRef, Dialog } from "@elem-app/arc/runtime";
+import type { ArcRef } from "@elem-app/arc/runtime";
 
 import {
-  DEFAULT_WORKER_ROLE,
   PERMISSION_APPROVER_AUDIENCE,
   PERMISSION_ASK_CAUSE,
 } from "../constants.js";
@@ -16,7 +15,6 @@ import {
 import type { RoutineDiagnosticsStore } from "../storage/base.js";
 import {
   type CreateWorkEventInput,
-  type HistoryStore,
   type WorkerHubStore,
 } from "../storage/base.js";
 import type { Backend, Worker } from "../types/backend.js";
@@ -35,6 +33,7 @@ import type {
   HandshakeReceipt,
   HandshakeResolution,
 } from "../types/handshake.js";
+import type { HistoryMessage } from "../types/history.js";
 import {
   assertHostModuleWork,
   assertModuleEffect,
@@ -60,7 +59,6 @@ import type {
 } from "../types/hub.js";
 import { canonicalizeJsonValue } from "../types/json.js";
 import type {
-  HistoryEntry,
   InboundAudience,
   InboundLifecycleEvent,
   InboundMessage,
@@ -97,10 +95,8 @@ import {
 } from "../utils/retention-registry.js";
 import type { ArcHostService, NodeInfo } from "./arc-host.js";
 import {
-  answerHistoryEntry,
-  inboundHistoryEntry,
-  projectDialog,
-  projectInboundDialog,
+  answerHistoryMessage,
+  inboundHistoryMessage,
 } from "./dialog-projection.js";
 import { executionControlView, parkedRoutineId } from "./execution-control.js";
 import {
@@ -143,11 +139,6 @@ type ResolvedCapacityRetry = Required<Omit<CapacityRetryOptions, "schedule">> &
 /** Constructor options for `WorkerHubService`. */
 export type WorkerHubServiceOptions = {
   arcHost: ArcHostService;
-  /**
-   * Flat per-run history log. Source of truth for conversation history;
-   * per-role `Dialog` snapshots are projected on read.
-   */
-  historyStore: HistoryStore;
   /** Durable store for routine state and handler-visible metadata. */
   routineStore: WorkerHubStore;
   /** Policy-neutral event publisher shared with the arc host. */
@@ -243,7 +234,6 @@ type QueueEvent =
       kind: "host-step";
       hostStep: ArcHostStep;
       scope?: FrontierWorkScope;
-      dialog: Dialog;
       step: number;
       openedBy?: LapOpener;
       submissionId?: string;
@@ -254,7 +244,6 @@ type QueueEvent =
       stage: "trigger" | "action";
       scope?: FrontierWorkScope;
       frontier: RunFrontier;
-      dialog: Dialog;
       tasks: readonly Task[];
       results: TaskResult[];
       step: number;
@@ -387,7 +376,6 @@ type PausedRoutineContinuation = {
   arcRunId: ArcRunId;
   stage: "trigger" | "action";
   frontier: RunFrontier;
-  dialog: Dialog;
   tasks: readonly Task[];
   completedResults: TaskResult[];
   pausedTaskIndex: number;
@@ -400,7 +388,7 @@ type PausedRoutineContinuation = {
 /**
  * Internal worker hub for Arc-derived role work.
  *
- * The hub owns history mutation, Arc host begin/advance ordering for
+ * The hub owns message routing, Arc host begin/advance ordering for
  * triggering and actioning, worker-slot routing, routine
  * persistence, and connector-owned outbound handler dispatch.
  *
@@ -444,7 +432,6 @@ export class WorkerHubService {
     ArcRunId,
     { delayMs: number; cancel: () => void }
   >();
-  readonly #historyStore: HistoryStore;
   readonly #routineStore: WorkerHubStore;
   readonly #workEvents: WorkEventService;
   readonly #routineDiagnosticsStore: RoutineDiagnosticsStore;
@@ -517,7 +504,6 @@ export class WorkerHubService {
   /** Create an unstarted worker hub bound only to hub-owned services. */
   constructor(opts: WorkerHubServiceOptions) {
     this.#arcHost = opts.arcHost;
-    this.#historyStore = opts.historyStore;
     this.#routineStore = opts.routineStore;
     this.#workEvents = opts.workEvents;
     this.#routineDiagnosticsStore = opts.routineDiagnosticsStore;
@@ -1099,11 +1085,7 @@ export class WorkerHubService {
         const next = await this.#arcHost.advanceAction(
           arcRunId,
           step.frontier.frontierId,
-          {
-            ...delivery.effect,
-            projectDialog: ({ roleId }) =>
-              this.#projectedDialog(arcRunId, roleId),
-          },
+          delivery.effect,
         );
         if (
           next.kind === "action" &&
@@ -1135,10 +1117,10 @@ export class WorkerHubService {
       if (!inbound) return { kind: "continue" };
       if (!this.#claimTriggerAdvance(arcRunId, step.frontier.frontierId))
         return { kind: "continue" };
-      const steps = await this.#arcHost.advanceTrigger(arcRunId, {
-        ...delivery.effect,
-        projectDialog: async (view) => projectInboundDialog(inbound, view),
-      });
+      const steps = await this.#arcHost.advanceTrigger(
+        arcRunId,
+        delivery.effect,
+      );
       const only = steps.length === 1 ? steps[0] : undefined;
       if (only?.kind === "trigger") {
         this.#watchTrigger(only, prior.submissionId);
@@ -1591,7 +1573,6 @@ export class WorkerHubService {
    */
   #dispatchStep(
     step: ArcHostStep,
-    dialog: Dialog,
     submissionId: string | undefined,
   ): QueueRouteCommand {
     const channel = this.#submissionChannel(submissionId);
@@ -1626,7 +1607,6 @@ export class WorkerHubService {
         {
           kind: "host-step",
           hostStep: step,
-          dialog,
           step: 0,
           openedBy: "activation",
           submissionId: step.kind === "trigger" ? submissionId : undefined,
@@ -1636,8 +1616,8 @@ export class WorkerHubService {
   }
 
   /**
-   * Dispatch a fork's steps. Each `action` step records the held inbound into its
-   * (new) run before scheduling; `trigger` steps keep the submission open while
+   * Dispatch a fork's steps. The host has committed the probe conversation for
+   * each action. Trigger steps keep the submission open while
    * they resolve. Every fork is an activation, so action births announce
    * `activated`. A dispatch hold keeps the channel open until all outcomes are
    * delivered and continuing branches own their holds.
@@ -1673,12 +1653,9 @@ export class WorkerHubService {
           this.#watchTrigger(step, submissionId);
           if (!this.#ownsTriggerProbe(submissionId, step.arcRunId)) continue;
         }
-        const dialog =
-          step.kind === "action"
-            ? await this.#recordInboundAndProject(step.arcRunId, inbound)
-            : projectInboundDialog(inbound, { roleId: DEFAULT_WORKER_ROLE });
-        if (step.kind === "action" && step.signal.aborted) continue;
-        commands.push(this.#dispatchStep(step, dialog, submissionId));
+        if (step.kind === "action" && inbound.arcRunId === undefined)
+          this.#logInboundAccepted(step.arcRunId, inbound);
+        commands.push(this.#dispatchStep(step, submissionId));
       }
     } catch (error) {
       // Fail before asynchronous cleanup or hold release lets a sibling finish.
@@ -1905,8 +1882,6 @@ export class WorkerHubService {
           submission.pending--;
         const steps = await this.#arcHost.advanceTrigger(step.arcRunId, {
           skip: { frontierId: step.frontier.frontierId },
-          projectDialog: async (view) =>
-            projectInboundDialog(submission.inbound, view),
         });
         const commands = await this.#dispatchForkSteps(
           steps,
@@ -2330,10 +2305,7 @@ export class WorkerHubService {
       principal,
       activationPolicy,
       arcRefs: submission?.arcRefs,
-      // Activation settles before the inbound is committed to the history
-      // store, so the projector closes over the held inbound rather than
-      // reading the (still-empty) run history.
-      projectDialog: async (view) => projectInboundDialog(message, view),
+      message: inboundHistoryMessage(message),
     });
 
     return this.#dispatchForkSteps(steps, message, submissionId);
@@ -2373,8 +2345,6 @@ export class WorkerHubService {
       {
         clientId: event.clientId,
         signal: submission.controller.signal,
-        projectDialog: async (view) =>
-          projectInboundDialog(submission.inbound, view),
       },
     );
     if (
@@ -2584,7 +2554,6 @@ export class WorkerHubService {
               stage: step.kind,
               frontier,
               scope: workScope,
-              dialog: event.dialog,
               tasks,
               results,
               step: event.step,
@@ -2683,7 +2652,6 @@ export class WorkerHubService {
           stage: event.stage,
           frontier: event.frontier,
           scope: workScope,
-          dialog: event.dialog,
           tasks: event.tasks,
           completedResults: event.results.slice(0, pausedTaskIndex),
           pausedTaskIndex,
@@ -2713,16 +2681,10 @@ export class WorkerHubService {
     }
 
     if (event.stage === "action") {
-      // The host projects the report-time dialog itself, for the run's current
-      // position; the threaded event dialog is no longer an actioning input.
       const next = await this.#arcHost.advanceAction(
         event.arcRunId,
         event.frontier.frontierId,
-        {
-          ...advanceInput,
-          projectDialog: ({ roleId }) =>
-            this.#projectedDialog(event.arcRunId, roleId),
-        },
+        advanceInput,
       );
       this.#retireAcceptedResults(workScope, event.results);
 
@@ -2733,7 +2695,6 @@ export class WorkerHubService {
             kind: "host-step",
             hostStep: next,
             scope: workScope,
-            dialog: event.dialog,
             step: event.step + 1,
             submissionId: event.submissionId,
           },
@@ -2741,27 +2702,12 @@ export class WorkerHubService {
       };
     }
 
-    // stage === "trigger": another round stays a trigger step; otherwise it has
-    // settled into the fan-out. Activation settles run before the held inbound
-    // is committed, so the fan-out projector closes over it.
-    const heldInbound =
-      event.submissionId !== undefined
-        ? this.#submissions.get(event.submissionId)?.inbound
-        : undefined;
     const trigger = this.#triggerDeadlines.get(event.arcRunId)?.step;
     if (!trigger) return { kind: "continue" };
     if (!this.#claimTriggerAdvance(event.arcRunId, event.frontier.frontierId))
       return { kind: "continue" };
     const steps = await this.#arcHost.advanceTrigger(event.arcRunId, {
       reports: advanceInput.reports,
-      projectDialog: async (view) => {
-        if (!heldInbound) {
-          throw new Error(
-            `Trigger advance for ${event.arcRunId} cannot project a dialog: its submission is gone.`,
-          );
-        }
-        return projectInboundDialog(heldInbound, view);
-      },
     });
 
     this.#retireAcceptedResults(workScope, event.results);
@@ -2798,7 +2744,6 @@ export class WorkerHubService {
           {
             kind: "host-step",
             hostStep: only,
-            dialog: event.dialog,
             step: event.step + 1,
             submissionId: event.submissionId,
           },
@@ -2817,7 +2762,7 @@ export class WorkerHubService {
       this.#forgetScope(workScope);
     }
     // Settled: finish this (volatile) trigger lap and dispatch the fork onto
-    // fresh per-run drains, recording the held inbound into each activated run.
+    // fresh per-run drains for each activated run.
     this.#finishLap(lap, probeFailed ? "failed" : "activated", "fanned-out");
     const inbound =
       event.submissionId !== undefined
@@ -2874,22 +2819,6 @@ export class WorkerHubService {
     });
   }
 
-  async #recordInboundAndProject(
-    arcRunId: ArcRunId,
-    message: InboundMessage,
-  ): Promise<Dialog> {
-    const inboundEntry = inboundHistoryEntry(message, new Date().toISOString());
-    // The fork admitted this write against the action step's live signal.
-    await this.#trackRunWrite(
-      arcRunId,
-      this.#historyStore.appendEntry(arcRunId, inboundEntry),
-    );
-    if (message.arcRunId === undefined) {
-      this.#logInboundAccepted(arcRunId, message);
-    }
-    return this.#projectedDialog(arcRunId, DEFAULT_WORKER_ROLE);
-  }
-
   #logInboundAccepted(arcRunId: ArcRunId, message: InboundMessage): void {
     this.#logger.info("worker_hub.inbound.accepted", {
       domain: "messaging",
@@ -2902,11 +2831,6 @@ export class WorkerHubService {
       arcRunId,
       content: previewLogValue(message.content),
     });
-  }
-
-  async #projectedDialog(arcRunId: ArcRunId, roleId: string): Promise<Dialog> {
-    const entries = await this.#historyStore.listEntries(arcRunId);
-    return projectDialog(entries, { roleId });
   }
 
   /**
@@ -2924,14 +2848,9 @@ export class WorkerHubService {
     contextKey: string,
     node: NodeInfo,
     selected: ResolvedWorker,
-    historyEntries?: readonly HistoryEntry[],
     workScope?: FrontierWorkScope,
   ): Promise<TaskResult> {
-    const routine = await this.#newRoutine(
-      task,
-      selected.backend,
-      historyEntries,
-    );
+    const routine = this.#newRoutine(task, selected.backend);
     const owned: OwnedRoutine | undefined = workScope
       ? {
           scope: workScope,
@@ -2999,23 +2918,14 @@ export class WorkerHubService {
       const selected = this.#selectWorker(task);
       entries.push({ task, context, contextKey, node, selected });
     }
-    // Read each run's history once per batch; multiple tasks for the same run
-    // would otherwise each re-read the whole log to project their role dialog.
-    const historyByRun = new Map<ArcRunId, readonly HistoryEntry[]>();
     for (const entry of entries) {
       if (scopeCancelled(workScope)) break;
-      let history = historyByRun.get(entry.task.arcRunId);
-      if (!history) {
-        history = await this.#historyStore.listEntries(entry.task.arcRunId);
-        historyByRun.set(entry.task.arcRunId, history);
-      }
       const result = await this.#persistAndRunTask(
         entry.task,
         entry.context,
         entry.contextKey,
         entry.node,
         entry.selected,
-        history,
         workScope,
       );
       results.push(result);
@@ -3384,11 +3294,7 @@ export class WorkerHubService {
     return selected.selected;
   }
 
-  async #newRoutine(
-    task: Task,
-    backend: BackendName,
-    historyEntries?: readonly HistoryEntry[],
-  ): Promise<RoutineState> {
+  #newRoutine(task: Task, backend: BackendName): RoutineState {
     const now = new Date().toISOString();
     return {
       id: `routine:${randomUUID()}`,
@@ -3396,35 +3302,9 @@ export class WorkerHubService {
       backend,
       arcRunId: task.arcRunId,
       status: "running",
-      task: await this.#taskWithRoleDialog(task, historyEntries),
+      task,
       updatedAt: now,
     };
-  }
-
-  /**
-   * Re-project an action task's dialog for its own worker role. Arc host attaches
-   * the run-level dialog to every task, but each worker should see history scoped
-   * to its own role — its audience traffic and ask answers, plus the principal's
-   * shared turns — not the default role's view. The activating inbound is
-   * committed to history before action tasks dispatch, so the store is the
-   * complete source for the projection.
-   *
-   * Trigger-stage tasks run against the volatile trigger stage, whose inbound is
-   * never committed to history (only an `action` birth records it). Their dialog
-   * is the inbound projection arc host already attached; re-projecting it from the
-   * (empty) trigger-stage history would wipe the message the trigger evaluates,
-   * so the attached dialog is kept as-is.
-   */
-  async #taskWithRoleDialog(
-    task: Task,
-    historyEntries?: readonly HistoryEntry[],
-  ): Promise<Task> {
-    if (task.kind === "semantic" && task.stage === "trigger") {
-      return task;
-    }
-    const entries =
-      historyEntries ?? (await this.#historyStore.listEntries(task.arcRunId));
-    return { ...task, dialog: projectDialog(entries, { roleId: task.role }) };
   }
 
   async #skipRoutine(
@@ -3763,8 +3643,8 @@ export class WorkerHubService {
       content: previewLogValue(message.content),
     });
     const audienceName = message.situation.audience;
-    await this.#appendHistory(message.arcRunId, {
-      from: { kind: "role", id: message.situation.role },
+    await this.#recordMessage(message.arcRunId, {
+      from: { kind: "role", role: message.situation.role },
       to: {
         kind: "audience",
         name: audienceName,
@@ -3773,7 +3653,6 @@ export class WorkerHubService {
           : { ofRole: message.situation.role }),
       },
       content: outboundContentToDialogText(message.content),
-      at: new Date().toISOString(),
     });
     if (scopeCancelled(scope)) throw new Error(scopeCancellationMessage(scope));
     await this.#dispatchOutbound(message);
@@ -3847,14 +3726,9 @@ export class WorkerHubService {
     }
 
     try {
-      await this.#appendHistory(
+      await this.#recordMessage(
         arcRunId,
-        answerHistoryEntry(
-          message.content,
-          entry.audience,
-          entry.role,
-          new Date().toISOString(),
-        ),
+        answerHistoryMessage(message.content, entry.audience, entry.role),
       );
     } catch (error) {
       if (
@@ -4145,7 +4019,6 @@ export class WorkerHubService {
     await this.#controlMutations.run(arcRunId, () =>
       this.#routineStore.deleteRunData(arcRunId),
     );
-    await this.#historyStore.deleteRunData(arcRunId);
     await this.#routineDiagnosticsStore.deleteRunData(arcRunId);
   }
 
@@ -4192,9 +4065,9 @@ export class WorkerHubService {
     );
   }
 
-  #appendHistory(arcRunId: ArcRunId, entry: HistoryEntry): Promise<void> {
+  #recordMessage(arcRunId: ArcRunId, entry: HistoryMessage): Promise<void> {
     return this.#writeRunData(arcRunId, () =>
-      this.#historyStore.appendEntry(arcRunId, entry),
+      this.#arcHost.recordMessage(arcRunId, entry),
     );
   }
 
@@ -4454,21 +4327,12 @@ export class WorkerHubService {
       await this.#run(arcRunId, async () => {
         if (!this.#workScopes.has(arcRunId))
           await this.#skipOrphanedRoutines(arcRunId);
-        const dialog = await this.#projectedDialog(
-          arcRunId,
-          DEFAULT_WORKER_ROLE,
-        );
-        const steps = await this.#arcHost.begin({
-          arcRunId,
-          projectDialog: ({ roleId }) =>
-            this.#projectedDialog(arcRunId, roleId),
-        });
+        const steps = await this.#arcHost.begin({ arcRunId });
         // Install begin's frontier before host module outcomes queued during setup.
         await this.#drainQueue(
           steps.map((hostStep) => ({
             kind: "host-step" as const,
             hostStep,
-            dialog,
             step: 0,
             openedBy: "resume" as const,
           })),
@@ -4969,7 +4833,6 @@ export class WorkerHubService {
         stage: continuation.stage,
         frontier: continuation.frontier,
         scope: workScope,
-        dialog: continuation.dialog,
         tasks: continuation.tasks,
         results: [
           ...continuation.completedResults,
@@ -5278,10 +5141,7 @@ function advanceInputFromResults(
   tasks: readonly Task[],
   results: readonly TaskResult[],
 ):
-  | Omit<
-      Extract<AdvanceActionInput, { reports: readonly RoutineReport[] }>,
-      "projectDialog"
-    >
+  | Extract<AdvanceActionInput, { reports: readonly RoutineReport[] }>
   | undefined {
   const reports: RoutineReport[] = [];
   const coverage: InstructionCoverage = {};

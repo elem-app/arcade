@@ -62,7 +62,7 @@ export type InstructionTask = {
   cells: CellSnapshot;
   /** Arc run this instruction belongs to. */
   arcRunId: ArcRunId;
-  /** Dialog snapshot for the worker, re-projected for the task's role at dispatch. */
+  /** The worker role’s dialog when the host created this task. */
   dialog: Dialog;
   /** Arc source node that emitted the instruction. */
   sourceRef: NodeRef;
@@ -86,17 +86,13 @@ export type SemanticTask = {
   stage: "trigger" | "action";
   /** Arc run that produced the semantic frontier. */
   arcRunId: ArcRunId;
-  /**
-   * Dialog snapshot for the worker: re-projected for the task's role at
-   * dispatch on action frontiers; on trigger frontiers, the held inbound's
-   * projection (the trigger stage has no committed history to project from).
-   */
+  /** The role’s dialog when the host created this task. */
   dialog: Dialog;
   /** Semantic requests belonging to this role. */
   requests: readonly SemanticRequest[];
   /** Effective managed-agent context isolation for this task. */
   contextIsolation: ContextIsolation;
-  /** Active instruction context when semantic work is part of an action frontier. */
+  /** Owning instruction for a postcheck performed by the same role. */
   activeInstruction?: InstructionTask;
   /** Dispositions the worker may report for this task. */
   allowedDispositions: readonly TaskDisposition[];

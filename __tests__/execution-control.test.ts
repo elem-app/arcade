@@ -7,7 +7,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expectedTaskContextKey } from "./backend-helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import {
+  beforeNextHistoryRead,
+  createTestArcHost,
+  userMessage,
+} from "./work-event-fixtures.js";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -300,14 +304,12 @@ function Main() {
         .mockImplementation(async (...args) => {
           const [arcRunId, frontierId, input] = args;
           const isFirstFeedback = "reports" in input && calls.length === 1;
+          if (isFirstFeedback && pauseAt === "during dialog projection")
+            beforeNextHistoryRead(arcHost, async () => {
+              await workerHub.requestPause(arcRunId);
+            });
           const next = await advance(arcRunId, frontierId, {
             ...input,
-            projectDialog: async (view) => {
-              const dialog = await input.projectDialog(view);
-              if (isFirstFeedback && pauseAt === "during dialog projection")
-                await workerHub.requestPause(arcRunId);
-              return dialog;
-            },
           });
           feedbackReturned = true;
           return next;
@@ -409,17 +411,13 @@ function Main() {
       const advance = arcHost.advanceAction.bind(arcHost);
       const advanceSpy = vi
         .spyOn(arcHost, "advanceAction")
-        .mockImplementation(async (arcRunId, frontierId, input) =>
-          advance(arcRunId, frontierId, {
-            ...input,
-            projectDialog: async (view) => {
-              const dialog = await input.projectDialog(view);
-              if (pauseAt === "during dialog projection")
-                await workerHub.requestPause(arcRunId);
-              return dialog;
-            },
-          }),
-        );
+        .mockImplementation(async (arcRunId, frontierId, input) => {
+          if (pauseAt === "during dialog projection")
+            beforeNextHistoryRead(arcHost, async () => {
+              await workerHub.requestPause(arcRunId);
+            });
+          return advance(arcRunId, frontierId, input);
+        });
       try {
         await collectAsync(
           workerHub.submitInbound({
@@ -486,10 +484,7 @@ function Main() {
       );
       const [step] = await arcHost.begin({
         principal: ALICE_OWNER,
-        projectDialog: async () => ({
-          cursor: { user: 0, self: 0 },
-          lastTurns: [],
-        }),
+        message: userMessage("start"),
       });
       if (step?.kind !== "action") throw new Error("Expected action");
       const runId = step.arcRunId;
@@ -1222,6 +1217,7 @@ function Main() {
           createArcadeLogger(),
         );
         const arcHost = new ArcHostService({
+          historyStore,
           store,
           executionControl: routineStore,
           workEvents,
@@ -1229,7 +1225,6 @@ function Main() {
         });
         const workerHub = new WorkerHubService({
           arcHost,
-          historyStore,
           routineStore,
           workEvents,
           routineDiagnosticsStore: new FileRoutineDiagnosticsStore(
@@ -1282,10 +1277,9 @@ const store = new JsonFileArcHostStore({ dir: join(directory, "host") });
 const routineStore = new JsonFileWorkerHubStore({ dir: join(directory, "hub") });
 const eventStore = new JsonFileWorkEventStore({ dir: join(directory, "events") });
 const workEvents = new WorkEventService(eventStore, logger);
-const arcHost = new ArcHostService({ store, executionControl: routineStore, workEvents, artifactRoot: join(directory, "artifacts"), logger });
+const arcHost = new ArcHostService({ historyStore: new JsonFileHistoryStore({ dir: join(directory, "history") }), store, executionControl: routineStore, workEvents, artifactRoot: join(directory, "artifacts"), logger });
 const workerHub = new WorkerHubService({
   arcHost, routineStore, workEvents, logger,
-  historyStore: new JsonFileHistoryStore({ dir: join(directory, "history") }),
   routineDiagnosticsStore: new FileRoutineDiagnosticsStore(join(directory, "diagnostics")),
   capacityRetry: { enabled: false },
 });
@@ -1800,7 +1794,6 @@ describe("Host and hub parks and rebuilds", () => {
     });
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore: durable.historyStore,
       workers: {
         "$default-worker": async () => {
           await gate;
@@ -1837,7 +1830,6 @@ describe("Host and hub parks and rebuilds", () => {
 
       const restarted = makeWorkerHub({
         arcHost: await hostOver(durable, INTERRUPTED_SOURCE),
-        historyStore: durable.historyStore,
       });
       await expect(
         restarted.workerHub.getExecutionControlView(arcRunId),
@@ -1860,7 +1852,6 @@ describe("Host and hub parks and rebuilds", () => {
     const arcHost = await hostOver(durable, WATCH_SOURCE);
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore: durable.historyStore,
       workers: { researcher: async () => ({ outcome: "completed" }) },
     });
     vi.spyOn(durable.routineStore, "putRoutine").mockRejectedValueOnce(
@@ -1889,7 +1880,6 @@ describe("Host and hub parks and rebuilds", () => {
 
     const restarted = makeWorkerHub({
       arcHost: await hostOver(durable, WATCH_SOURCE),
-      historyStore: durable.historyStore,
     });
     await expect(
       restarted.workerHub.getExecutionControlView(arcRunId),
@@ -2072,6 +2062,7 @@ async function hostOver(
 ) {
   const arcHost = await createTestArcHost({
     store: durable.store,
+    historyStore: durable.historyStore,
     executionControl: durable.routineStore,
     workEvents: durable.workEvents,
     ...durable.time,
@@ -2090,7 +2081,7 @@ async function persistedRun(source = WATCH_SOURCE) {
   const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
   const [step] = await earlier.begin({
     principal: ALICE_OWNER,
-    projectDialog: async () => dialog,
+    message: userMessage(dialog),
   });
   const task = step?.kind === "action" ? step.frontier.tasks[0] : undefined;
   if (task?.kind !== "instruction")
@@ -2130,10 +2121,7 @@ async function instructionTaskFromRun(): Promise<{
   const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
   const begun = await arcHost.begin({
     principal: ALICE_OWNER,
-    projectDialog: async () => ({
-      cursor: { user: 0, self: 0 },
-      lastTurns: [],
-    }),
+    message: userMessage("start"),
   });
   const [step] = begun;
   if (!step || (step.kind !== "action" && step.kind !== "trigger")) {

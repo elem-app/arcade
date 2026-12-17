@@ -1,5 +1,6 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
+import { userMessage } from "./work-event-fixtures.js";
 
 import {
   DEFAULT_WORKER_ROLE,
@@ -9,11 +10,7 @@ import {
   type Dialog,
   type OutboundMessage,
 } from "../src/testing.js";
-import {
-  expectSoleDriver,
-  expectSoleTrigger,
-  projectorFor,
-} from "./arc-host-helpers.js";
+import { expectSoleDriver, expectSoleTrigger } from "./arc-host-helpers.js";
 import {
   ALICE_OWNER,
   collectAsync,
@@ -49,12 +46,11 @@ async function fixture(gated = false) {
   const probe = expectSoleTrigger(
     await host.begin({
       principal: ALICE_OWNER,
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     }),
   );
   const old = expectSoleDriver(
     await host.advanceTrigger(probe.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -595,7 +591,7 @@ describe("Hub trigger deadline ownership", () => {
       );
       const asked = deferred<OutboundMessage>();
       let resumed = false;
-      const { workerHub, historyStore } = makeWorkerHub({
+      const { workerHub } = makeWorkerHub({
         arcHost: host,
         workers: {
           [DEFAULT_WORKER_ROLE]: async (_task, _context, effects) => {
@@ -623,14 +619,14 @@ describe("Hub trigger deadline ownership", () => {
         );
         const ask = await asked.promise;
         const entered = deferred();
-        const append = historyStore.appendEntry.bind(historyStore);
-        vi.spyOn(historyStore, "appendEntry").mockImplementationOnce(
+        const record = host.recordMessage.bind(host);
+        vi.spyOn(host, "recordMessage").mockImplementationOnce(
           async (...args) => {
+            if (persistence === "success") await record(...args);
             entered.resolve();
             await release.promise;
             if (persistence === "failure")
               throw new Error("Trigger answer history failed.");
-            await append(...args);
           },
         );
         let delivered = false;

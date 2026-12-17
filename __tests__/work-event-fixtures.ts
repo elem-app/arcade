@@ -1,4 +1,5 @@
-import { afterEach } from "vitest";
+import type { Dialog } from "@elem-app/arc/runtime";
+import { afterEach, vi } from "vitest";
 import { createArcadeLogger } from "../src/logging.js";
 import {
   ArcHostService,
@@ -7,8 +8,9 @@ import {
 import { TimeModule, type ScheduleTimeout } from "../src/service/time.js";
 import { WorkEventService } from "../src/service/work-events.js";
 import type { WorkerHubService } from "../src/service/worker-hub.js";
-import type { WorkerHubStore } from "../src/storage/base.js";
+import type { HistoryStore, WorkerHubStore } from "../src/storage/base.js";
 import {
+  InMemoryHistoryStore,
   InMemoryWorkerHubStore,
   InMemoryWorkEventStore,
 } from "../src/storage/in-memory.js";
@@ -34,8 +36,41 @@ const moduleDeliveries = new WeakMap<
   }
 >();
 const executionControls = new WeakMap<ArcHostService, WorkerHubStore>();
+const histories = new WeakMap<ArcHostService, HistoryStore>();
+export function historyFor(host: ArcHostService): HistoryStore {
+  const store = histories.get(host);
+  if (!store)
+    throw new Error("Host must be constructed with createTestArcHost.");
+  return store;
+}
+export function beforeNextHistoryRead(
+  host: ArcHostService,
+  before: () => Promise<void>,
+) {
+  const store = historyFor(host);
+  const read = store.endCursor.bind(store);
+  vi.spyOn(store, "endCursor").mockImplementationOnce(async (id) => {
+    await before();
+    return read(id);
+  });
+}
+export function userMessage(input: string | Dialog) {
+  return {
+    from: { kind: "audience", name: "originator" },
+    to: { kind: "arcade" },
+    content:
+      typeof input === "string"
+        ? input
+        : (input.lastTurns.at(-1)?.message ?? ""),
+  } as const;
+}
+
 export async function createTestArcHost(
-  opts: Omit<ArcHostServiceOptions, "workEvents" | "executionControl"> & {
+  opts: Omit<
+    ArcHostServiceOptions,
+    "workEvents" | "executionControl" | "historyStore"
+  > & {
+    historyStore?: HistoryStore;
     workEvents?: WorkEventService;
     executionControl?: WorkerHubStore;
     workEventLimits?: {
@@ -70,7 +105,9 @@ export async function createTestArcHost(
       },
     },
   };
+  const historyStore = opts.historyStore ?? new InMemoryHistoryStore();
   const host = new ArcHostService({
+    historyStore,
     ...opts,
     workEvents,
     executionControl,
@@ -85,6 +122,7 @@ export async function createTestArcHost(
   );
   moduleDeliveries.set(host, delivery);
   services.set(host, workEvents);
+  histories.set(host, historyStore);
   executionControls.set(host, executionControl);
   return host;
 }

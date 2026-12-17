@@ -17,7 +17,6 @@ import {
 } from "../src/index.js";
 import {
   FileRoutineDiagnosticsStore,
-  InMemoryHistoryStore,
   WorkerHubService,
   type ArcHostService,
 } from "../src/testing.js";
@@ -834,7 +833,6 @@ async function createWorkerHub(
   arcHost ??= await makeArcHost();
   return new WorkerHubService({
     arcHost,
-    historyStore: new InMemoryHistoryStore(),
     routineStore: executionControlFor(arcHost),
     workEvents: workEventsFor(arcHost),
     routineDiagnosticsStore: new FileRoutineDiagnosticsStore(

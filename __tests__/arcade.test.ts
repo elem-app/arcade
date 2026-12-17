@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { userMessage } from "./work-event-fixtures.js";
 
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
@@ -64,7 +65,7 @@ describe("Arcade and internal App lifecycle", () => {
       const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
       const [step] = await seed.begin({
         principal: "owner",
-        projectDialog: async () => dialog,
+        message: userMessage(dialog),
       });
       if (step?.kind !== "action") throw new Error("Expected active seed");
       await seed.stop();

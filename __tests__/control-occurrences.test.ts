@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { userMessage } from "./work-event-fixtures.js";
 
 import {
   arcRunKey,
@@ -26,7 +27,6 @@ import {
   drainModuleEffects,
   expectSoleDriver,
   expectSoleHandshake,
-  projectorFor,
 } from "./arc-host-helpers.js";
 import {
   ALICE_OWNER,
@@ -98,7 +98,6 @@ describe("committed control occurrences", () => {
           });
           await restored.begin({
             arcRunId: driver.arcRunId,
-            projectDialog: projectorFor(dialog),
           });
           expect(occurrences(await events.list(driver.arcRunId))).toHaveLength(
             1,
@@ -122,7 +121,6 @@ describe("committed control occurrences", () => {
       );
       const driver = await beginActivatedDriver(host, dialog);
       const { driver: next } = await driver.advance({
-        dialog,
         input: {
           instructionCoverage: {},
           reports: [
@@ -158,7 +156,6 @@ describe("committed control occurrences", () => {
     );
     const driver = await beginActivatedDriver(host, dialog);
     await driver.advance({
-      dialog,
       input: {
         instructionCoverage: {},
         reports: [
@@ -197,7 +194,6 @@ describe("committed control occurrences", () => {
     );
     const driver = await beginActivatedDriver(host, dialog);
     await driver.advance({
-      dialog,
       input: {
         instructionCoverage: {},
         reports: [{ outcome: "disposition", deflect: {} }],
@@ -261,7 +257,7 @@ describe("committed control occurrences", () => {
       }
       let driver = await activation;
       await waitFor(async () => {
-        driver = (await driver.deliverEffects({ dialog })).driver;
+        driver = (await driver.deliverEffects()).driver;
         return driver.frontier.tasks.length > 0;
       });
       expect(occurrences(await events.list(driver.arcRunId))).toHaveLength(1);
@@ -290,7 +286,7 @@ describe("committed control occurrences", () => {
     for (let i = 0; i < 2; i++) {
       clock.advanceTo(1100 + i * 100);
       clock.fireDue();
-      driver = (await driver.deliverEffects({ dialog })).driver;
+      driver = (await driver.deliverEffects()).driver;
     }
     const stored = occurrences(await events.list(driver.arcRunId));
     expect(stored.map((e) => e.kind)).toEqual([
@@ -345,13 +341,12 @@ describe("committed control occurrences", () => {
       }
       if (control === "deflection")
         await driver.advance({
-          dialog,
           input: {
             instructionCoverage: {},
             reports: [{ outcome: "disposition", deflect: {} }],
           },
         });
-      else await driver.deliverEffects({ dialog });
+      else await driver.deliverEffects();
       const stored = await events.list(driver.arcRunId);
       expect(stored.at(-1)?.kind).toBe("run:poisoned");
       expect(occurrences(stored)).toHaveLength(1);
@@ -396,12 +391,10 @@ describe("committed control occurrences", () => {
     });
     await restored.begin({
       arcRunId: runId!,
-      projectDialog: projectorFor(dialog),
     });
     expect(occurrences(await events.list(runId!))).toHaveLength(1);
     await restored.begin({
       arcRunId: runId!,
-      projectDialog: projectorFor(dialog),
     });
     expect(occurrences(await events.list(runId!))).toHaveLength(1);
   });
@@ -528,7 +521,6 @@ describe("committed control occurrences", () => {
     await host.registerArc("control", parse(source("$instruct(`work`);")));
     const driver = await beginActivatedDriver(host, dialog);
     await driver.advance({
-      dialog,
       input: {
         reports: [
           {
@@ -565,7 +557,6 @@ describe("committed control occurrences", () => {
     for (let count = 1; count <= 2; count++) {
       driver = (
         await driver.advance({
-          dialog,
           input: {
             reports: [],
             instructionCoverage: {
@@ -602,14 +593,12 @@ describe("committed control occurrences", () => {
     const selection = expectSoleHandshake(
       await host.begin({
         principal: ALICE_OWNER,
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       }),
     );
-    const resolved = await host.resolveHandshake(
-      selection.handshakeId,
-      { runChoice: { action: "join", arcRunId: driver.arcRunId } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const resolved = await host.resolveHandshake(selection.handshakeId, {
+      runChoice: { action: "join", arcRunId: driver.arcRunId },
+    });
     expect(resolved.status).toBe("ok");
     const stored = await events.list(driver.arcRunId);
     expect(
@@ -649,18 +638,16 @@ describe("committed control occurrences", () => {
       driver = (
         control === "deflection"
           ? await driver.advance({
-              dialog,
               input: {
                 instructionCoverage: {},
                 reports: [{ outcome: "disposition", deflect: {} }],
               },
             })
-          : await driver.deliverEffects({ dialog })
+          : await driver.deliverEffects()
       ).driver;
       const committed = occurrences(await events.list(driver.arcRunId));
       expect(committed).toHaveLength(1);
       await driver.advance({
-        dialog,
         input: {
           instructionCoverage: {},
           reports: [
@@ -736,7 +723,6 @@ describe("committed control occurrences", () => {
       );
       const driver = await beginActivatedDriver(host, dialog);
       await driver.advance({
-        dialog,
         input: {
           instructionCoverage: {},
           reports: [{ outcome: "disposition", deflect: {} }],
@@ -756,13 +742,12 @@ describe("committed control occurrences", () => {
       const resumed = expectSoleDriver(
         await host.begin({
           arcRunId: successor.arcRunId,
-          projectDialog: projectorFor(dialog),
         }),
       );
       expect(occurrences(await events.list(successor.arcRunId))).toEqual([]);
       clock.advanceTo(1100);
       clock.fireDue();
-      await drainModuleEffects(host, [resumed], dialog);
+      await drainModuleEffects(host, [resumed]);
       expect(occurrences(await events.list(successor.arcRunId))).toEqual([
         expect.objectContaining({
           arcRunId: successor.arcRunId,
@@ -913,7 +898,7 @@ describe("committed control occurrences", () => {
     });
     clock.advanceTo(1100);
     clock.fireDue();
-    await driver.deliverEffects({ dialog });
+    await driver.deliverEffects();
     const issued = (await events.list(driver.arcRunId)).filter(
       (event) => event.kind === "run:interruption-occurred",
     );
@@ -988,7 +973,7 @@ describe("committed control occurrences", () => {
         ).rejects.toThrow("commit refused");
         expect(occurrences(await initial.events.list(runId!))).toEqual([]);
         const resumed = await open();
-        await beginDriver(resumed.host, runId!, dialog);
+        await beginDriver(resumed.host, runId!);
         await resumed.host.stop();
         await waitFor(
           async () =>
@@ -1000,7 +985,6 @@ describe("committed control occurrences", () => {
         const resumedStep = expectSoleDriver(
           await reconstructed.host.begin({
             arcRunId: runId!,
-            projectDialog: projectorFor(dialog),
           }),
         );
         expect(occurrences(await reconstructed.events.list(runId!))).toEqual(
@@ -1008,7 +992,7 @@ describe("committed control occurrences", () => {
         );
         clock.advanceTo(1100);
         clock.fireDue();
-        await drainModuleEffects(reconstructed.host, [resumedStep], dialog);
+        await drainModuleEffects(reconstructed.host, [resumedStep]);
         await reconstructed.host.stop();
         await waitFor(
           async () =>
@@ -1040,7 +1024,7 @@ describe("committed control occurrences", () => {
     clock.advanceTo(1100);
     clock.fireDue();
     expect(occurrences(await events.list(driver.arcRunId))).toEqual([]);
-    const next = await driver.deliverEffects({ dialog });
+    const next = await driver.deliverEffects();
     expect(occurrences(await events.list(driver.arcRunId))).toHaveLength(1);
     expect(next.driver.frontier.tasks).toEqual([]);
     expect(await host.getRunView(driver.arcRunId)).toMatchObject({

@@ -3,6 +3,7 @@ import type { Document } from "@elem-app/arc/types";
 
 import type { ArcDocumentSnapshotId, ArcRunId } from "../types/core.js";
 import type { ExecutionControlState } from "../types/execution-control.js";
+import type { HistoryEntry } from "../types/history.js";
 import type { HostModuleState } from "../types/host-module.js";
 import type {
   ArcDocumentRecord,
@@ -12,7 +13,6 @@ import type {
 } from "../types/host.js";
 import type { RoutineState } from "../types/hub.js";
 import { asJsonObject, type JsonValue } from "../types/json.js";
-import type { HistoryEntry } from "../types/messaging.js";
 import type {
   ActionReplayPosition,
   ReplayCheckpoint,

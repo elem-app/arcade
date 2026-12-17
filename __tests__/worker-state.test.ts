@@ -9,7 +9,6 @@ import type { Backend } from "../src/index.js";
 import { digestWorkerStateSegment } from "../src/storage/json-file.js";
 import {
   FileRoutineDiagnosticsStore,
-  InMemoryHistoryStore,
   InMemoryWorkerHubStore,
   JsonFileWorkerHubStore,
   WorkerHubService,
@@ -213,7 +212,6 @@ describe("worker state", () => {
     const advanceInputs = recordAdvanceInputs(arcHost);
     const workerHub = new WorkerHubService({
       arcHost,
-      historyStore: new InMemoryHistoryStore(),
       routineStore,
       workEvents: workEventsFor(arcHost),
       routineDiagnosticsStore: new FileRoutineDiagnosticsStore(

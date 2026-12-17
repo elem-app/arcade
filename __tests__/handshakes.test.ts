@@ -1,7 +1,12 @@
 import { mkdtemp, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTestArcHost, workEventsFor } from "./work-event-fixtures.js";
+import {
+  beforeNextHistoryRead,
+  createTestArcHost,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 import { parse } from "@elem-app/arc/parser";
 import { toArcRef } from "@elem-app/arc/runtime";
@@ -27,7 +32,6 @@ import {
   expectSoleDriver,
   expectSoleHandshake,
   expectSoleTrigger,
-  projectorFor,
   type HandshakeStep,
   type TriggerStep,
 } from "./arc-host-helpers.js";
@@ -46,7 +50,6 @@ describe("Activation handshakes", () => {
       const store = new InMemoryArcHostStore();
       const host = await createTestArcHost({ store });
       const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
-      const projectDialog = projectorFor(dialog);
       const ref = toArcRef("selected", "Main");
       try {
         await host.registerArc(
@@ -62,7 +65,7 @@ describe("Activation handshakes", () => {
         );
         const input = {
           principal: ALICE_OWNER,
-          projectDialog,
+          message: userMessage(dialog),
           arcRefs: [ref],
         };
         const existing =
@@ -79,7 +82,6 @@ describe("Activation handshakes", () => {
             existing
               ? { runChoice: { action: "join", arcRunId: existing.arcRunId } }
               : { workspace: "/tmp/selected" },
-            { projectDialog },
           ),
         ).toMatchObject({ status: kind === "active" ? "joined" : "ok" });
         if (kind === "active")
@@ -90,7 +92,7 @@ describe("Activation handshakes", () => {
           });
         if (kind === "active" && existing)
           expect(
-            await host.begin({ arcRunId: existing.arcRunId, projectDialog }),
+            await host.begin({ arcRunId: existing.arcRunId }),
           ).toHaveLength(1);
       } finally {
         await host.stop();
@@ -113,26 +115,18 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
     const input = {
       principal: ALICE_OWNER,
       activationPolicy: "choose" as const,
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     };
     try {
       const [first, second] = await host.begin(input);
       if (first?.kind !== "handshake" || second?.kind !== "handshake")
         throw new Error("Expected choices.");
       await expect(
-        host.resolveHandshake(
-          first.handshakeId,
-          {},
-          { projectDialog: input.projectDialog },
-        ),
+        host.resolveHandshake(first.handshakeId, {}),
       ).resolves.toMatchObject({ status: "invalid" });
       expect(probeRetention(handshakes)).toEqual({ pending: 2 });
       await expect(
-        host.resolveHandshake(
-          first.handshakeId,
-          { decline: true },
-          { projectDialog: input.projectDialog },
-        ),
+        host.resolveHandshake(first.handshakeId, { decline: true }),
       ).resolves.toMatchObject({ status: "ok" });
       expect(probeRetention(handshakes)).toEqual({ pending: 1 });
       await host.releaseTrigger(second.arcRunId);
@@ -172,12 +166,8 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
             ? { workspace: "/tmp/serialized-handshake" }
             : { decline: true };
       const results = await Promise.all([
-        host.resolveHandshake(gate.handshakeId, values, {
-          projectDialog: projectorFor(dialog),
-        }),
-        host.resolveHandshake(gate.handshakeId, values, {
-          projectDialog: projectorFor(dialog),
-        }),
+        host.resolveHandshake(gate.handshakeId, values),
+        host.resolveHandshake(gate.handshakeId, values),
       ]);
       expect(results[0]).toMatchObject({
         status: kind === "join" ? "joined" : "ok",
@@ -206,38 +196,28 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
     const gates = await host.begin({
       principal: ALICE_OWNER,
       activationPolicy: "all",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     const [first, second] = gates;
     if (first?.kind !== "handshake" || second?.kind !== "handshake")
       throw new Error("Expected independent workspace handshakes");
     const entered = deferred();
     const release = deferred();
-    const invalid = host.resolveHandshake(
-      first.handshakeId,
-      { workspace: "relative" },
-      { projectDialog: projectorFor(dialog) },
-    );
-    const valid = host.resolveHandshake(
-      first.handshakeId,
-      { workspace: "/tmp/first-independent" },
-      {
-        projectDialog: async () => {
-          entered.resolve();
-          await release.promise;
-          return dialog;
-        },
-      },
-    );
+    const invalid = host.resolveHandshake(first.handshakeId, {
+      workspace: "relative",
+    });
+    beforeNextHistoryRead(host, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const valid = host.resolveHandshake(first.handshakeId, {
+      workspace: "/tmp/first-independent",
+    });
     try {
       await expect(invalid).resolves.toMatchObject({ status: "invalid" });
       await entered.promise;
       await expect(
-        host.resolveHandshake(
-          second.handshakeId,
-          { decline: true },
-          { projectDialog: projectorFor(dialog) },
-        ),
+        host.resolveHandshake(second.handshakeId, { decline: true }),
       ).resolves.toMatchObject({ status: "ok", step: { kind: "rejected" } });
       release.resolve();
       await expect(valid).resolves.toMatchObject({
@@ -271,13 +251,9 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
       await release.promise;
       return original(key);
     });
-    const resolution = host.resolveHandshake(
-      gate.handshakeId,
-      {
-        runChoice: { action: "join", arcRunId: existing.arcRunId },
-      },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const resolution = host.resolveHandshake(gate.handshakeId, {
+      runChoice: { action: "join", arcRunId: existing.arcRunId },
+    });
     await entered.promise;
     const retirement = host.releaseTrigger(gate.arcRunId);
     expect(probeRetention(handshakes).pending).toBe(0);
@@ -336,7 +312,7 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
       const steps = await host.begin({
         principal: ALICE_OWNER,
         activationPolicy: kind === "arc-choice" ? "choose" : "all",
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       });
       const gate = steps.find((step) => step.kind === "handshake");
       if (gate?.kind !== "handshake")
@@ -351,11 +327,7 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
         stage: "handshaking",
       });
       await expect(
-        host.resolveHandshake(
-          gate.handshakeId,
-          { decline: true },
-          { projectDialog: projectorFor(dialog) },
-        ),
+        host.resolveHandshake(gate.handshakeId, { decline: true }),
       ).resolves.toEqual({
         status: "ok",
         step: {
@@ -384,11 +356,7 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
         outcome: { kind: "declined" },
       });
       await expect(
-        host.resolveHandshake(
-          gate.handshakeId,
-          { decline: true },
-          { projectDialog: projectorFor(dialog) },
-        ),
+        host.resolveHandshake(gate.handshakeId, { decline: true }),
       ).resolves.toEqual({ status: "missing" });
       expect(await workEventsFor(host).list(gate.arcRunId)).toEqual(events);
     },
@@ -418,7 +386,7 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
           principal: ALICE_OWNER,
         }),
       );
-      const opts = { projectDialog: projectorFor(dialog) };
+      const opts = {};
       await expect(
         host.resolveHandshake(
           gate.handshakeId,
@@ -464,11 +432,9 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
         principal: ALICE_OWNER,
       }),
     );
-    const second = await host.resolveHandshake(
-      next.handshakeId,
-      { runChoice: { action: "fresh" } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const second = await host.resolveHandshake(next.handshakeId, {
+      runChoice: { action: "fresh" },
+    });
     if (second.status !== "ok" || second.step.kind !== "action")
       throw new Error("Expected second run");
     const secondId = second.step.arcRunId;
@@ -493,21 +459,17 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
     expect(await host.getRunView(selectionId)).toMatchObject({
       stage: "handshaking",
     });
-    const invalid = await host.resolveHandshake(
-      choice.handshakeId,
-      { runChoice: { action: "fresh" } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const invalid = await host.resolveHandshake(choice.handshakeId, {
+      runChoice: { action: "fresh" },
+    });
     expect(invalid.status).toBe("invalid");
     expect(await host.getRunView(selectionId)).toMatchObject({
       stage: "handshaking",
     });
     const before = (await workEventsFor(host).list(secondId)).length;
-    const selected = await host.resolveHandshake(
-      choice.handshakeId,
-      { runChoice: { action: "join", arcRunId: secondId } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const selected = await host.resolveHandshake(choice.handshakeId, {
+      runChoice: { action: "join", arcRunId: secondId },
+    });
     expect(selected).toMatchObject({
       status: "ok",
       step: { arcRunId: secondId },
@@ -545,17 +507,15 @@ function Two() { this.trigger = () => true; $instruct("Two"); }`),
     const steps = await host.begin({
       principal: ALICE_OWNER,
       activationPolicy: "choose",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     const [first, second] = steps;
     if (first?.kind !== "handshake" || second?.kind !== "handshake")
       throw new Error("Expected choices");
     const id = first.arcRunId;
-    await host.resolveHandshake(
-      first.handshakeId,
-      { arcChoice: { activate: false } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    await host.resolveHandshake(first.handshakeId, {
+      arcChoice: { activate: false },
+    });
     expect(await host.getRunView(id)).toBeUndefined();
     expect((await workEventsFor(host).list(id)).at(-1)).toMatchObject({
       kind: "run:handshake-resolved",
@@ -631,7 +591,6 @@ function Main() {
       { workspace: "relative/path" },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     expect(relative.status).toBe("invalid");
@@ -645,7 +604,6 @@ function Main() {
       { workspace: "/tmp/alice/../alice-investments" },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     assert(
@@ -679,7 +637,6 @@ function Main() {
       },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     expect(joined.status).toBe("joined");
@@ -699,7 +656,6 @@ function Main() {
       },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     assert(
@@ -759,7 +715,6 @@ function Main() {
       { runChoice: { action: "fresh" } },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     assert(
@@ -826,7 +781,6 @@ function Jazz() {
         { workspace },
         {
           clientId: "client-1",
-          projectDialog: projectorFor(dialog),
         },
       );
       expect(resolved.status).toBe("ok");
@@ -909,7 +863,6 @@ function Stock() {
     const trig = expectSoleTrigger(begun);
 
     const advanced = await arcHost.advanceTrigger(trig.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -937,7 +890,6 @@ function Stock() {
       { workspace: "/tmp/alice-stock-research" },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     assert(
@@ -998,7 +950,6 @@ function StockResearch() {
     expect(trig.frontier.briefs.judgments).toHaveLength(1);
 
     const selected = await arcHost.advanceTrigger(trig.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -1022,7 +973,6 @@ function StockResearch() {
       { workspace: "/tmp/alice-investments" },
       {
         clientId: "client-1",
-        projectDialog: projectorFor(dialog),
       },
     );
     assert(
@@ -1033,7 +983,7 @@ function StockResearch() {
     expect(resolved.step.frontier.status).toBe("ready");
     const resolvedDriver = new StepDriver(arcHost, resolved.step);
 
-    const committed = await advanceView(resolvedDriver, dialog, {
+    const committed = await advanceView(resolvedDriver, {
       reports: [],
       instructionCoverage: {
         [taskId(resolved.step.frontier.tasks[0]!)]: "applied",
@@ -1086,7 +1036,6 @@ function StockResearch() {
       { workspace: "/tmp/alice-investments" },
       {
         clientId: "client-2",
-        projectDialog: projectorFor(dialog),
       },
     );
     expect(result.status).toBe("ok");
@@ -1143,7 +1092,6 @@ function StockResearch() {
         { workspace: "/tmp/alice-investments" },
         {
           clientId: "client-1",
-          projectDialog: projectorFor(dialog),
         },
       ),
     ).resolves.toEqual({ status: "missing" });
@@ -1181,7 +1129,6 @@ function StockResearch() {
         { workspace: "/tmp/alice-investments" },
         {
           clientId: "client-1",
-          projectDialog: projectorFor(dialog),
         },
       ),
     ).resolves.toEqual({ status: "missing" });
@@ -1211,11 +1158,9 @@ function Main() {
         principal: ALICE_OWNER,
       }),
     );
-    const second = await arcHost.resolveHandshake(
-      secondChoice.handshakeId,
-      { runChoice: { action: "fresh" } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const second = await arcHost.resolveHandshake(secondChoice.handshakeId, {
+      runChoice: { action: "fresh" },
+    });
     assert(
       second.status === "ok" && second.step.kind === "action",
       "Expected resolution to return an action step.",
@@ -1266,11 +1211,9 @@ function Main() {
     });
 
     await expect(
-      arcHost.resolveHandshake(
-        handshake.handshakeId,
-        { runChoice: { action: "join", arcRunId: existing.arcRunId } },
-        { projectDialog: projectorFor(dialog) },
-      ),
+      arcHost.resolveHandshake(handshake.handshakeId, {
+        runChoice: { action: "join", arcRunId: existing.arcRunId },
+      }),
     ).resolves.toEqual({
       status: "invalid",
       reason: `Run ${existing.arcRunId} changed after trigger planning.`,
@@ -1301,16 +1244,12 @@ function Main() {
       }),
     );
 
-    const resolved = await arcHost.resolveHandshake(
-      handshake.handshakeId,
-      {
-        runChoice: {
-          action: "join",
-          arcRunId: "arc-run:not-a-candidate",
-        },
+    const resolved = await arcHost.resolveHandshake(handshake.handshakeId, {
+      runChoice: {
+        action: "join",
+        arcRunId: "arc-run:not-a-candidate",
       },
-      { projectDialog: projectorFor(dialog) },
-    );
+    });
     expect(resolved.status).toBe("invalid");
     if (resolved.status !== "invalid") return;
     expect(resolved.reason).toContain("is not a candidate");
@@ -1351,13 +1290,9 @@ function ChoiceA() {
         principal: ALICE_OWNER,
       }),
     );
-    const fresh = await arcHost.resolveHandshake(
-      freshChoice.handshakeId,
-      { runChoice: { action: "fresh" } },
-      {
-        projectDialog: projectorFor(activeDialog),
-      },
-    );
+    const fresh = await arcHost.resolveHandshake(freshChoice.handshakeId, {
+      runChoice: { action: "fresh" },
+    });
     assert(
       fresh.status === "ok" && fresh.step.kind === "action",
       "Expected resolution to return an action step.",
@@ -1386,7 +1321,7 @@ function ChoiceB() {
       principal: ALICE_OWNER,
       activationPolicy: "choose",
       arcRefs,
-      projectDialog: projectorFor(activeDialog),
+      message: userMessage(activeDialog),
     });
     expect(
       choiceSteps.map((step) =>
@@ -1398,7 +1333,7 @@ function ChoiceB() {
       await arcHost.begin({
         principal: ALICE_OWNER,
         arcRefs,
-        projectDialog: projectorFor(activeDialog),
+        message: userMessage(activeDialog),
       }),
     ).toEqual([]);
     const choiceA = choiceSteps.find(
@@ -1408,13 +1343,9 @@ function ChoiceB() {
     );
     expect(choiceA?.requirement.kind).toBe("arc-choice");
 
-    const accepted = await arcHost.resolveHandshake(
-      choiceA!.handshakeId,
-      { arcChoice: { activate: true } },
-      {
-        projectDialog: projectorFor(activeDialog),
-      },
-    );
+    const accepted = await arcHost.resolveHandshake(choiceA!.handshakeId, {
+      arcChoice: { activate: true },
+    });
     assert(
       accepted.status === "ok" && accepted.step.kind === "handshake",
       "Expected resolution to return a handshake step.",
@@ -1432,11 +1363,9 @@ function ChoiceB() {
       ),
     ).toEqual(new Set([deflected.arcRunId, activeRunId]));
     expect(
-      await arcHost.resolveHandshake(
-        accepted.step.handshakeId,
-        { runChoice: { action: "join", arcRunId: activeRunId } },
-        { projectDialog: projectorFor(activeDialog) },
-      ),
+      await arcHost.resolveHandshake(accepted.step.handshakeId, {
+        runChoice: { action: "join", arcRunId: activeRunId },
+      }),
     ).toMatchObject({ status: "joined", arcRunId: activeRunId });
   });
 
@@ -1449,14 +1378,10 @@ function ChoiceB() {
       parse('"arc"; function Other() { this.trigger = () => false; }'),
     );
     const arcRef = toArcRef("only", "Greet");
-    const projectDialog = projectorFor({
-      cursor: { user: 0, self: 0 },
-      lastTurns: [],
-    });
     const request = {
       principal: ALICE_OWNER,
       activationPolicy: "choose" as const,
-      projectDialog,
+      message: userMessage("start"),
     };
     try {
       for (const activate of [false, true]) {
@@ -1468,11 +1393,9 @@ function ChoiceB() {
           requirement: { kind: "arc-choice" },
         });
         expect(await collectArcRunStates(store)).toEqual([]);
-        const resolved = await arcHost.resolveHandshake(
-          choice.handshakeId,
-          { arcChoice: { activate } },
-          { projectDialog },
-        );
+        const resolved = await arcHost.resolveHandshake(choice.handshakeId, {
+          arcChoice: { activate },
+        });
         if (activate) {
           expect(resolved).toMatchObject({
             status: "ok",
@@ -1524,7 +1447,7 @@ function ChoiceB() {
     const steps = await arcHost.begin({
       principal: ALICE_OWNER,
       activationPolicy: "choose",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     const choices = steps.filter(
       (step): step is HandshakeStep => step.kind === "handshake",
@@ -1542,11 +1465,9 @@ function ChoiceB() {
     if (!declined || !kept) throw new Error("expected one choice per arc");
 
     await expect(
-      arcHost.resolveHandshake(
-        declined.handshakeId,
-        { arcChoice: { activate: false } },
-        { projectDialog: projectorFor(dialog) },
-      ),
+      arcHost.resolveHandshake(declined.handshakeId, {
+        arcChoice: { activate: false },
+      }),
     ).resolves.toEqual({
       status: "ok",
       step: {
@@ -1559,11 +1480,9 @@ function ChoiceB() {
     expect(await collectArcRunStates(store)).toEqual([]);
 
     // The sibling handshake is untouched and still activates on its own.
-    const accepted = await arcHost.resolveHandshake(
-      kept.handshakeId,
-      { arcChoice: { activate: true } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const accepted = await arcHost.resolveHandshake(kept.handshakeId, {
+      arcChoice: { activate: true },
+    });
     expect(accepted.status).toBe("ok");
     if (accepted.status !== "ok" || accepted.step.kind !== "action") {
       throw new Error("expected the sibling to activate");
@@ -1573,11 +1492,9 @@ function ChoiceB() {
 
     // The declined handshake was consumed, so it cannot be activated later.
     await expect(
-      arcHost.resolveHandshake(
-        declined.handshakeId,
-        { arcChoice: { activate: true } },
-        { projectDialog: projectorFor(dialog) },
-      ),
+      arcHost.resolveHandshake(declined.handshakeId, {
+        arcChoice: { activate: true },
+      }),
     ).resolves.toEqual({ status: "missing" });
   });
 
@@ -1601,7 +1518,6 @@ function Main() {
       }),
     );
     const firstStarted = await arcHost.advanceTrigger(firstTrigger.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -1622,7 +1538,6 @@ function Main() {
     expect(probes.every((step) => step.kind === "trigger")).toBe(true);
     const [left, right] = probes as [TriggerStep, TriggerStep];
     const reportFor = (step: TriggerStep): AdvanceTriggerInput => ({
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",

@@ -1,3 +1,4 @@
+import { userMessage } from "./work-event-fixtures.js";
 /**
  * Shared harness for the Arc host suites: step-shape narrowing, a thin driver
  * over an action step, and the begin/advance wrappers the area files drive.
@@ -15,7 +16,6 @@ import {
   type ArcHostStore,
   type ArcRunId,
   type Dialog,
-  type DialogProjector,
   type RunFrontier,
 } from "../src/testing.js";
 import { ALICE_OWNER } from "./helpers.js";
@@ -55,11 +55,6 @@ export function observeSnapshotReads(store: ArcHostStore) {
  * read `driver.frontier`/`driver.arcRunId` and call `driver.advance(...)`.
  * Advancing yields the next action turn as another wrapper.
  */
-/** Fixed-view test projector: every role sees the same supplied dialog. */
-export function projectorFor(dialog: Dialog): DialogProjector {
-  return async () => dialog;
-}
-
 export class StepDriver {
   constructor(
     readonly host: ArcHostService,
@@ -74,32 +69,23 @@ export class StepDriver {
   get frontier() {
     return this.step.frontier;
   }
-  async deliverEffects(args: {
-    dialog: Dialog;
-  }): Promise<{ kind: "action"; driver: StepDriver }> {
-    const steps = await drainModuleEffects(this.host, [this.step], args.dialog);
+  async deliverEffects(): Promise<{ kind: "action"; driver: StepDriver }> {
+    const steps = await drainModuleEffects(this.host, [this.step]);
     return {
       kind: "action",
       driver: new StepDriver(this.host, expectSoleDriver(steps)),
     };
   }
   async advance(args: {
-    dialog: Dialog;
-    input: Omit<
-      Extract<AdvanceActionInput, { reports: unknown }>,
-      "projectDialog"
-    >;
+    input: Extract<AdvanceActionInput, { reports: unknown }>;
   }): Promise<{ kind: "action"; driver: StepDriver }> {
     const next = await this.host.advanceAction(
       this.step.arcRunId,
       this.step.frontier.frontierId,
-      {
-        ...args.input,
-        projectDialog: projectorFor(args.dialog),
-      },
+      args.input,
     );
     if (next.kind !== "action") throw new Error("expected action step");
-    const settled = await drainModuleEffects(this.host, [next], args.dialog);
+    const settled = await drainModuleEffects(this.host, [next]);
     return {
       kind: "action",
       driver: new StepDriver(this.host, expectSoleDriver(settled)),
@@ -111,15 +97,13 @@ export class StepDriver {
 export async function beginDriver(
   arcHost: ArcHostService,
   arcRunId: ArcRunId,
-  dialog: Dialog,
 ): Promise<StepDriver> {
   const steps = await arcHost.begin({
     arcRunId,
-    projectDialog: projectorFor(dialog),
   });
   return new StepDriver(
     arcHost,
-    expectSoleDriver(await drainModuleEffects(arcHost, steps, dialog)),
+    expectSoleDriver(await drainModuleEffects(arcHost, steps)),
   );
 }
 
@@ -137,7 +121,7 @@ export async function beginActivatedDriver(
   });
   return new StepDriver(
     arcHost,
-    expectSoleDriver(await drainModuleEffects(arcHost, steps, dialog)),
+    expectSoleDriver(await drainModuleEffects(arcHost, steps)),
   );
 }
 
@@ -175,9 +159,8 @@ export function expectSoleHandshake(
 export async function beginView(
   arcHost: ArcHostService,
   arcRunId: ArcRunId,
-  dialog: Dialog,
 ): Promise<RunFrontier> {
-  return (await beginDriver(arcHost, arcRunId, dialog)).frontier;
+  return (await beginDriver(arcHost, arcRunId)).frontier;
 }
 
 export async function beginActivatedView(
@@ -194,20 +177,16 @@ export async function beginActivation(
 ): Promise<ArcHostStep[]> {
   const steps = await arcHost.begin({
     ...request,
-    projectDialog: projectorFor(dialog),
+    message: userMessage(dialog),
   });
-  return drainModuleEffects(arcHost, steps, dialog);
+  return drainModuleEffects(arcHost, steps);
 }
 
 export async function advanceView(
   driver: StepDriver,
-  dialog: Dialog,
-  input: Omit<
-    Extract<AdvanceActionInput, { reports: unknown }>,
-    "projectDialog"
-  >,
+  input: Extract<AdvanceActionInput, { reports: unknown }>,
 ): Promise<RunFrontier> {
-  return (await driver.advance({ dialog, input })).driver.frontier;
+  return (await driver.advance({ input })).driver.frontier;
 }
 
 export async function collectArcRunStates(
@@ -222,7 +201,6 @@ export async function collectArcRunStates(
 export async function drainModuleEffects(
   host: ArcHostService,
   initial: readonly ArcHostStep[],
-  dialog: Dialog,
 ): Promise<ArcHostStep[]> {
   const steps = [...initial];
   const deferred: ReturnType<typeof takeModuleEffects> = [];
@@ -254,12 +232,11 @@ export async function drainModuleEffects(
               await host.advanceAction(
                 step.arcRunId,
                 step.frontier.frontierId,
-                { ...delivery.effect, projectDialog: projectorFor(dialog) },
+                { ...delivery.effect },
               ),
             ]
           : await host.advanceTrigger(step.arcRunId, {
               ...delivery.effect,
-              projectDialog: projectorFor(dialog),
             });
       if (
         next.length === 1 &&

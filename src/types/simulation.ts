@@ -22,7 +22,14 @@ import { z } from "zod";
 
 import type { ResolvedDocumentSnapshot } from "./host.js";
 import { JsonValueSchema } from "./json.js";
-import type { ReplayPosition, ReplayRecording } from "./replay.js";
+import type {
+  ActionReplayStep,
+  ReplayCheckpoint,
+  ReplayPosition,
+  TriggerBriefStep,
+  TriggerReportStep,
+  TriggerStartStep,
+} from "./replay.js";
 
 type SimulationLiteral =
   | string
@@ -241,14 +248,27 @@ export type SimulationPathChoice = {
   label?: string;
 };
 
-/** A replay recording with the outcome, modeled choices and ordered JSONL used for author review. */
-export type SimulationPath = SimulationPathSummary &
-  ReplayRecording & {
-    simulationId: SimulationId;
-    finalTraversals: ArcTraversalSet;
-    traceJsonl: string; // Ordered audit trace, materialized by getPath.
-    choices: readonly SimulationPathChoice[];
-  };
+/** Simulation inputs are explicit dialogs and have no live history positions. */
+export type SimulationStep = { dialog: Dialog } & (
+  | Omit<TriggerStartStep, "historyRange">
+  | Omit<TriggerReportStep, "historyRange">
+  | TriggerBriefStep
+  | ActionReplayStep
+);
+
+/** Simulated action state at one position in a path. */
+export type SimulationCheckpoint = Omit<ReplayCheckpoint, "historyLength">;
+
+/** A simulation recording with the outcome, modeled choices and ordered JSONL used for author review. */
+export type SimulationPath = SimulationPathSummary & {
+  arcRef: ArcRef;
+  steps: readonly SimulationStep[];
+  checkpoints: readonly SimulationCheckpoint[];
+  simulationId: SimulationId;
+  finalTraversals: ArcTraversalSet;
+  traceJsonl: string; // Ordered audit trace, materialized by getPath.
+  choices: readonly SimulationPathChoice[];
+};
 
 /** An excerpt linked to its position and path in the recorded execution. */
 export type ComparisonEvidence = {
@@ -340,7 +360,7 @@ export type SimulationResult = {
 
 /**
  * Per-run ceilings for exploration, candidate generation and retained evidence.
- * The recording budget includes the recorded steps and sparse checkpoints. Materializing a path as JSONL can produce a larger trace.
+ * The budget counts steps, sparse checkpoints and each retained dialog snapshot once. Exported JSONL repeats the full dialog at each step and can be larger.
  */
 export type SimulationLimits = {
   maxPaths: number; // 1_000 finished paths.

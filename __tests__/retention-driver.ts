@@ -982,6 +982,7 @@ export async function runRetentionDriver(
   });
   const host = await createTestArcHost({
     store: new JsonFileArcHostStore({ dir: join(dir, "host") }),
+    historyStore: new JsonFileHistoryStore({ dir: join(dir, "history") }),
     executionControl,
     workEvents,
     artifactRoot: join(dir, "artifacts"),
@@ -1056,7 +1057,6 @@ export async function runRetentionDriver(
 
   const { workerHub, historyStore } = makeWorkerHub({
     arcHost: host,
-    historyStore: new JsonFileHistoryStore({ dir: join(dir, "history") }),
     routineDiagnosticsDir: join(dir, "diagnostics"),
     submissionQueue: { maxBytes: SUBMISSION_QUEUE_BYTES },
     workers: {

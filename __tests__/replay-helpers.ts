@@ -7,13 +7,18 @@ import {
   type StructObservationMeta,
 } from "@elem-app/arc/runtime";
 import type { Document } from "@elem-app/arc/types";
+import { join } from "node:path";
 import { drainModuleEffects } from "./arc-host-helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 import {
   ArcHostService,
   InMemoryArcHostStore,
+  InMemoryHistoryStore,
   InMemoryReplayStore,
+  JsonFileArcHostStore,
+  JsonFileHistoryStore,
+  JsonFileReplayStore,
   type ActionReplayPosition,
   type ArcHostStep,
   type ArcRef,
@@ -156,6 +161,20 @@ export class TestingOperatorConnector implements Connector {
   }
 }
 
+export function replayStores(storage: "memory" | "json", root: string) {
+  return storage === "json"
+    ? {
+        store: new JsonFileArcHostStore({ dir: join(root, "host") }),
+        historyStore: new JsonFileHistoryStore({ dir: join(root, "history") }),
+        replayStore: new JsonFileReplayStore({ dir: join(root, "replay") }),
+      }
+    : {
+        store: new InMemoryArcHostStore(),
+        historyStore: new InMemoryHistoryStore(),
+        replayStore: new InMemoryReplayStore(),
+      };
+}
+
 /** A host wired with an in-memory replay store, exposed for inspection. */
 export type ReplayHost = {
   host: ArcHostService;
@@ -194,7 +213,6 @@ function runStepOf(steps: readonly ArcHostStep[]): RunStep | undefined {
 async function advanceStep(
   host: ArcHostService,
   step: RunStep,
-  dialog: Dialog,
   answerJudgments: boolean,
 ): Promise<RunStep | undefined> {
   const instructionCoverage =
@@ -206,7 +224,6 @@ async function advanceStep(
         )
       : {};
   const input = {
-    projectDialog: async () => dialog,
     instructionCoverage,
     reports: answerJudgments
       ? step.frontier.briefs.judgments.map((item) => ({
@@ -225,7 +242,7 @@ async function advanceStep(
             input,
           ),
         ];
-  return runStepOf(await drainModuleEffects(host, next, dialog));
+  return runStepOf(await drainModuleEffects(host, next));
 }
 
 /**
@@ -243,9 +260,8 @@ export async function runToCompletion(
       host,
       await host.begin({
         principal: REPLAY_OWNER,
-        projectDialog: async () => dialog,
+        message: userMessage(dialog),
       }),
-      dialog,
     ),
   );
   if (!step) throw new Error("expected runnable Arc work");
@@ -256,7 +272,7 @@ export async function runToCompletion(
     if (status === "completed" || status === "poisoned" || status === "idle") {
       break;
     }
-    const next = await advanceStep(host, step, dialog, false);
+    const next = await advanceStep(host, step, false);
     if (!next) break;
     step = next;
     if (step.kind === "action") arcRunId = step.arcRunId;
@@ -279,9 +295,8 @@ export async function runAnsweringJudgments(
       host,
       await host.begin({
         principal: REPLAY_OWNER,
-        projectDialog: async () => dialog,
+        message: userMessage(dialog),
       }),
-      dialog,
     ),
   );
   if (!step) throw new Error("expected runnable Arc work");
@@ -300,7 +315,7 @@ export async function runAnsweringJudgments(
     if (i === 0) {
       firstJudgmentIds = frontier.briefs.judgments.map((item) => item.id);
     }
-    const next = await advanceStep(host, step, dialog, true);
+    const next = await advanceStep(host, step, true);
     if (!next) break;
     step = next;
     if (step.kind === "action") arcRunId = step.arcRunId;

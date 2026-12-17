@@ -15,18 +15,14 @@ import type {
   HostModuleState,
 } from "../types/host-module.js";
 import type {
-  ActionReportStep,
-  ReplayCheckpoint,
-  ReplayStep,
-  TriggerReportStep,
-} from "../types/replay.js";
-import type {
+  SimulationCheckpoint,
   SimulationChoice,
   SimulationId,
   SimulationOutcome,
   SimulationPath,
   SimulationPathChoice,
   SimulationPathId,
+  SimulationStep,
 } from "../types/simulation.js";
 
 import { captureCalls } from "./host-call-recording.js";
@@ -40,6 +36,9 @@ export type AnswerRecord = SimulationPathChoice & {
 
 /** The shared prefix and the two observed leaves reached by varying its input. */
 export type Fork = { prefix: Prefix; left: Prefix; right: Prefix };
+
+/** Bind each synchronous simulation call to its branch's recorded dialog. */
+export type SimulationExecution = { runtime: Runtime; dialog: Dialog };
 
 /** A runtime-issued brief and its modeled host state at a single tape position. */
 export type TapeState = {
@@ -80,20 +79,22 @@ export function captureState(
 
 /** Apply a recorded report without choosing any new inputs. */
 export function progressTape(
-  runtime: Runtime,
+  execution: SimulationExecution,
   arcRef: ArcRef,
   state: TapeState,
-  step: ActionReportStep | TriggerReportStep,
+  step: Extract<SimulationStep, { kind: "action-report" | "trigger-report" }>,
 ): TapeState {
+  const { runtime } = execution;
+  execution.dialog = step.dialog;
   let next: TapeState["brief"];
   if (step.kind === "trigger-report" && !("canProgress" in state.brief))
-    next = runtime.progressTrigger(state.brief, step.report, step.dialog);
+    next = runtime.progressTrigger(state.brief, step.report);
   else if (
     step.kind === "action-report" &&
     "canProgress" in state.brief &&
     state.brief.canProgress
   )
-    next = runtime.progress(state.brief, step.report, step.dialog);
+    next = runtime.progress(state.brief, step.report);
   else throw new Error("Report does not belong to the current frontier.");
   const invalid = next.issues.find(
     (i) => i.kind === "invalid-item" || i.kind === "invalid-report",
@@ -109,7 +110,7 @@ export function progressTape(
 export type Prefix = {
   id: SimulationPathId;
   parent?: Prefix;
-  steps: ReplayStep[];
+  steps: SimulationStep[];
   checkpoint?: TapeState;
   /** Host invocation identities for comparisons at this output. */
   hostCallIds?: Record<string, string>;
@@ -187,11 +188,14 @@ export function history(prefix: Prefix): Prefix[] {
 
 /** Restore a saved position from the nearest checkpoint on its branch. */
 export function restorePosition(
-  runtime: Runtime,
+  execution: SimulationExecution,
   arcRef: ArcRef,
   prefix: Prefix,
 ): TapeState {
-  const reports: (ActionReportStep | TriggerReportStep)[] = [];
+  const reports: Extract<
+    SimulationStep,
+    { kind: "action-report" | "trigger-report" }
+  >[] = [];
   let node = prefix;
   while (!node.checkpoint) {
     const step = node.steps[0];
@@ -205,20 +209,21 @@ export function restorePosition(
   }
   let state: TapeState = node.checkpoint;
   for (let i = reports.length - 1; i >= 0; i--)
-    state = progressTape(runtime, arcRef, state, reports[i]!);
+    state = progressTape(execution, arcRef, state, reports[i]!);
   return state;
 }
 
 /** Materialize detached replay records, traversal state and ordered JSONL for one path. */
 export function readPath(
-  runtime: Runtime,
+  execution: SimulationExecution,
   simulationId: SimulationId,
   arcRef: ArcRef,
   prefix: Prefix,
 ): SimulationPath {
   const nodes = history(prefix);
   const lines: string[] = [];
-  const checkpoints: ReplayCheckpoint[] = [];
+  const steps: SimulationStep[] = [];
+  const checkpoints: SimulationCheckpoint[] = [];
   let state: TapeState | undefined;
   let finalTraversals: ArcTraversalSet = [];
   for (const node of nodes) {
@@ -229,10 +234,12 @@ export function readPath(
       previous &&
       (first.kind === "trigger-report" || first.kind === "action-report")
     )
-      state = progressTape(runtime, arcRef, previous, first);
+      state = progressTape(execution, arcRef, previous, first);
     else throw new Error("Missing simulation checkpoint.");
     finalTraversals = state.brief.traversals;
     for (const step of node.steps) {
+      // Keep edits to a returned dialog local to that step.
+      steps.push(structuredClone(step));
       if (step.kind === "action-brief" || step.kind === "terminal-brief") {
         if (step.position.index === 1 && previous)
           checkpoints.push(
@@ -272,7 +279,6 @@ export function readPath(
     ...structuredClone({
       simulationId,
       arcRef,
-      steps: nodes.flatMap((node) => node.steps),
       id: prefix.id,
       outcome: prefix.outcome,
       reports: prefix.depth,
@@ -280,6 +286,7 @@ export function readPath(
         node.answers.map(({ key: _, choice: __, ...rest }) => rest),
       ),
     }),
+    steps,
     checkpoints,
     finalTraversals:
       checkpoints.at(-1)?.traversals ?? structuredClone(finalTraversals),

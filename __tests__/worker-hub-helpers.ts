@@ -227,19 +227,15 @@ export function recordAdvanceInputs(arcHost: ArcHostService): unknown[] {
   const inputs: unknown[] = [];
   const realAction = arcHost.advanceAction.bind(arcHost);
   const realTrigger = arcHost.advanceTrigger.bind(arcHost);
-  // Record inputs without their dialog views so assertions compare the
-  // reported fields.
   vi.spyOn(arcHost, "advanceAction").mockImplementation(
     async (arcRunId, frontierId, input) => {
-      const { projectDialog: _projectDialog, ...rest } = input;
-      inputs.push(rest);
+      inputs.push(input);
       return realAction(arcRunId, frontierId, input);
     },
   );
   vi.spyOn(arcHost, "advanceTrigger").mockImplementation(
     async (arcRunId, input) => {
-      const { projectDialog: _projectDialog, ...rest } = input;
-      inputs.push(rest);
+      inputs.push(input);
       return realTrigger(arcRunId, input);
     },
   );

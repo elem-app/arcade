@@ -1,6 +1,6 @@
 {
   "name": "@elem-app/arcade",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": true,
   "type": "module",
   "files": [
@@ -42,7 +42,7 @@
     "jsonc-parser": "^3.3.1",
     "openai": "^7.68.0",
     "zod": "^4.4.3",
-    "@elem-app/arc": "git+ssh://git@github.com/elem-app/arc.git#v0.19.0"
+    "@elem-app/arc": "git+ssh://git@github.com/elem-app/arc.git#v0.20.0"
   },
   "devDependencies": {
     "@types/node": "^25.6.0",

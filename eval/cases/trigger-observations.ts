@@ -80,6 +80,7 @@ for (const target of ["claude-sdk-tst", "openai-sdk-tst"] as const) {
         logger,
       );
       const arcHost = new ArcHostService({
+        historyStore: new InMemoryHistoryStore(),
         store,
         executionControl: routineStore,
         workEvents,
@@ -90,7 +91,6 @@ for (const target of ["claude-sdk-tst", "openai-sdk-tst"] as const) {
         arcHost,
         workEvents,
         logger,
-        historyStore: new InMemoryHistoryStore(),
         routineStore,
         routineDiagnosticsStore: new FileRoutineDiagnosticsStore(
           join(root, "routine-diagnostics"),

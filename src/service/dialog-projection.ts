@@ -1,12 +1,37 @@
-import type { Dialog, DialogTurn } from "@elem-app/arc/runtime";
+import type { Dialog, DialogTurn, ProjectDialog } from "@elem-app/arc/runtime";
 
 import { DEFAULT_WORKER_ROLE } from "../constants.js";
-import type {
-  HistoryEntry,
-  HistoryParty,
-  InboundAudience,
-  InboundMessage,
-} from "../types/messaging.js";
+import { roleFromHostParams } from "../instructions/worker-role.js";
+import type { HistoryMessage, HistoryParty } from "../types/history.js";
+import type { InboundAudience, InboundMessage } from "../types/messaging.js";
+
+/** One immutable history boundary shared by runtime reads and the resulting tasks. */
+export type DialogSnapshot = {
+  readonly historyLength: number;
+  readonly projectDialog: ProjectDialog;
+  readonly forRole: (role: string) => Dialog;
+};
+
+export function bindDialogSnapshot(
+  history: readonly HistoryMessage[],
+): DialogSnapshot {
+  // A live session appends to this array. Even a role first read later sees this boundary.
+  const historyLength = history.length;
+  const cache = new Map<string, Dialog>();
+  const forRole = (role: string): Dialog => {
+    let dialog = cache.get(role);
+    if (!dialog) {
+      dialog = projectDialog(history, { role }, historyLength);
+      cache.set(role, dialog);
+    }
+    return dialog;
+  };
+  return {
+    historyLength,
+    projectDialog: (params) => forRole(roleFromHostParams(params)),
+    forRole,
+  };
+}
 
 /**
  * Project the flat per-run history log into a per-role `Dialog` snapshot
@@ -30,7 +55,7 @@ import type {
  *   their turns reach every role. This is the only source of universal
  *   visibility — being the originator party does not by itself grant it.
  * - Otherwise an entry is visible only to the role it names: a `role` party with
- *   `id === X`, or an `audience` party scoped to `X` via `ofRole`. A role's own
+ *   `role === X`, or an `audience` party scoped to `X` via `ofRole`. A role's own
  *   outbound is therefore private to that role, so roles never see each other's
  *   replies — not even replies addressed to the originator.
  * - Only the originator maps to `user`; every other sender (a role's own
@@ -49,12 +74,14 @@ import type {
  * stable authorship marker rather than a transport-level `assistant`/`user` role.
  */
 export function projectDialog(
-  entries: readonly HistoryEntry[],
-  view: { roleId: string },
+  entries: readonly HistoryMessage[],
+  view: { role: string },
+  end = entries.length,
 ): Dialog {
   const turns: DialogTurn[] = [];
-  for (const entry of entries) {
-    if (!isVisibleTo(entry, view.roleId)) continue;
+  for (let index = 0; index < end; index++) {
+    const entry = entries[index]!;
+    if (!isVisibleTo(entry, view.role)) continue;
     const forwardedFrom = forwardedAudienceName(entry);
     turns.push({
       role: isOriginatorSpeech(entry) ? "user" : "self",
@@ -70,7 +97,7 @@ export function projectDialog(
     // The default worker role's view is spelled as absence: cursors stamped
     // from it stay comparable with unstamped cursors persisted before views
     // existed, and the runtime never learns the default role's name.
-    ...(view.roleId === DEFAULT_WORKER_ROLE ? {} : { view: view.roleId }),
+    ...(view.role === DEFAULT_WORKER_ROLE ? {} : { view: view.role }),
   };
 }
 
@@ -81,29 +108,29 @@ export function projectDialog(
  * is tagged with the originating audience — whether the audience is scoped to a
  * role or speaks run-level to arcade.
  */
-function forwardedAudienceName(entry: HistoryEntry): string | undefined {
+function forwardedAudienceName(entry: HistoryMessage): string | undefined {
   if (entry.from.kind === "audience" && entry.from.name !== "originator") {
     return entry.from.name;
   }
   return undefined;
 }
 
-function isVisibleTo(entry: HistoryEntry, roleId: string): boolean {
-  return partyVisibleTo(entry.from, roleId) || partyVisibleTo(entry.to, roleId);
+function isVisibleTo(entry: HistoryMessage, role: string): boolean {
+  return partyVisibleTo(entry.from, role) || partyVisibleTo(entry.to, role);
 }
 
-function partyVisibleTo(party: HistoryParty, roleId: string): boolean {
+function partyVisibleTo(party: HistoryParty, role: string): boolean {
   // The arcade sentinel marks a run-level entry visible to every role.
   if (party.kind === "arcade") return true;
-  if (party.kind === "role") return party.id === roleId;
+  if (party.kind === "role") return party.role === role;
   // Audiences are visible only to the role they are scoped to. An unscoped
   // audience (no `ofRole`, including the originator) names no role, so it reaches
   // a worker role only via the arcade sentinel on the entry's other party, never
   // through this branch.
-  return party.ofRole === roleId;
+  return party.ofRole === role;
 }
 
-function isOriginatorSpeech(entry: HistoryEntry): boolean {
+function isOriginatorSpeech(entry: HistoryMessage): boolean {
   return (
     entry.from.kind === "audience" &&
     entry.from.name === "originator" &&
@@ -125,14 +152,9 @@ function cursorForTurns(turns: readonly DialogTurn[]): Dialog["cursor"] {
  * Map an inbound message into a flat history entry.
  *
  * Originator speech carries no `ofRole` and addresses the run-level sentinel; a
- * non-originator audience is scoped to the role whose work introduced it. The
- * caller supplies `at` so this mapping stays pure: buffered (uncommitted) and
- * persisted entries are produced by the same code.
+ * non-originator audience is scoped to the role whose work introduced it.
  */
-export function inboundHistoryEntry(
-  message: InboundMessage,
-  at: string,
-): HistoryEntry {
+export function inboundHistoryMessage(message: InboundMessage): HistoryMessage {
   if (message.audience && message.audience.name !== "originator") {
     return {
       from: {
@@ -141,17 +163,15 @@ export function inboundHistoryEntry(
         ...(message.audience.ofRole ? { ofRole: message.audience.ofRole } : {}),
       },
       to: message.audience.ofRole
-        ? { kind: "role", id: message.audience.ofRole }
+        ? { kind: "role", role: message.audience.ofRole }
         : { kind: "arcade" },
       content: message.content,
-      at,
     };
   }
   return {
     from: { kind: "audience", name: "originator" },
     to: { kind: "arcade" },
     content: message.content,
-    at,
   };
 }
 
@@ -162,40 +182,16 @@ export function inboundHistoryEntry(
  * An answer replies to whoever asked, so it is routed to `askerRole` rather than
  * the run-level sentinel: the originator's answer becomes `originator -> role`
  * (a `user` turn private to the asker) and an audience's answer becomes
- * `audience -> role` (a forwarded `self` turn). The `from` party is reused from
- * `inboundHistoryEntry` so authorship stays consistent with ordinary inbound.
+ * `audience -> role` (a forwarded `self` turn).
  */
-export function answerHistoryEntry(
+export function answerHistoryMessage(
   content: string,
   audience: InboundAudience,
   askerRole: string,
-  at: string,
-): HistoryEntry {
+): HistoryMessage {
   return {
-    from: {
-      kind: "audience",
-      name: audience.name,
-      ...(audience.ofRole ? { ofRole: audience.ofRole } : {}),
-    },
-    to: { kind: "role", id: askerRole },
+    from: { kind: "audience", ...audience },
+    to: { kind: "role", role: askerRole },
     content,
-    at,
   };
-}
-
-/**
- * Project a single uncommitted inbound message into a `Dialog`, as if it were
- * the only entry in an otherwise-empty history log.
- *
- * Used during the speculative trigger stage, before the inbound is flushed to
- * the durable history store: a trigger that ends idle persists nothing, so the
- * entry must stay buffered until the run is confirmed. Once confirmed, the
- * committed projection over the real log reproduces this exact shape. The entry
- * is never persisted, so its `at` is irrelevant to the projection.
- */
-export function projectInboundDialog(
-  message: InboundMessage,
-  view: { roleId: string },
-): Dialog {
-  return projectDialog([inboundHistoryEntry(message, "")], view);
 }

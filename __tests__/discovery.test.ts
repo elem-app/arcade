@@ -319,7 +319,7 @@ describe("DiscoveryService.registerArcsFromDirectory", () => {
 
     // The run that started before the upsert re-enters on the same immutable
     // snapshot, so the replacement cannot rewrite work already in flight.
-    const reentered = await beginView(arcHost, first.arcRunId, dialog);
+    const reentered = await beginView(arcHost, first.arcRunId);
     expect(reentered.snapshotId).toBe(first.frontier.snapshotId);
     expect(reentered.tasks).toMatchObject([
       { kind: "instruction", texts: ["Welcome the user."] },

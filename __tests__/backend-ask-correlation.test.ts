@@ -1,6 +1,10 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
+import {
+  executionControlFor,
+  historyFor,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -10,7 +14,6 @@ import { emitWorkerQuestion } from "../src/backends/managed-worker-tools.js";
 import type { Backend, RoutineInput, RoutineReport } from "../src/index.js";
 import {
   FileRoutineDiagnosticsStore,
-  InMemoryHistoryStore,
   WorkerHubService,
   type ArcRunId,
   type InboundLifecycleEvent,
@@ -27,6 +30,72 @@ import {
 import { drainLifecycle, submitActivation } from "./worker-hub-helpers.js";
 
 describe("backend ask correlation", () => {
+  it.each(["single", "group"] as const)(
+    "routes a %s observation question and answer to its overriding worker role",
+    async (mode) => {
+      const messages: OutboundMessage[] = [];
+      const tasks: RoutineInput["routine"]["task"][] = [];
+      const { workerHub, start, historyStore } = await makeAskHub(
+        async ({ routine, effects }) => {
+          const task = routine.task;
+          tasks.push(task);
+          if (task.kind === "instruction") return { outcome: "completed" };
+          const request = task.requests[0]!;
+          const reply = await effects.emit({
+            situation: { cause: "question" },
+            content: "Answer?",
+          });
+          const resolved = {
+            status: "resolved" as const,
+            value: String(reply),
+          };
+          return {
+            outcome: "completed",
+            semantic: {
+              observations: {
+                [request.briefId]:
+                  request.kind === "observation-group"
+                    ? { fields: { a: resolved, b: resolved } }
+                    : resolved,
+              },
+            },
+          };
+        },
+        `"arc"; function Main(){
+      this.trigger=()=>true;
+      this.hostParams={workerRole:"writer"};
+      let a=Str();
+      let b=Str();
+      $observeOrAsk(${mode === "single" ? "a" : "{a,b}"},{hostParams:{workerRole:"researcher"}});
+      $instruct(\`\${a} / \${Dialog.lastUserMessage}\`, {hostParams:{workerRole:"researcher"}});
+      $instruct(\`\${Dialog.lastUserMessage}\`);
+    }`,
+      );
+      captureAsks(workerHub, messages);
+      try {
+        const { arcRunId } = await start();
+        await waitFor(() => messages.length === 1);
+        await answer(workerHub, arcRunId, readAskId(messages[0]!), "private");
+        await waitFor(() => tasks.length === 3);
+        expect(tasks.map((task) => task.role)).toEqual([
+          "researcher",
+          "researcher",
+          "writer",
+        ]);
+        expect(tasks[1]).toMatchObject({ texts: ["private / private"] });
+        expect(tasks[2]).toMatchObject({
+          texts: ["start"],
+          dialog: { lastTurns: [{ role: "user", message: "start" }] },
+        });
+        expect((await historyStore.listEntries(arcRunId)).at(-1)).toMatchObject(
+          { content: "private", to: { kind: "role", role: "researcher" } },
+        );
+      } finally {
+        await workerHub.stop();
+      }
+    },
+  );
+
   it("routes worker question adapters through hub-owned ask ids", async () => {
     const messages: OutboundMessage[] = [];
     let received: string | undefined;
@@ -354,7 +423,7 @@ describe("backend ask correlation", () => {
             kind: "audience",
             name: "originator",
           },
-          to: { kind: "role", id: "researcher" },
+          to: { kind: "role", role: "researcher" },
           content: "Change the API",
         }),
         expect.objectContaining({
@@ -362,7 +431,7 @@ describe("backend ask correlation", () => {
             kind: "audience",
             name: "originator",
           },
-          to: { kind: "role", id: "researcher" },
+          to: { kind: "role", role: "researcher" },
           content: "Approve",
         }),
       ]),
@@ -586,7 +655,7 @@ describe("backend ask correlation", () => {
           name: "supervisor",
           ofRole: "researcher",
         },
-        to: { kind: "role", id: "researcher" },
+        to: { kind: "role", role: "researcher" },
       }),
       expect.objectContaining({
         from: {
@@ -594,7 +663,7 @@ describe("backend ask correlation", () => {
           name: "supervisor",
           ofRole: "researcher",
         },
-        to: { kind: "role", id: "researcher" },
+        to: { kind: "role", role: "researcher" },
       }),
     ]);
   });
@@ -762,11 +831,10 @@ async function makeAskHub(
   source = WATCH_SOURCE,
 ) {
   const arcHost = await makeArcHostWithSource("watch", source);
-  const historyStore = new InMemoryHistoryStore();
+  const historyStore = historyFor(arcHost);
   const routineStore = executionControlFor(arcHost);
   const workerHub = new WorkerHubService({
     arcHost,
-    historyStore,
     routineStore,
     workEvents: workEventsFor(arcHost),
     routineDiagnosticsStore: new FileRoutineDiagnosticsStore(
@@ -783,7 +851,12 @@ async function makeAskHub(
   };
   workerHub.addBackend("custom-agent", backend);
   await workerHub.start({
-    workers: { roles: { researcher: { backend: "custom-agent" } } },
+    workers: {
+      roles: {
+        researcher: { backend: "custom-agent" },
+        writer: { backend: "custom-agent" },
+      },
+    },
   });
   const started = (arcRunId: ArcRunId): StartedRun => ({
     arcRunId,

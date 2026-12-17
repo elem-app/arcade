@@ -5,7 +5,6 @@ import type {
   ArcRef,
   ArcTraversalSet,
   BriefId,
-  Dialog,
   InstructionBrief,
   NodeRef,
   ObservationGroupReport,
@@ -17,22 +16,21 @@ import type {
   TriggerReport,
 } from "@elem-app/arc/runtime";
 import {
-  findActiveRoot,
   isArtifactValue,
   pathOfArtifactValue,
   Runtime,
   toArcRef,
   toArcRefParts,
-  toNodeRef,
   toNodeRefParts,
   validateActionReport,
 } from "@elem-app/arc/runtime";
 import type {
   Node as ArcNode,
-  PayloadValue as ArcPayloadValue,
   Statement as ArcStatement,
   StructValue as ArcStructValue,
+  CatchDeflectionStatement,
   Document,
+  EffectStatement,
   HostModuleSpec,
 } from "@elem-app/arc/types";
 import { validateHostModuleSpec } from "@elem-app/arc/types";
@@ -47,6 +45,7 @@ import {
   buildInstructionTaskFromBriefs,
   instructionTaskSourceRef,
   readWorkerInstruction,
+  roleFromHostParams,
   type WorkerInstruction,
 } from "../instructions/worker-role.js";
 import { createArcadeLogger, type ArcadeLogger } from "../logging.js";
@@ -55,6 +54,8 @@ import {
   structurallyEqual,
   type ArcHostStore,
   type CreateWorkEventInput,
+  type HistoryCursor,
+  type HistoryStore,
   type ReplayStore,
   type WorkerHubStore,
 } from "../storage/base.js";
@@ -71,6 +72,11 @@ import type {
   PendingTriggerSelection,
   RunChoiceCandidate,
 } from "../types/handshake.js";
+import type {
+  HistoryEntry,
+  HistoryMessage,
+  HistoryParty,
+} from "../types/history.js";
 import type {
   HostCall,
   HostModule,
@@ -92,7 +98,6 @@ import type {
   ArcRunState,
   ArcRunView,
   BeginInput,
-  DialogProjector,
   FreezeRunResult,
   InstructionCoverage,
   RemoveRunResult,
@@ -133,6 +138,10 @@ import {
   type HandshakeStoreRetention,
   type KeyedSerializerRetention,
 } from "../utils/retention-registry.js";
+import {
+  bindDialogSnapshot,
+  type DialogSnapshot,
+} from "./dialog-projection.js";
 import { migrateDocument } from "./document-migrations/index.js";
 import {
   createDocumentRuntime,
@@ -275,7 +284,7 @@ type ActivationCandidateGroup = {
 type ActivationBatch = {
   id: string;
   phase: "collecting" | "finalizing" | "settled";
-  dialog: Dialog;
+  inbound: HistoryEntry;
   request: ActivationRequest;
   groups: Map<ArcRef, ActivationCandidateGroup>;
   pendingProbes: Set<ArcRunId>;
@@ -306,6 +315,7 @@ type LiveArcSession =
     }
   | {
       kind: "triggering";
+      history: HistoryEntry[];
       recorder: RecordingRuntime;
       deps: readonly ArcRef[];
       snapshotId: ArcDocumentSnapshotId;
@@ -337,7 +347,11 @@ class FreshActivationUnavailable extends Error {}
 class AdmissionCancelled extends Error {}
 
 type RunEventCollection = {
-  start?: Extract<CreateWorkEventInput, { kind: "run:started" }>;
+  activation?: {
+    start: Extract<CreateWorkEventInput, { kind: "run:started" }>;
+    history: readonly HistoryEntry[];
+    assertAvailable?: () => void;
+  };
   staged: CreateWorkEventInput[];
   committed: CreateWorkEventInput[];
   onCommit: (() => void)[];
@@ -351,6 +365,7 @@ type LiveAction = {
 
 type ActionSession = {
   kind: "actioning";
+  history: { entries: HistoryEntry[]; end: HistoryCursor | null };
   reactivationCount: number;
   generation: string;
   signal: AbortSignal;
@@ -412,6 +427,8 @@ export type ArcHostServiceOptions = {
    * behavior is unchanged.
    */
   replayStore?: ReplayStore;
+  /** Ordered conversation history for execution and rewind. */
+  historyStore: HistoryStore;
   /** Optional logger. Defaults to a silent logger. */
   logger?: ArcadeLogger;
 };
@@ -430,14 +447,13 @@ type ActivationRequest = {
 /**
  * Adapter-facing Arc host service with an explicit begin/advance lifecycle.
  *
- * Callers pass facts about one inbound message to `begin(...)`, which returns
- * the `ArcHostStep[]` worklist. Each step is id-addressed; callers submit
- * trigger feedback through `advanceTrigger`, action feedback through
- * `advanceAction`, and release
- * the process-local action session through `releaseAction`.
+ * Begin with an activation message or an existing run ID. The host buffers
+ * each probe’s conversation until activation and projects run history by role.
+ * Recording another message leaves execution at its current frontier.
+ * Callers submit feedback through advanceTrigger or advanceAction and
+ * release the corresponding execution when finished.
  *
- * The service keeps Arc runtime brief objects in memory for the active process
- * and persists only durable traversal state through `ArcHostStore`.
+ * Runtime briefs live in memory. ArcHostStore persists traversal state.
  */
 export class ArcHostService {
   readonly #admission = new AsyncLocalStorage<AdmissionOperation>();
@@ -490,6 +506,7 @@ export class ArcHostService {
   readonly #handshakeResolutions = new KeyedSerializer<string>();
   readonly #artifactRoot: string;
   readonly #handshakes: HandshakeStore;
+  readonly #historyStore: HistoryStore;
   readonly #replayStore: ReplayStore | undefined;
   readonly #snapshotRuntimeCacheSize: number;
   readonly #documentRecordCacheSize: number;
@@ -503,6 +520,7 @@ export class ArcHostService {
     this.#artifactRoot = opts.artifactRoot ?? ".arcade-artifacts";
     this.#handshakes =
       opts.handshakes ?? new HandshakeStore({ logger: this.#logger });
+    this.#historyStore = opts.historyStore;
     this.#replayStore = opts.replayStore;
     this.#snapshotRuntimeCacheSize = Math.max(
       0,
@@ -726,6 +744,7 @@ export class ArcHostService {
     const execution = await this.#openModuleExecution(arcRunId, true);
     const session: ActionSession = {
       kind: "actioning",
+      history: { entries: [], end: null },
       generation: randomUUID(),
       signal: execution.controller.signal,
       reactivationCount,
@@ -808,8 +827,13 @@ export class ArcHostService {
     );
   }
 
-  /** Delete a frozen run's replay and then its durable state. */
+  /** Delete a frozen run's history, replay and then its durable state. */
   async removeRun(arcRunId: ArcRunId): Promise<RemoveRunResult> {
+    // Freeze has already fenced new messages and drained admitted writes.
+    const frozen = await this.#store.getState(arcRunKey(arcRunId));
+    if (!frozen) return { outcome: "missing", arcRunId };
+    if (!frozen.frozen) return { outcome: "in-use", arcRunId };
+    await this.#historyStore.deleteRunData(arcRunId);
     return this.#reentrySerializer.run(arcRunId, async () => {
       const key = arcRunKey(arcRunId);
       const state = await this.#store.getState(key);
@@ -1031,6 +1055,7 @@ export class ArcHostService {
     execution.frontier = frontier;
     execution.admissionId = frontier.frontierId;
     if (!frontier.canProgress) {
+      execution.history = { entries: [], end: null };
       execution.phase = { kind: "ended" };
     }
   }
@@ -1459,7 +1484,9 @@ export class ArcHostService {
   knownWorkerRoles(): Set<string> {
     const roles = new Set<string>([DEFAULT_WORKER_ROLE]);
     for (const arc of this.#arcs.values()) {
-      collectWorkerRolesFromDocument(arc.document, roles);
+      visitWorkerParams(arc.document, (params) =>
+        roles.add(roleFromHostParams(params)),
+      );
     }
     return roles;
   }
@@ -1753,8 +1780,31 @@ export class ArcHostService {
     if (this.#liveSessions.get(key) === entry) this.#liveSessions.delete(key);
   }
 
+  /** Append a routed message without starting or advancing execution. */
+  async recordMessage(
+    arcRunId: ArcRunId,
+    message: HistoryMessage,
+  ): Promise<void> {
+    const entry = historyEntry(message);
+    const live = this.#liveSessions.get(arcRunKey(arcRunId));
+    if (live?.kind === "triggering") {
+      live.history.push(entry);
+      return;
+    }
+    // Order writes with reentry and freeze. An in-flight message must not
+    // block an interruption from advancing on the last committed snapshot.
+    await this.#reentrySerializer.run(arcRunId, async () => {
+      const state = await this.#store.getState(arcRunKey(arcRunId));
+      if (!state || state.frozen)
+        throw new Error(
+          "Cannot record a message on a missing or frozen Arc run.",
+        );
+      await this.#historyStore.appendEntry(arcRunId, entry);
+    });
+  }
+
   /**
-   * Begin Arc host work for one inbound message; returns the step worklist.
+   * Activate from a message or continue an existing run and return its steps.
    *
    * With `input.arcRunId`, continues an active run and returns its `action` step,
    * or `[]` for inactive executions and entries with no work. Without it,
@@ -1776,10 +1826,7 @@ export class ArcHostService {
             {
               kind: "trigger",
               arcRunId,
-              frontier: await this.#beginActioning(
-                arcRunId,
-                input.projectDialog,
-              ),
+              frontier: live.frontier!,
             },
           ];
         if (!state) return [];
@@ -1790,7 +1837,7 @@ export class ArcHostService {
             !(await this.#canAdvance(arcRunId)))
         ) {
           const frontier = await this.#mutateActionLocked(arcRunId, () =>
-            this.#resumeRetainedAction(arcRunId, retained, input.projectDialog),
+            this.#resumeRetainedAction(arcRunId, retained),
           );
           return [
             {
@@ -1808,7 +1855,7 @@ export class ArcHostService {
         );
         try {
           const frontier = await this.#mutateActionLocked(arcRunId, () =>
-            this.#beginActioning(arcRunId, input.projectDialog),
+            this.#beginActioning(arcRunId),
           );
           if (frontier.status === "idle") {
             await this.#retireAction(arcRunId, session);
@@ -1843,8 +1890,7 @@ export class ArcHostService {
   /**
    * Advance a run's trigger frontier with semantic reports. Returns the next
    * steps: `[trigger]` for another round, the fan-out set once it settles, or
-   * `[]` when idle. `input.projectDialog` supplies both the trigger-stage
-   * view and the activation fan-out's action settles.
+   * `[]` when idle. Each round sees the probe’s conversation so far.
    */
   advanceTrigger(
     arcRunId: ArcRunId,
@@ -1887,10 +1933,28 @@ export class ArcHostService {
     });
   }
 
+  /** Under the action lock, extend the session's committed prefix through one captured end. */
+  async #refreshActionHistory(
+    arcRunId: ArcRunId,
+  ): Promise<readonly HistoryEntry[]> {
+    const history = this.#actionSession(arcRunId)!.history;
+    const end = await this.#historyStore.endCursor(arcRunId);
+    if (!structurallyEqual(history.end, end)) {
+      // A failed read retires this execution along with its partial prefix.
+      for await (const { entry } of this.#historyStore.readEntries(
+        arcRunId,
+        history.end,
+        end,
+      ))
+        history.entries.push(entry);
+      history.end = end;
+    }
+    return history.entries;
+  }
+
   async #resumeRetainedAction(
     arcRunId: ArcRunId,
     execution: ActionSession,
-    projectDialog: DialogProjector,
   ): Promise<RunFrontier> {
     const phase = execution.phase;
     if (phase.kind !== "live" || !(await this.#canAdvance(arcRunId)))
@@ -1898,9 +1962,8 @@ export class ArcHostService {
     const live = phase.live;
     if (phase.settlement !== "pending") return execution.frontier!;
     const runtime = await this.#runtimeForSnapshot(live.state.snapshotId);
-    const dialog = await projectDialog({
-      roleId: this.#workerRoleForTraversals(runtime, live.state.traversals),
-    });
+    const history = await this.#refreshActionHistory(arcRunId);
+    const snapshot = bindDialogSnapshot(history);
     if (!(await this.#canAdvance(arcRunId))) return execution.frontier!;
     return this.#settleActioningAdvance(
       runtime,
@@ -1909,8 +1972,7 @@ export class ArcHostService {
       arcRunId,
       live.state,
       live.brief,
-      dialog,
-      projectDialog,
+      snapshot,
     );
   }
 
@@ -1926,13 +1988,12 @@ export class ArcHostService {
       arcs: new Map(this.#arcs),
     };
     runtime.init();
-    const dialog = await input.projectDialog({ roleId: DEFAULT_WORKER_ROLE });
     if (input.signal?.aborted || this.#stopped) return [];
     const batchId = `activation-batch:${randomUUID()}`;
     const batch: ActivationBatch = {
       id: batchId,
       phase: "collecting",
-      dialog,
+      inbound: historyEntry(input.message),
       request,
       groups: new Map(),
       pendingProbes: new Set(),
@@ -1982,7 +2043,7 @@ export class ArcHostService {
       if (request.signal?.aborted) throw new AdmissionCancelled();
 
       if (batch.pendingProbes.size > 0) return steps;
-      return await this.#finalizeActivationBatch(batch, input.projectDialog);
+      return await this.#finalizeActivationBatch(batch);
     } catch (error) {
       this.#activationBatches.delete(batch.id);
       const cleanup = await Promise.allSettled(
@@ -2029,33 +2090,31 @@ export class ArcHostService {
       let failed = false;
       let failure: unknown;
       try {
-        const planned = await this.#planTrigger(
-          probeId,
-          batch.dialog,
-          recorder,
-          {
-            traversals,
-            arcRefs:
-              origin.kind === "deflected"
-                ? [origin.state.arcRef]
-                : batch.request.arcRefs,
-            snapshotId:
-              origin.kind === "deflected" ? origin.state.snapshotId : undefined,
-            recordIds: origin.kind === "fresh" ? origin.recordIds : undefined,
-            root: origin.kind === "deflected" ? origin.state.arcRef : undefined,
-          },
-        );
+        const history = [batch.inbound];
+        const snapshot = bindDialogSnapshot(history);
+        const planned = await this.#planTrigger(probeId, snapshot, recorder, {
+          traversals,
+          arcRefs:
+            origin.kind === "deflected"
+              ? [origin.state.arcRef]
+              : batch.request.arcRefs,
+          snapshotId:
+            origin.kind === "deflected" ? origin.state.snapshotId : undefined,
+          recordIds: origin.kind === "fresh" ? origin.recordIds : undefined,
+          root: origin.kind === "deflected" ? origin.state.arcRef : undefined,
+        });
         if (batch.request.signal?.aborted) throw new AdmissionCancelled();
         if (planned.status === "idle") return [];
         if (planned.status === "matched") {
-          this.#collectProbeMatches(batch, origin, planned, recorder);
+          this.#collectProbeMatches(batch, origin, planned, recorder, history);
           return [];
         }
 
         const started = await this.#startTriggeringFromReadyPlan(
           probeId,
           planned,
-          batch.dialog,
+          history,
+          snapshot,
           { request: batch.request },
           recorder,
         );
@@ -2102,6 +2161,7 @@ export class ArcHostService {
     origin: TriggerProbeOrigin,
     planned: Extract<TriggerPlanResult, { status: "matched" }>,
     recorder: RecordingRuntime,
+    triggerHistory: readonly HistoryEntry[],
     recordedSteps?: readonly TriggerReplayStep[],
   ): void {
     if (batch.phase !== "collecting") return;
@@ -2127,6 +2187,7 @@ export class ArcHostService {
             `arc-run:${randomUUID()}`,
             match,
             planned.snapshotId,
+            triggerHistory,
           ),
           ...(arcDescription !== undefined ? { arcDescription } : {}),
           triggerSteps: [...triggerSteps],
@@ -2144,6 +2205,7 @@ export class ArcHostService {
           deps: [...match.deps],
           snapshotId: origin.state.snapshotId,
           traversals: structuredClone(match.traversals),
+          triggerHistory,
           triggerSteps: [...triggerSteps],
           expectedUpdatedAt: origin.state.updatedAt,
           reactivationCount: origin.reactivationCount,
@@ -2165,20 +2227,12 @@ export class ArcHostService {
     return true;
   }
 
-  #finalizeActivationBatch(
-    batch: ActivationBatch,
-    projectDialog: DialogProjector,
-  ): Promise<ArcHostStep[]> {
+  #finalizeActivationBatch(batch: ActivationBatch): Promise<ArcHostStep[]> {
     if (!this.#claimActivationBatch(batch)) return Promise.resolve([]);
-    return this.#trackBatchOperation(
-      this.#finishActivationBatch(batch, projectDialog),
-    );
+    return this.#trackBatchOperation(this.#finishActivationBatch(batch));
   }
 
-  async #finishActivationBatch(
-    batch: ActivationBatch,
-    projectDialog: DialogProjector,
-  ): Promise<ArcHostStep[]> {
+  async #finishActivationBatch(batch: ActivationBatch): Promise<ArcHostStep[]> {
     const groups = [...batch.groups.values()].sort(
       (a, b) => a.order - b.order || a.arcRef.localeCompare(b.arcRef),
     );
@@ -2203,7 +2257,6 @@ export class ArcHostService {
                 group.arcRef,
                 batch.request,
                 placeholder,
-                batch.dialog,
                 {
                   reentrySelections: group.reentries,
                   freshAvailable: group.fresh !== undefined,
@@ -2238,7 +2291,6 @@ export class ArcHostService {
                 candidates,
                 batch.request,
                 placeholder,
-                batch.dialog,
                 {
                   reentrySelections: group.reentries,
                   freshAvailable: group.fresh !== undefined,
@@ -2251,7 +2303,6 @@ export class ArcHostService {
             group.fresh,
             batch.request.principal,
             batch.request,
-            batch.dialog,
           );
           if (
             batch.request.signal?.aborted ||
@@ -2269,7 +2320,6 @@ export class ArcHostService {
             group.fresh,
             {
               ownerPrincipal: batch.request.principal,
-              projectDialog,
             },
           );
           steps.push(
@@ -2320,14 +2370,12 @@ export class ArcHostService {
       deps: selection.deps,
       snapshotId: selection.snapshotId,
       traversals: selection.traversals,
+      triggerHistory: selection.triggerHistory,
       triggerSteps: selection.triggerSteps,
     };
   }
 
-  async #beginActioning(
-    arcRunId: ArcRunId,
-    projectDialog: DialogProjector,
-  ): Promise<RunFrontier> {
+  async #beginActioning(arcRunId: ArcRunId): Promise<RunFrontier> {
     const events: RunEventCollection = {
       staged: [],
       committed: [],
@@ -2335,16 +2383,6 @@ export class ArcHostService {
     };
     try {
       const key = arcRunKey(arcRunId);
-      const live = this.#liveSessions.get(key);
-      if (live?.kind === "triggering") {
-        return this.#frontierFromTriggerBrief(
-          arcRunId,
-          live.deps,
-          live.snapshotId,
-          live.brief,
-          await projectDialog({ roleId: DEFAULT_WORKER_ROLE }),
-        );
-      }
       const state = await this.#stateFor(arcRunId);
       if (!state) {
         const frontier = idleFrontier(arcRunId);
@@ -2358,24 +2396,20 @@ export class ArcHostService {
       }
 
       const runtime = await this.#runtimeForSnapshot(state.snapshotId);
-      // The report-time view follows the run's current position: derive its
-      // worker role from the persisted frontier and project for it.
-      const dialog = await projectDialog({
-        roleId: this.#workerRoleForTraversals(runtime, state.traversals),
-      });
+      const history = await this.#refreshActionHistory(arcRunId);
+      const snapshot = bindDialogSnapshot(history);
       const recorder = this.#newRecorder(runtime, arcRunId, {
         reactivationCount: state.reactivationCount,
       });
       recorder.setHostModuleState(state.hostModules);
-      const brief = await recorder.start(state.traversals, dialog);
+      const brief = await recorder.start(state.traversals, snapshot);
       const settled = await this.#settle(
         runtime,
         recorder,
         arcRunId,
         state,
         brief,
-        dialog,
-        projectDialog,
+        snapshot,
         { events },
       );
       this.#trackActioningSession(key, settled, recorder);
@@ -2399,18 +2433,15 @@ export class ArcHostService {
    * activation's `action` step, a next-round `handshake` step, or a `rejected`
    * step — or a `joined` outcome naming a validated active run for worker hub
    * to publish as attachment. The submission input is not
-   * delivered to that run. A fresh
-   * activation settles against the dialog captured on the staged handshake at
-   * trigger time; arc host holds no inbound of its own.
+   * delivered to that run. An activation commits the held message once.
    */
   async resolveHandshake(
     id: string,
     values: HandshakeResolution,
     opts: {
       clientId?: string;
-      projectDialog: DialogProjector;
       signal?: AbortSignal;
-    },
+    } = {},
   ): Promise<ResolveHandshakeResult> {
     return this.#withAdmission(opts.signal, () =>
       this.#handshakeResolutions.run(id, async () => {
@@ -2442,7 +2473,6 @@ export class ArcHostService {
     values: HandshakeResolution,
     opts: {
       clientId?: string;
-      projectDialog: DialogProjector;
     },
     operation: PreparationOperation,
   ): Promise<ResolveHandshakeResult> {
@@ -2538,7 +2568,6 @@ export class ArcHostService {
             candidates,
             request,
             handshake.triggerSelection,
-            handshake.dialog,
             {
               reentrySelections: handshake.reentrySelections,
               freshAvailable:
@@ -2566,14 +2595,9 @@ export class ArcHostService {
         handshake.triggerSelection,
         handshake.principal,
         request,
-        handshake.dialog,
       );
       if (next) return { status: "ok", step: this.#handshakeStep(next) };
-      return this.#activateFreshFromHandshake(
-        handshake,
-        undefined,
-        opts.projectDialog,
-      );
+      return this.#activateFreshFromHandshake(handshake, undefined);
     }
 
     if (requirement.kind === "run-choice") {
@@ -2643,7 +2667,6 @@ export class ArcHostService {
               const step = await this.#activateDeflectedReentry(
                 state,
                 reentrySelection,
-                opts.projectDialog,
               );
               return {
                 status: "ok",
@@ -2712,11 +2735,7 @@ export class ArcHostService {
       }
       if (!this.#consumeHandshake(handshake, { kind: "proceed" }, operation))
         return { status: "missing" };
-      return this.#activateFreshFromHandshake(
-        handshake,
-        workspace,
-        opts.projectDialog,
-      );
+      return this.#activateFreshFromHandshake(handshake, workspace);
     }
 
     const workspace = this.#validatedWorkspace(values.workspace);
@@ -2725,11 +2744,7 @@ export class ArcHostService {
     }
     if (!this.#consumeHandshake(handshake, { kind: "proceed" }, operation))
       return { status: "missing" };
-    return this.#activateFreshFromHandshake(
-      handshake,
-      workspace.value,
-      opts.projectDialog,
-    );
+    return this.#activateFreshFromHandshake(handshake, workspace.value);
   }
 
   #declineHandshake(
@@ -2751,14 +2766,12 @@ export class ArcHostService {
   async #activateFreshFromHandshake(
     handshake: PendingHandshake,
     workspace: string | undefined,
-    projectDialog: DialogProjector,
   ): Promise<ResolveHandshakeResult> {
     const started = await this.#activateFromTriggerSelection(
       handshake.triggerSelection,
       {
         workspacePath: workspace,
         ownerPrincipal: handshake.principal,
-        projectDialog,
       },
     );
     if (started.kind === "invalid") {
@@ -2783,7 +2796,6 @@ export class ArcHostService {
     selection: PendingTriggerSelection,
     ownerPrincipal: string,
     request: ActivationRequest,
-    dialog: Dialog,
     opts: { excludeArcRunId?: ArcRunId } = {},
   ): Promise<PendingHandshake | undefined> {
     const registration = this.#freshRegistrations.get(selection);
@@ -2804,7 +2816,6 @@ export class ArcHostService {
         candidates,
         request,
         selection,
-        dialog,
       );
     } else if (
       manifest.workspaceScope === "arc" &&
@@ -2814,7 +2825,6 @@ export class ArcHostService {
         selection.arcRef,
         request,
         selection,
-        dialog,
       );
     }
   }
@@ -2822,7 +2832,8 @@ export class ArcHostService {
   async #startTriggeringFromReadyPlan(
     arcRunId: ArcRunId,
     planned: Extract<TriggerPlanResult, { status: "ready" }>,
-    dialog: Dialog,
+    history: HistoryEntry[],
+    snapshot: DialogSnapshot,
     opts: {
       request: ActivationRequest;
     },
@@ -2832,6 +2843,7 @@ export class ArcHostService {
     const workspacePath = defaultRunWorkspaceRoot(this.#artifactRoot, arcRunId);
     const session: TriggeringSession = {
       kind: "triggering",
+      history,
       recorder,
       deps: planned.deps,
       snapshotId: planned.snapshotId,
@@ -2849,7 +2861,7 @@ export class ArcHostService {
       planned.deps,
       planned.snapshotId,
       planned.brief,
-      dialog,
+      snapshot,
     );
     session.frontier = frontier;
     return {
@@ -2864,7 +2876,6 @@ export class ArcHostService {
     opts: {
       workspacePath?: string;
       ownerPrincipal: string;
-      projectDialog: DialogProjector;
     },
   ): Promise<
     ActionStep | { kind: "invalid"; reason: string; unavailable?: boolean }
@@ -2913,7 +2924,7 @@ export class ArcHostService {
             artifactPaths: existing?.artifactPaths ?? [],
             hostModules: { calls: [] },
           },
-          opts.projectDialog,
+          selection.triggerHistory,
           {
             route: "fresh",
             appendBegun: !existing,
@@ -2946,7 +2957,7 @@ export class ArcHostService {
   async #activateMatchedRun(
     arcRunId: ArcRunId,
     activated: ArcRunRuntimeState,
-    projectDialog: DialogProjector,
+    triggerHistory: readonly HistoryEntry[],
     opts: {
       route: "fresh" | "reentry";
       appendBegun?: boolean;
@@ -2964,7 +2975,7 @@ export class ArcHostService {
         this.#activateMatchedRunUnderMutation(
           arcRunId,
           activated,
-          projectDialog,
+          triggerHistory,
           opts,
         ),
       );
@@ -2986,7 +2997,7 @@ export class ArcHostService {
   async #activateMatchedRunUnderMutation(
     arcRunId: ArcRunId,
     activated: ArcRunRuntimeState,
-    projectDialog: DialogProjector,
+    triggerHistory: readonly HistoryEntry[],
     opts: {
       route: "fresh" | "reentry";
       appendBegun?: boolean;
@@ -2999,7 +3010,6 @@ export class ArcHostService {
       committed: [],
       onCommit: [],
     };
-    events.start = { kind: "run:started", arcRunId, route: opts.route };
     try {
       const key = arcRunKey(arcRunId);
       const runtime = await this.#runtimeForSnapshot(activated.snapshotId);
@@ -3008,24 +3018,24 @@ export class ArcHostService {
         reactivationCount: activated.reactivationCount,
       });
       recorder.setHostModuleState(activated.hostModules);
-      if (opts.triggerSteps) await recorder.flushTrigger(opts.triggerSteps);
-      // Trigger matching uses the activation dialog, but action evaluation starts
-      // at the root position. Project that root's worker role before the first
-      // runtime walk; root entry itself produces no transition to rotate it.
-      const actionDialog = await projectDialog({
-        roleId: this.#workerRoleForTraversals(runtime, activated.traversals),
-      });
+      const committed = await this.#refreshActionHistory(arcRunId);
+      if (opts.triggerSteps)
+        await recorder.flushTrigger(opts.triggerSteps, committed.length);
+      const snapshot = bindDialogSnapshot([...committed, ...triggerHistory]);
+      events.activation = {
+        start: { kind: "run:started", arcRunId, route: opts.route },
+        history: triggerHistory,
+        assertAvailable: opts.assertAvailable,
+      };
       opts.assertAvailable?.();
-      recorder.setHostModuleState(activated.hostModules);
-      const brief = await recorder.start(activated.traversals, actionDialog);
+      const brief = await recorder.start(activated.traversals, snapshot);
       const settled = await this.#settle(
         runtime,
         recorder,
         arcRunId,
         activated,
         brief,
-        actionDialog,
-        projectDialog,
+        snapshot,
         { deferStatePublish: true, events },
       );
       if (opts.appendBegun ?? true) {
@@ -3035,20 +3045,7 @@ export class ArcHostService {
           phase: "actioning",
         });
       }
-      if (opts.assertAvailable) {
-        // The first durable commit and root removal share one admission order.
-        await this.#registryMutations.run("registry", async () => {
-          opts.assertAvailable!();
-          await this.#putState(
-            arcRunId,
-            settled.state,
-            events,
-            settled.frontier,
-          );
-        });
-      } else {
-        await this.#putState(arcRunId, settled.state, events, settled.frontier);
-      }
+      await this.#putState(arcRunId, settled.state, events, settled.frontier);
       this.#trackActioningSession(key, settled, recorder);
       return settled.frontier;
     } finally {
@@ -3059,7 +3056,6 @@ export class ArcHostService {
   async #activateDeflectedReentry(
     existing: ArcRunState,
     selection: PendingReentrySelection,
-    projectDialog: DialogProjector,
   ): Promise<ActionStep> {
     await this.#replayStore?.truncateAfterReactivationCount(
       existing.arcRunId,
@@ -3079,7 +3075,7 @@ export class ArcHostService {
         artifactPaths: existing.artifactPaths,
         hostModules: structuredClone(existing.hostModules),
       },
-      projectDialog,
+      selection.triggerHistory,
       {
         route: "reentry",
         appendBegun: false,
@@ -3156,7 +3152,8 @@ export class ArcHostService {
       if (input.hostCallOutcome.kind === "interruption")
         throw new TypeError("Interruption requires an action execution.");
     }
-    const dialog = await input.projectDialog({ roleId: DEFAULT_WORKER_ROLE });
+    const history = live.history.slice();
+    const snapshot = bindDialogSnapshot(history);
     if (!ownsProbe()) return [];
 
     if (input.skip !== undefined) {
@@ -3169,7 +3166,7 @@ export class ArcHostService {
           const selected = live.recorder.probeTrigger(
             live.brief,
             { preferredMatch: arcRef },
-            dialog,
+            snapshot,
           );
           if (selected.matched !== arcRef)
             throw new Error(
@@ -3182,14 +3179,13 @@ export class ArcHostService {
             selectionSteps.push({
               kind: "trigger-report",
               position: last.position,
-              dialog,
+              historyRange: { start: 0, end: snapshot.historyLength },
               report: { preferredMatch: arcRef },
               origin: "host-preferred-match",
             });
             selectionSteps.push({
               kind: "trigger-brief",
               position: { ...last.position, index: last.position.index + 1 },
-              dialog,
               brief: stripBrief(selected),
               hostModules: advanceHostModuleState(
                 live.recorder.hostModuleState,
@@ -3212,6 +3208,7 @@ export class ArcHostService {
               ],
             },
             live.recorder,
+            history,
             selectionSteps,
           );
         }
@@ -3220,7 +3217,7 @@ export class ArcHostService {
       if (!ownsProbe()) return [];
       batch?.pendingProbes.delete(arcRunId);
       return batch && batch.pendingProbes.size === 0
-        ? this.#finalizeActivationBatch(batch, input.projectDialog)
+        ? this.#finalizeActivationBatch(batch)
         : [];
     }
 
@@ -3259,7 +3256,7 @@ export class ArcHostService {
         outcome: "failed-feedback",
       });
       if (batch && batch.pendingProbes.size === 0) {
-        return this.#finalizeActivationBatch(batch, input.projectDialog);
+        return this.#finalizeActivationBatch(batch);
       }
       return [];
     }
@@ -3267,7 +3264,7 @@ export class ArcHostService {
     const next = await live.recorder.progressTrigger(
       live.brief,
       report!,
-      dialog,
+      snapshot,
       effect ? "host-module" : "worker",
       effect,
     );
@@ -3279,7 +3276,7 @@ export class ArcHostService {
       arcRunId,
       live.recorder,
       next,
-      dialog,
+      snapshot,
       {
         snapshotId:
           live.origin?.kind === "deflected"
@@ -3300,6 +3297,7 @@ export class ArcHostService {
     if (planned.status === "ready") {
       const session: TriggeringSession = {
         kind: "triggering",
+        history: live.history,
         recorder: live.recorder,
         deps: planned.deps,
         snapshotId: planned.snapshotId,
@@ -3315,7 +3313,7 @@ export class ArcHostService {
         planned.deps,
         planned.snapshotId,
         planned.brief,
-        dialog,
+        snapshot,
       );
       session.frontier = frontier;
       if (!ownsProbe()) {
@@ -3347,7 +3345,13 @@ export class ArcHostService {
         if (!live.origin) {
           throw new Error(`Activation probe ${arcRunId} has no origin.`);
         }
-        this.#collectProbeMatches(batch, live.origin, planned, live.recorder);
+        this.#collectProbeMatches(
+          batch,
+          live.origin,
+          planned,
+          live.recorder,
+          live.history,
+        );
       }
       this.#logger.info("arc_host.run.committed", {
         arcRunId,
@@ -3355,7 +3359,7 @@ export class ArcHostService {
         outcome: planned.status,
       });
       if (batch.pendingProbes.size > 0) return [];
-      return this.#finalizeActivationBatch(batch, input.projectDialog);
+      return this.#finalizeActivationBatch(batch);
     }
     return [];
   }
@@ -3446,9 +3450,8 @@ export class ArcHostService {
         });
     }
     const runtime = await this.#runtimeForSnapshot(state.snapshotId);
-    const dialog = await input.projectDialog({
-      roleId: this.#workerRoleForTraversals(runtime, state.traversals),
-    });
+    const history = await this.#refreshActionHistory(arcRunId);
+    const snapshot = bindDialogSnapshot(history);
     if (effect && !(await this.#canAdvance(arcRunId)))
       return execution.frontier!;
     recorder.setHostModuleState(state.hostModules);
@@ -3459,8 +3462,7 @@ export class ArcHostService {
       arcRunId,
       state,
       brief,
-      dialog,
-      input.projectDialog,
+      snapshot,
       report,
       effect,
     );
@@ -3473,8 +3475,7 @@ export class ArcHostService {
     arcRunId: ArcRunId,
     state: ArcRunRuntimeState,
     initial: ActionBrief | TerminalBrief,
-    dialog: Dialog,
-    projectDialog: DialogProjector,
+    snapshot: DialogSnapshot,
     report?: ActionReport,
     effect?: HostModuleEffect,
   ): Promise<RunFrontier> {
@@ -3492,7 +3493,7 @@ export class ArcHostService {
           events,
           initial,
           report,
-          dialog,
+          snapshot,
           effect ? "host-module" : "worker",
           effect,
         );
@@ -3502,8 +3503,7 @@ export class ArcHostService {
         arcRunId,
         state,
         initial,
-        dialog,
-        projectDialog,
+        snapshot,
         { events },
       );
       this.#trackActioningSession(key, settled, recorder);
@@ -3540,7 +3540,7 @@ export class ArcHostService {
 
   async #planTrigger(
     arcRunId: ArcRunId,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     recorder: RecordingRuntime,
     opts: {
       traversals?: ArcTraversalSet;
@@ -3553,10 +3553,10 @@ export class ArcHostService {
     return this.#planTriggerFromBrief(
       arcRunId,
       recorder,
-      await recorder.startTrigger(opts.traversals ?? [], dialog, {
+      await recorder.startTrigger(opts.traversals ?? [], snapshot, {
         arcRefs: opts.arcRefs,
       }),
-      dialog,
+      snapshot,
       {
         snapshotId: opts.snapshotId,
         recordIds: opts.recordIds,
@@ -3667,7 +3667,7 @@ export class ArcHostService {
     arcRunId: ArcRunId,
     recorder: RecordingRuntime,
     initial: TriggerBrief,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     opts: {
       snapshotId?: ArcDocumentSnapshotId;
       recordIds?: ReadonlyMap<string, string>;
@@ -3749,7 +3749,7 @@ export class ArcHostService {
           const probe = recorder.probeTrigger(
             brief,
             { preferredMatch: arcRef },
-            dialog,
+            snapshot,
           );
           const deps = [...probe.deps];
           for (const dep of deps) depUnion.add(dep);
@@ -4122,7 +4122,7 @@ export class ArcHostService {
     opts: { untilPosition?: ActionReplayPosition } = {},
   ): Promise<CompatibleReplay | FailedReplay> {
     return this.#verifyReplay(
-      await this.#captureReplaySource(sourceArcRunId),
+      await this.#captureForkSource(sourceArcRunId),
       candidateArcRef,
       opts,
     );
@@ -4138,7 +4138,7 @@ export class ArcHostService {
     candidateArcRef: ArcRef,
     opts: { untilPosition?: ActionReplayPosition } = {},
   ): Promise<JumpedReplay | FailedReplay> {
-    const source = await this.#captureReplaySource(sourceArcRunId);
+    const source = await this.#captureForkSource(sourceArcRunId);
     const alignment = await this.#verifyReplay(source, candidateArcRef, opts);
     if (alignment.status === "incompatible") return alignment;
     const arcRunId = await this.#materializeFork(
@@ -4150,6 +4150,7 @@ export class ArcHostService {
       source.run,
       alignment.regenerated,
       "jump",
+      source.history,
     );
     return { ...alignment, arcRunId };
   }
@@ -4163,13 +4164,7 @@ export class ArcHostService {
     sourceArcRunId: ArcRunId,
     atPosition: ActionReplayPosition,
   ): Promise<{ arcRunId: ArcRunId }> {
-    const source = await this.#captureReplaySource(sourceArcRunId);
-    const continuation = requireReplayTarget(source.prefix, atPosition);
-    const prefix = replayPrefixAt(
-      [...source.prefix.triggerSteps, ...source.prefix.actionSteps],
-      source.prefix.checkpoints,
-      continuation,
-    );
+    const source = await this.#captureForkSource(sourceArcRunId, atPosition);
     const arcRunId = await this.#materializeFork(
       {
         arcRef: source.run.arcRef,
@@ -4177,8 +4172,9 @@ export class ArcHostService {
         snapshotId: source.run.snapshotId,
       },
       source.run,
-      prefix,
+      source.prefix,
       "rewind",
+      source.history,
     );
     return { arcRunId };
   }
@@ -4190,7 +4186,11 @@ export class ArcHostService {
    * each regenerated brief and checkpoint modulo a typed-ref isomorphism.
    */
   async #verifyReplay(
-    source: { run: ArcRunState; prefix: RegeneratedReplay },
+    source: {
+      run: ArcRunState;
+      prefix: RegeneratedReplay;
+      history: readonly HistoryEntry[];
+    },
     candidateArcRef: ArcRef,
     opts: { untilPosition?: ActionReplayPosition },
   ): Promise<CompatibleReplay | FailedReplay> {
@@ -4220,6 +4220,7 @@ export class ArcHostService {
     ) {
       const episode = stageReplayIso(iso);
       const trigger = alignTriggerReplay({
+        history: source.history,
         triggerRuntime,
         participatingRoots:
           reactivationCount === 0 ? participatingRoots : undefined,
@@ -4244,6 +4245,7 @@ export class ArcHostService {
         snapshotRuntime = await this.#runtimeForSnapshot(snapshotId);
       }
       const action = alignActionReplay({
+        history: source.history,
         snapshotRuntime,
         steps,
         checkpoints,
@@ -4284,7 +4286,7 @@ export class ArcHostService {
     }
     if (!regenerated || !binding || !snapshotId)
       throw new Error("Replay produced no activation.");
-    validateReplayPrefix(regenerated);
+    validateReplayPrefix(regenerated, source.history.length);
     return {
       status: "compatible",
       iso,
@@ -4295,33 +4297,51 @@ export class ArcHostService {
     };
   }
 
-  /** Capture a state-equivalent source prefix without reconstructing or writing the run. */
-  async #captureReplaySource(
+  /** Capture the source conversation and replay prefix together before alignment. */
+  async #captureForkSource(
     arcRunId: ArcRunId,
-  ): Promise<{ run: ArcRunState; prefix: RegeneratedReplay }> {
+    rewindTo?: ActionReplayPosition,
+  ) {
     return this.#runActionStep(arcRunId, async () => {
-      const replayStore = this.#requireReplayStore();
-      const run = await this.#requireRunState(arcRunId);
-      const steps = await replayStore.listSteps(arcRunId);
-      const checkpoints = await replayStore.listCheckpoints(arcRunId);
-      const matched = matchingReplayCheckpoint(
-        checkpoints,
-        run.traversals,
-        run.hostModules,
-        run.reactivationCount,
+      const history = await this.#historyStore.listEntries(arcRunId);
+      const source = await this.#readReplaySource(
+        arcRunId,
+        history.length,
+        rewindTo,
       );
-      if (!matched)
-        throw new Error(
-          `No replay checkpoint matches the authoritative state of run ${arcRunId}.`,
-        );
-      const continuation = {
-        ...matched,
-        hostModules: structuredClone(run.hostModules),
-      };
-      const prefix = replayPrefixAt(steps, checkpoints, continuation);
-      validateReplayPrefix(prefix);
-      return { run, prefix };
+      return { ...source, history };
     });
+  }
+
+  /** Read the replay prefix under the source run's step lock. */
+  async #readReplaySource(
+    arcRunId: ArcRunId,
+    historyLength: number,
+    rewindTo?: ActionReplayPosition,
+  ): Promise<{ run: ArcRunState; prefix: RegeneratedReplay }> {
+    const replayStore = this.#requireReplayStore();
+    const run = await this.#requireRunState(arcRunId);
+    const steps = await replayStore.listSteps(arcRunId);
+    const checkpoints = await replayStore.listCheckpoints(arcRunId);
+    const matched = matchingReplayCheckpoint(
+      checkpoints,
+      run.traversals,
+      run.hostModules,
+      run.reactivationCount,
+    );
+    if (!matched)
+      throw new Error(
+        `No replay checkpoint matches the authoritative state of run ${arcRunId}.`,
+      );
+    const continuation = {
+      ...matched,
+      hostModules: structuredClone(run.hostModules),
+    };
+    const prefix = replayPrefixAt(steps, checkpoints, continuation);
+    validateReplayPrefix(prefix, historyLength);
+    if (!rewindTo) return { run, prefix };
+    const target = requireReplayTarget(prefix, rewindTo);
+    return { run, prefix: replayPrefixAt(steps, checkpoints, target) };
   }
 
   /**
@@ -4340,44 +4360,55 @@ export class ArcHostService {
     sourceRun: ArcRunState,
     replayPrefix: RegeneratedReplay,
     route: "jump" | "rewind",
+    history: readonly HistoryEntry[],
   ): Promise<ArcRunId> {
-    validateReplayPrefix(replayPrefix);
+    validateReplayPrefix(replayPrefix, history.length);
     const {
       traversals: seedTraversals,
       hostModules,
       position,
+      historyLength,
     } = handoffCheckpoint(replayPrefix);
     const arcRunId: ArcRunId = `arc-run:${randomUUID()}`;
     const now = new Date().toISOString();
     const reactivationCount = position.reactivationCount;
     const replayStore = this.#replayStore;
-    if (replayStore) {
-      for (const step of replayPrefix.triggerSteps) {
-        await replayStore.appendStep(arcRunId, step);
+    try {
+      await this.#appendHistory(arcRunId, history.slice(0, historyLength));
+      if (replayStore) {
+        for (const step of replayPrefix.triggerSteps) {
+          await replayStore.appendStep(arcRunId, step);
+        }
+        for (const step of replayPrefix.actionSteps) {
+          await replayStore.appendStep(arcRunId, step);
+        }
+        for (const checkpoint of replayPrefix.checkpoints)
+          await replayStore.putCheckpoint(arcRunId, checkpoint);
       }
-      for (const step of replayPrefix.actionSteps) {
-        await replayStore.appendStep(arcRunId, step);
-      }
-      for (const checkpoint of replayPrefix.checkpoints) {
-        await replayStore.putCheckpoint(arcRunId, checkpoint);
-      }
+      await this.#store.putState(arcRunKey(arcRunId), {
+        arcRunId,
+        ownerPrincipal: sourceRun.ownerPrincipal,
+        arcRef: binding.arcRef,
+        deps: [...binding.deps],
+        snapshotId: binding.snapshotId,
+        traversals: structuredClone(seedTraversals),
+        reactivationCount,
+        lifecycle: lifecycleFromTraversals(binding.arcRef, seedTraversals),
+        createdAt: now,
+        updatedAt: now,
+        workspacePath: sourceRun.workspacePath,
+        contextIsolation: sourceRun.contextIsolation,
+        artifactPaths: [...sourceRun.artifactPaths],
+        hostModules: structuredClone(hostModules),
+      });
+    } catch (error) {
+      await Promise.allSettled([
+        this.#historyStore.deleteRunData(arcRunId),
+        replayStore?.deleteRunData(arcRunId),
+        this.#store.deleteState(arcRunKey(arcRunId)),
+      ]);
+      throw error;
     }
-    await this.#store.putState(arcRunKey(arcRunId), {
-      arcRunId,
-      ownerPrincipal: sourceRun.ownerPrincipal,
-      arcRef: binding.arcRef,
-      deps: [...binding.deps],
-      snapshotId: binding.snapshotId,
-      traversals: structuredClone(seedTraversals),
-      reactivationCount,
-      lifecycle: lifecycleFromTraversals(binding.arcRef, seedTraversals),
-      createdAt: now,
-      updatedAt: now,
-      workspacePath: sourceRun.workspacePath,
-      contextIsolation: sourceRun.contextIsolation,
-      artifactPaths: [...sourceRun.artifactPaths],
-      hostModules: structuredClone(hostModules),
-    });
     this.#workEvents.publish(() => ({ kind: "run:started", arcRunId, route }));
     const lifecycle = lifecycleFromTraversals(binding.arcRef, seedTraversals);
     if (lifecycle !== "active") {
@@ -4427,7 +4458,7 @@ export class ArcHostService {
     events: RunEventCollection,
     brief: ActionBrief,
     report: ActionReport,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     origin: Extract<ActionReplayStep, { kind: "action-report" }>["origin"],
     effect?: HostModuleEffect,
   ): Promise<ActionBrief | TerminalBrief> {
@@ -4444,7 +4475,7 @@ export class ArcHostService {
       }));
       this.#enqueueRunEvents(events);
     }
-    return recorder.progress(brief, report, dialog, origin, {
+    return recorder.progress(brief, report, snapshot, origin, {
       moduleEffect: effect,
       beforeProgress: () => this.#moduleExecutions.get(arcRunId)?.assertOpen(),
       progressed: (_output, moduleEffectAdmitted) => {
@@ -4487,8 +4518,7 @@ export class ArcHostService {
     arcRunId: ArcRunId,
     initialState: ArcRunRuntimeState,
     initial: ActionBrief | TerminalBrief,
-    dialog: Dialog,
-    projectDialog: DialogProjector,
+    snapshot: DialogSnapshot,
     opts: { deferStatePublish?: boolean; events: RunEventCollection },
   ): Promise<{
     frontier: RunFrontier;
@@ -4529,10 +4559,16 @@ export class ArcHostService {
     const execution = this.#actionSession(arcRunId);
     this.#trackActionState(arcRunId, state, brief, recorder, "ready");
     recorder.setHostModuleState(state.hostModules);
-    // The settle-scoped current view. A transition rotates it to the new
-    // position's worker role; every later report in this settle uses the
-    // rotated view.
-    let view = dialog;
+    // Acknowledgements and host-generated reports are separate runtime calls.
+    // Until activation publishes, the inbound is still outside the store.
+    const refresh = async (): Promise<DialogSnapshot> => {
+      const entries = await this.#refreshActionHistory(arcRunId);
+      const pending = opts.events.activation?.history;
+      snapshot = bindDialogSnapshot(
+        pending ? [...entries, ...pending] : entries,
+      );
+      return snapshot;
+    };
     const transitions: RunTransition[] = [];
     let steps = 0;
     let transitionCount = 0;
@@ -4569,7 +4605,7 @@ export class ArcHostService {
             arcRunId,
             state,
             brief,
-            view,
+            snapshot,
             transitions,
           ),
           brief,
@@ -4577,8 +4613,6 @@ export class ArcHostService {
         };
       }
 
-      // The transition branch runs first: any accepted report acknowledges the
-      // pending transition, so no report may be issued before the view rotates.
       // Transition briefs are exclusive (runtime-asserted empty frontier), so
       // the acknowledgment is a bare proceed, and these iterations do not count
       // toward `MAX_SETTLE_STEPS`.
@@ -4594,32 +4628,12 @@ export class ArcHostService {
                 reason: `Settle exceeded ${MAX_SETTLE_TRANSITIONS} transitions.`,
               },
             },
-            view,
+            await refresh(),
             "host-poison",
           );
           continue;
         }
         const role = roleFromHostParams(brief.transition.hostParams);
-        try {
-          view = await projectDialog({ roleId: role });
-        } catch (error: unknown) {
-          // The host cannot produce the new position's view; continuing on the
-          // old one is exactly the wrong-view defect, so fail like a failed
-          // host call.
-          brief = await recorder.progress(
-            brief,
-            {
-              move: "poison",
-              poisonReason: {
-                reasonCode: "dialog-projection-failed",
-                reason: error instanceof Error ? error.message : String(error),
-              },
-            },
-            view,
-            "host-poison",
-          );
-          continue;
-        }
         const transition: RunTransition = {
           exited: [...brief.transition.exited],
           entered: [...brief.transition.entered],
@@ -4629,7 +4643,7 @@ export class ArcHostService {
         brief = await recorder.progress(
           brief,
           { move: "proceed" },
-          view,
+          await refresh(),
           "host-transition",
         );
         transitions.push(transition);
@@ -4680,7 +4694,7 @@ export class ArcHostService {
         brief = await recorder.progress(
           brief,
           { move: "poison", poisonReason: failure },
-          view,
+          await refresh(),
           "host-poison",
         );
         continue;
@@ -4698,7 +4712,7 @@ export class ArcHostService {
           opts.events,
           brief,
           { move: "deflect" },
-          view,
+          await refresh(),
           "host-deflection",
         );
         continue;
@@ -4709,7 +4723,7 @@ export class ArcHostService {
             arcRunId,
             state,
             brief,
-            view,
+            snapshot,
             transitions,
           ),
           brief,
@@ -4726,7 +4740,7 @@ export class ArcHostService {
               arcRunId,
               state,
               brief,
-              view,
+              snapshot,
               transitions,
             ),
             brief,
@@ -4736,7 +4750,7 @@ export class ArcHostService {
         brief = await recorder.progress(
           brief,
           { move: "proceed" },
-          view,
+          await refresh(),
           "host-proceed",
         );
         continue;
@@ -4746,7 +4760,7 @@ export class ArcHostService {
         arcRunId,
         state,
         brief,
-        view,
+        snapshot,
         transitions,
       );
       if (
@@ -4763,7 +4777,7 @@ export class ArcHostService {
           move: "poison",
           poisonReason: { reasonCode: issue.code, reason: issue.message },
         },
-        view,
+        await refresh(),
         "host-poison",
       );
       state = {
@@ -4783,7 +4797,7 @@ export class ArcHostService {
             arcRunId,
             state,
             brief,
-            view,
+            snapshot,
             transitions,
           )),
           instructionIssues,
@@ -4799,7 +4813,7 @@ export class ArcHostService {
         arcRunId,
         state,
         brief,
-        view,
+        snapshot,
         transitions,
       ),
       brief,
@@ -4849,11 +4863,11 @@ export class ArcHostService {
     arcRunId: ArcRunId,
     state: ArcRunRuntimeState,
     brief: ActionBrief | TerminalBrief,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     transitions: readonly RunTransition[] = [],
   ): Promise<RunFrontier> {
     return brief.canProgress
-      ? this.#frontierFromBrief(arcRunId, state, brief, dialog, transitions)
+      ? this.#frontierFromBrief(arcRunId, state, brief, snapshot, transitions)
       : this.#frontierFromHandback(arcRunId, state, brief, transitions);
   }
 
@@ -4898,7 +4912,7 @@ export class ArcHostService {
     arcRunId: ArcRunId,
     state: ArcRunRuntimeState,
     brief: ActionBrief,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     transitions: readonly RunTransition[] = [],
   ): Promise<RunFrontier> {
     const runtime = await this.#runtimeForSnapshot(state.snapshotId);
@@ -4911,7 +4925,7 @@ export class ArcHostService {
         state,
         runtime,
         brief,
-        dialog,
+        snapshot,
         allowedDispositions,
       );
     // Arcade waits for instruction application before dispatching these checks,
@@ -4967,12 +4981,16 @@ export class ArcHostService {
           batchId,
         });
         return {
-          ...group,
+          role: group.role,
+          requests: group.requests,
+          ...(group.activeInstruction?.role === group.role
+            ? { activeInstruction: group.activeInstruction }
+            : {}),
           kind: "semantic",
           stage: "action",
           batchId,
           arcRunId,
-          dialog,
+          dialog: snapshot.forRole(group.role),
           contextIsolation: this.#effectiveContextIsolation(
             state,
             runtime,
@@ -5023,7 +5041,7 @@ export class ArcHostService {
     deps: readonly ArcRef[],
     snapshotId: ArcDocumentSnapshotId,
     brief: TriggerBrief,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
   ): Promise<RunFrontier> {
     const batches = this.#triggerSemanticBatches(arcRunId, brief);
     const semanticTasks: SemanticTask[] = batches.map(
@@ -5034,7 +5052,7 @@ export class ArcHostService {
         requests,
         batchId,
         arcRunId,
-        dialog,
+        dialog: snapshot.forRole(role),
         contextIsolation: "role",
         allowedDispositions: [],
       }),
@@ -5063,26 +5081,6 @@ export class ArcHostService {
     };
   }
 
-  /**
-   * The worker role for a run's current position, read from the persisted
-   * frontier: the active frame's node when one is recorded, else the root
-   * itself. A declared `hostParams.workerRole` wins; everything else is the
-   * default worker role.
-   */
-  #workerRoleForTraversals(
-    runtime: Runtime,
-    traversals: ArcTraversalSet,
-  ): string {
-    const root = findActiveRoot(traversals);
-    if (!root) return DEFAULT_WORKER_ROLE;
-    const rootParts = toArcRefParts(root.ref);
-    const positionRef =
-      root.activeFrame?.activeRef ??
-      toNodeRef(rootParts.source, [rootParts.identifier]);
-    const node = runtime.nodeForRef(positionRef);
-    return roleFromHostParams(node?.hostParams);
-  }
-
   #effectiveContextIsolation(
     state: ArcRunRuntimeState,
     runtime: Runtime,
@@ -5105,7 +5103,7 @@ export class ArcHostService {
     state: ArcRunRuntimeState,
     runtime: Runtime,
     actionBrief: ActionBrief,
-    dialog: Dialog,
+    snapshot: DialogSnapshot,
     allowedDispositions: readonly TaskDisposition[],
   ): {
     instruction?: InstructionTask;
@@ -5138,7 +5136,7 @@ export class ArcHostService {
         traversals: actionBrief.traversals,
         active: actionBrief.active,
         arcRunId,
-        dialog,
+        dialog: snapshot.forRole(dispatchItems[0]!.instruction.role),
         contextIsolation: this.#effectiveContextIsolation(
           state,
           runtime,
@@ -5152,7 +5150,7 @@ export class ArcHostService {
       traversals: actionBrief.traversals,
       active: actionBrief.active,
       arcRunId,
-      dialog,
+      snapshot,
       contextIsolationForSourceRef: (sourceRef) =>
         this.#effectiveContextIsolation(state, runtime, sourceRef),
       allowedDispositions,
@@ -5351,6 +5349,14 @@ export class ArcHostService {
     };
   }
 
+  async #appendHistory(
+    arcRunId: ArcRunId,
+    history: readonly HistoryEntry[],
+  ): Promise<void> {
+    for (const entry of history)
+      await this.#historyStore.appendEntry(arcRunId, entry);
+  }
+
   async #putState(
     arcRunId: string,
     state: ArcRunRuntimeState,
@@ -5366,26 +5372,54 @@ export class ArcHostService {
       throw new Error(`Cannot update missing Arc run ${arcRunId}.`);
     const lifecycle = lifecycleFromTraversals(state.arcRef, state.traversals);
     const now = new Date().toISOString();
-    await this.#store.putState(arcRunKey(arcRunId), {
-      arcRunId,
-      ownerPrincipal: state.ownerPrincipal,
-      arcRef: state.arcRef,
-      deps: [...state.deps],
-      snapshotId: state.snapshotId,
-      traversals: structuredClone(state.traversals),
-      reactivationCount: state.reactivationCount,
-      lifecycle,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-      workspacePath: state.workspacePath,
-      contextIsolation: state.contextIsolation,
-      artifactPaths: [...state.artifactPaths],
-      hostModules: structuredClone(state.hostModules),
-    });
+    const persist = () =>
+      this.#store.putState(arcRunKey(arcRunId), {
+        arcRunId,
+        ownerPrincipal: state.ownerPrincipal,
+        arcRef: state.arcRef,
+        deps: [...state.deps],
+        snapshotId: state.snapshotId,
+        traversals: structuredClone(state.traversals),
+        reactivationCount: state.reactivationCount,
+        lifecycle,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        workspacePath: state.workspacePath,
+        contextIsolation: state.contextIsolation,
+        artifactPaths: [...state.artifactPaths],
+        hostModules: structuredClone(state.hostModules),
+      });
+    const activation = events.activation;
+    const assertAvailable = activation?.assertAvailable;
+    if (activation && assertAvailable) {
+      // A fresh ID has no readers until its state is published. Keep slow
+      // history I/O outside the shared registry admission order.
+      try {
+        await this.#appendHistory(arcRunId, activation.history);
+        await this.#registryMutations.run("registry", async () => {
+          assertAvailable();
+          await persist();
+        });
+      } catch (error) {
+        if (!(await this.#store.getState(arcRunKey(arcRunId))))
+          await this.#historyStore.deleteRunData(arcRunId);
+        throw error;
+      }
+    } else {
+      await persist();
+      if (activation && existing) {
+        try {
+          await this.#appendHistory(arcRunId, activation.history);
+        } catch (error) {
+          await this.#store.putState(arcRunKey(arcRunId), existing);
+          throw error;
+        }
+      }
+    }
     if (session) session.mayCreateState = false;
-    if (events.start) {
-      events.committed.push(events.start);
-      events.start = undefined;
+    if (activation) {
+      events.committed.push(activation.start);
+      events.activation = undefined;
     }
     events.committed.push(...events.staged.splice(0));
     for (const commit of events.onCommit.splice(0)) commit();
@@ -5525,7 +5559,6 @@ export class ArcHostService {
     candidates: readonly RunChoiceCandidate[],
     request: ActivationRequest,
     triggerSelection: PendingTriggerSelection,
-    dialog: Dialog,
     opts: {
       reentrySelections?: readonly PendingReentrySelection[];
       freshAvailable?: boolean;
@@ -5540,7 +5573,6 @@ export class ArcHostService {
       triggerSelection,
       reentrySelections: opts.reentrySelections,
       freshAvailable,
-      dialog,
       requirements: [
         {
           kind: "run-choice",
@@ -5556,7 +5588,6 @@ export class ArcHostService {
     arcRef: ArcRef,
     request: ActivationRequest,
     triggerSelection: PendingTriggerSelection,
-    dialog: Dialog,
     opts: {
       reentrySelections?: readonly PendingReentrySelection[];
       freshAvailable?: boolean;
@@ -5570,7 +5601,6 @@ export class ArcHostService {
       triggerSelection,
       reentrySelections: opts.reentrySelections,
       freshAvailable: opts.freshAvailable,
-      dialog,
       requirements: [
         {
           kind: "arc-choice",
@@ -5584,7 +5614,6 @@ export class ArcHostService {
     arcRef: ArcRef,
     request: ActivationRequest,
     triggerSelection: PendingTriggerSelection,
-    dialog: Dialog,
   ): PendingHandshake {
     return this.#stageHandshake({
       id: this.#handshakes.newId(),
@@ -5592,7 +5621,6 @@ export class ArcHostService {
       principal: request.principal,
       arcRef,
       triggerSelection,
-      dialog,
       requirements: [
         {
           kind: "workspace",
@@ -5694,8 +5722,10 @@ function pendingTriggerSelection(
   arcRunId: ArcRunId,
   match: TriggerMatch,
   snapshotId: ArcDocumentSnapshotId,
+  triggerHistory: readonly HistoryEntry[],
 ): PendingTriggerSelection {
   return {
+    triggerHistory,
     arcRunId,
     arcRef: match.arcRef,
     deps: [...match.deps],
@@ -5772,7 +5802,7 @@ function buildPostcheckingInstructions(args: {
   traversals: ArcTraversalSet;
   active: NodeRef;
   arcRunId: ArcRunId;
-  dialog: Dialog;
+  snapshot: DialogSnapshot;
   contextIsolationForSourceRef: (sourceRef: NodeRef) => ContextIsolation;
   allowedDispositions: readonly TaskDisposition[];
 }): Map<BriefId, InstructionTask> {
@@ -5786,7 +5816,7 @@ function buildPostcheckingInstructions(args: {
       traversals: args.traversals,
       active: args.active,
       arcRunId: args.arcRunId,
-      dialog: args.dialog,
+      dialog: args.snapshot.forRole(item.instruction.role),
       contextIsolation: args.contextIsolationForSourceRef(sourceRef),
       allowedDispositions: args.allowedDispositions,
     });
@@ -5902,14 +5932,6 @@ type SemanticTaskGroup = {
   requests: SemanticRequest[];
 };
 
-function roleFromHostParams(params: PayloadValue): string {
-  if (!isPayloadObject(params)) return DEFAULT_WORKER_ROLE;
-  const role = params.workerRole;
-  return typeof role === "string" && role.trim() !== ""
-    ? role
-    : DEFAULT_WORKER_ROLE;
-}
-
 function isPayloadObject(
   value: PayloadValue | undefined,
 ): value is ArcStructValue {
@@ -6024,13 +6046,6 @@ function collectSemanticResults(reports: readonly RoutineReport[]): {
   return { preferredMatch, judgments, observations };
 }
 
-function collectWorkerRolesFromDocument(
-  document: Document,
-  out: Set<string>,
-): void {
-  for (const root of document.roots) collectWorkerRolesFromNode(root, out);
-}
-
 /** Project durable run state into the connector-facing read view. */
 function arcRunView(state: ArcRunState, generation?: string): ArcRunView {
   return {
@@ -6128,12 +6143,6 @@ function collectArtifactPathsFromPayload(
   }
 }
 
-function collectWorkerRolesFromNode(node: ArcNode, out: Set<string>): void {
-  const declared = workerRoleFromParams(node.hostParams);
-  if (declared) out.add(declared);
-  for (const child of node.children) collectWorkerRolesFromNode(child, out);
-}
-
 type HostActionShape = {
   kind: "host-call";
   module: string;
@@ -6189,118 +6198,111 @@ function isHostActionShape(value: object): value is HostActionShape {
   );
 }
 
-/** Validate node host params and reject instruction-level ownership overrides. */
-function assertWorkerRoleContracts(source: string, document: Document): void {
-  for (const root of document.roots) {
-    assertWorkerRoleContractsInNode(source, root);
-  }
-}
-
-function assertWorkerRoleContractsInNode(source: string, node: ArcNode): void {
-  assertValidNodeWorkerRole(source, node);
-  for (const statement of node.statements) {
-    assertNodeLevelWorkerRoleInStatement(source, node, statement);
-  }
-  for (const child of node.children) {
-    assertWorkerRoleContractsInNode(source, child);
-  }
-}
-
-function assertValidNodeWorkerRole(source: string, node: ArcNode): void {
-  if (!isPayloadObject(node.hostParams)) return;
-  const role = node.hostParams.workerRole;
-  if (role !== undefined && (typeof role !== "string" || role.trim() === "")) {
-    throw new Error(
-      `Arc source "${source}" node "${node.identifier}" declares malformed hostParams.workerRole: expected a non-empty string.`,
-    );
-  }
-  const tools = node.hostParams.tools;
-  if (
-    tools !== undefined &&
-    (!Array.isArray(tools) || !tools.every((tool) => typeof tool === "string"))
-  ) {
-    throw new Error(
-      `Arc source "${source}" node "${node.identifier}" declares malformed hostParams.tools: expected an array of strings.`,
-    );
-  }
-  const contextIsolation = node.hostParams.contextIsolation;
-  if (
-    contextIsolation !== undefined &&
-    contextIsolation !== "role" &&
-    contextIsolation !== "node"
-  ) {
-    throw new Error(
-      `Arc source "${source}" node "${node.identifier}" declares malformed hostParams.contextIsolation: expected "role" or "node".`,
-    );
-  }
-}
-
-function assertNodeLevelWorkerRoleInStatement(
-  source: string,
-  node: ArcNode,
-  statement: ArcStatement,
+/** Visit only declarations of worker metadata, including hooks nested in actions. */
+function visitWorkerParams(
+  document: Document,
+  visit: (
+    params: ArcStructValue,
+    node: ArcNode,
+    site: "node" | "instruction" | "observation",
+  ) => void,
 ): void {
-  if (statement.kind === "if") {
-    statement.consequent.forEach((entry) =>
-      assertNodeLevelWorkerRoleInStatement(source, node, entry),
-    );
-    statement.alternate?.forEach((entry) =>
-      assertNodeLevelWorkerRoleInStatement(source, node, entry),
-    );
-    return;
+  function walk(
+    node: ArcNode,
+    statements?: readonly (
+      | ArcStatement
+      | CatchDeflectionStatement
+      | EffectStatement
+    )[],
+  ): void {
+    for (const statement of statements ?? []) {
+      switch (statement.kind) {
+        case "if":
+          walk(node, statement.consequent);
+          walk(node, statement.alternate);
+          break;
+        case "invoke":
+        case "map":
+        case "label":
+          walk(node, statement.body);
+          break;
+        case "instruction":
+          if (isPayloadObject(statement.hostParams))
+            visit(statement.hostParams, node, "instruction");
+          walk(node, statement.resolveWhen);
+          if (!statement.inheritedDeflectWhen)
+            walk(node, statement.deflectWhen);
+          break;
+        case "enter-loop":
+          walk(node, statement.resolveWhen);
+          break;
+        case "observe":
+        case "observeGroup":
+        case "observeOrAsk":
+        case "observeOrAskGroup":
+          if (isPayloadObject(statement.hostParams))
+            visit(statement.hostParams, node, "observation");
+          break;
+      }
+    }
   }
-  if (
-    statement.kind === "label" ||
-    statement.kind === "invoke" ||
-    statement.kind === "map"
-  ) {
-    statement.body.forEach((entry) =>
-      assertNodeLevelWorkerRoleInStatement(source, node, entry),
-    );
-    return;
+  function visitNode(node: ArcNode): void {
+    if (isPayloadObject(node.hostParams)) visit(node.hostParams, node, "node");
+    walk(node, node.statements);
+    walk(node, node.trigger);
+    walk(node, node.guard);
+    walk(node, node.deflectWhen);
+    walk(node, node.catchDeflection);
+    walk(node, node.catchInterruption);
+    walk(node, node.effects);
+    node.children.forEach(visitNode);
   }
-  if (
-    statement.kind === "instruction" &&
-    hasWorkerRoleParam(statement.hostParams)
-  ) {
-    throw new Error(
-      `Arc source "${source}" node "${node.identifier}" declares a workerRole inside instruction hostParams. Declare the worker role on the node's hostParams instead; work for another role belongs in a child node.`,
-    );
-  }
-  if (
-    statement.kind === "instruction" &&
-    hasContextIsolationParam(statement.hostParams)
-  ) {
-    throw new Error(
-      `Arc source "${source}" node "${node.identifier}" declares contextIsolation inside instruction hostParams. Declare contextIsolation on the node's hostParams instead.`,
-    );
-  }
+  document.roots.forEach(visitNode);
 }
 
-function hasWorkerRoleParam(params: ArcPayloadValue): boolean {
-  if (!params || typeof params !== "object" || Array.isArray(params)) {
-    return false;
-  }
-  return "workerRole" in params;
-}
-
-function hasContextIsolationParam(params: ArcPayloadValue): boolean {
-  if (!params || typeof params !== "object" || Array.isArray(params)) {
-    return false;
-  }
-  return "contextIsolation" in params;
-}
-
-function workerRoleFromParams(params: ArcPayloadValue): string | undefined {
-  if (!params || typeof params !== "object" || Array.isArray(params)) {
-    return undefined;
-  }
-  const role = (params as Record<string, unknown>).workerRole;
-  return typeof role === "string" && role.length > 0 ? role : undefined;
+function assertWorkerRoleContracts(source: string, document: Document): void {
+  visitWorkerParams(document, (params, node, site) => {
+    const owner = `Arc source "${source}" node "${node.identifier}"`;
+    if (
+      "workerRole" in params &&
+      (typeof params.workerRole !== "string" || params.workerRole.trim() === "")
+    ) {
+      throw new Error(
+        `${owner} declares malformed hostParams.workerRole: expected a non-empty string.`,
+      );
+    }
+    if (site !== "node") {
+      if ("contextIsolation" in params) {
+        throw new Error(
+          `${owner} declares contextIsolation inside ${site} hostParams. Declare contextIsolation on the node's hostParams instead.`,
+        );
+      }
+      return;
+    }
+    const { tools, contextIsolation } = params;
+    if (
+      tools !== undefined &&
+      (!Array.isArray(tools) ||
+        !tools.every((tool) => typeof tool === "string"))
+    ) {
+      throw new Error(
+        `${owner} declares malformed hostParams.tools: expected an array of strings.`,
+      );
+    }
+    if (
+      contextIsolation !== undefined &&
+      contextIsolation !== "role" &&
+      contextIsolation !== "node"
+    ) {
+      throw new Error(
+        `${owner} declares malformed hostParams.contextIsolation: expected "role" or "node".`,
+      );
+    }
+  });
 }
 
 function readNodeContextIsolation(
-  params: ArcPayloadValue,
+  params: PayloadValue,
 ): ContextIsolation | undefined {
   if (!params || typeof params !== "object" || Array.isArray(params)) {
     return undefined;
@@ -6316,25 +6318,41 @@ function resolveContextIsolation(
   return runIsolation === "node" || nodeIsolation === "node" ? "node" : "role";
 }
 
-/** Require a dialog projector for callers without TypeScript checking. */
-function assertDialogProjector(input: { projectDialog: unknown }): void {
+function historyEntry(message: HistoryMessage): HistoryEntry {
+  const isParty = (party: HistoryParty) =>
+    party?.kind === "arcade" ||
+    (party?.kind === "role" &&
+      typeof party.role === "string" &&
+      !!party.role) ||
+    (party?.kind === "audience" &&
+      typeof party.name === "string" &&
+      !!party.name &&
+      (party.ofRole === undefined ||
+        (typeof party.ofRole === "string" && !!party.ofRole)));
   if (
-    !input ||
-    typeof input !== "object" ||
-    typeof input.projectDialog !== "function"
+    !message ||
+    !isParty(message.from) ||
+    !isParty(message.to) ||
+    typeof message.content !== "string"
   )
-    throw new TypeError("Advancement requires a dialog projector.");
+    throw new TypeError(
+      "Expected a message with valid from and to parties and string content.",
+    );
+  return structuredClone({
+    at: new Date().toISOString(),
+    from: message.from,
+    to: message.to,
+    content: message.content,
+  });
 }
 
 /** Keep skip inputs on trigger steps for callers without TypeScript checking. */
 function assertAdvanceActionInput(input: AdvanceActionInput): void {
-  assertDialogProjector(input);
   if ("skip" in input) throw new TypeError("Skip requires a trigger step.");
 }
 
 /** Keep skip inputs exclusive for callers without TypeScript checking. */
 function assertAdvanceTriggerInput(input: AdvanceTriggerInput): void {
-  assertDialogProjector(input);
   if (input.skip === undefined) return;
   if (
     !input.skip ||
@@ -6345,7 +6363,7 @@ function assertAdvanceTriggerInput(input: AdvanceTriggerInput): void {
     ["reports", "hostCallId", "hostCallOutcome"].some((key) => key in input)
   )
     throw new TypeError(
-      "Skip requires an object with a frontierId and a separate dialog projector, without feedback.",
+      "Skip requires an object with a frontierId, without feedback.",
     );
 }
 

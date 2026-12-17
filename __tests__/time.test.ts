@@ -29,15 +29,17 @@ import {
   drainModuleEffects,
   expectSoleDriver,
   expectSoleHandshake,
-  projectorFor,
 } from "./arc-host-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import { collectAsync, makeWorkerHub, waitFor } from "./helpers.js";
+import { replayStores } from "./replay-helpers.js";
 import {
+  beforeNextHistoryRead,
   createTestArcHost,
   executionControlFor,
   moduleHubFor,
   takeModuleEffects,
+  userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
 
@@ -1074,7 +1076,7 @@ describe("host:time caller-driven advancement", () => {
         let step = expectSoleDriver(
           await env.host.begin({
             principal: "owner",
-            projectDialog: projectorFor(dialog),
+            message: userMessage(dialog),
           }),
         );
         if (matching) {
@@ -1084,7 +1086,6 @@ describe("host:time caller-driven advancement", () => {
             step.frontier.frontierId,
             {
               ...registration!.effect,
-              projectDialog: projectorFor(dialog),
             },
           );
           if (next.kind !== "action")
@@ -1118,7 +1119,6 @@ describe("host:time caller-driven advancement", () => {
           step.frontier.frontierId,
           {
             ...deliveries[0]!.effect,
-            projectDialog: projectorFor(dialog),
           },
         );
         expect(
@@ -1195,7 +1195,7 @@ describe("host:time caller-driven advancement", () => {
       const step = expectSoleDriver(
         await env.host.begin({
           principal: "owner",
-          projectDialog: projectorFor(dialog),
+          message: userMessage(dialog),
         }),
       );
       expect(step.frontier).toMatchObject({
@@ -1221,7 +1221,7 @@ describe("host:time caller-driven advancement", () => {
       const next = await env.host.advanceAction(
         step.arcRunId,
         step.frontier.frontierId,
-        { ...delivery!.effect, projectDialog: projectorFor(dialog) },
+        { ...delivery!.effect },
       );
       expect(next.kind === "action" && next.frontier.tasks[0]?.kind).toBe(
         "instruction",
@@ -1262,7 +1262,7 @@ describe("host:time caller-driven advancement", () => {
       const next = await env.host.advanceAction(
         driver.arcRunId,
         driver.frontier.frontierId,
-        { ...record.effects[0]!, projectDialog: projectorFor(dialog) },
+        { ...record.effects[0]! },
       );
       expect(next.kind === "action" && next.frontier.frontierId).toBe(
         driver.frontier.frontierId,
@@ -1288,21 +1288,20 @@ describe("host:time caller-driven advancement", () => {
           .hostCallId;
         env.clock.advanceTo(1100);
         env.clock.fireDue();
-        driver = (await driver.deliverEffects({ dialog })).driver;
+        driver = (await driver.deliverEffects()).driver;
         const judgment = driver.frontier.briefs.judgments[0]!;
         expect(judgment.question).toBe("catch deadline");
         const frontierId = driver.frontier.frontierId;
         env.clock.advanceTo(1200);
         env.clock.fireDue();
         const before = await env.replayStore.listSteps(driver.arcRunId);
-        driver = (await driver.deliverEffects({ dialog })).driver;
+        driver = (await driver.deliverEffects()).driver;
         expect(driver.frontier.frontierId).toBe(frontierId);
         expect(await env.replayStore.listSteps(driver.arcRunId)).toEqual(
           before,
         );
         driver = (
           await driver.advance({
-            dialog,
             input: {
               reports: [
                 {
@@ -1365,7 +1364,7 @@ describe("host:time caller-driven advancement", () => {
         await host.stop();
         clock.advanceTo(1150);
         host = await createTestArcHost({ store, replayStore, ...clock });
-        const resumed = await beginDriver(host, first.arcRunId, dialog);
+        const resumed = await beginDriver(host, first.arcRunId);
         expect(resumed.frontier.status).toBe("blocked");
         expect(
           (await workEventsFor(host).list(first.arcRunId)).filter(
@@ -1383,7 +1382,7 @@ describe("host:time caller-driven advancement", () => {
         ).toEqual(original.call);
         clock.advanceTo(1200);
         clock.fireDue();
-        const awakened = (await resumed.deliverEffects({ dialog })).driver;
+        const awakened = (await resumed.deliverEffects()).driver;
         expect(awakened.frontier.tasks[0]?.kind).toBe("instruction");
         expect(
           (await store.getState(arcRunKey(first.arcRunId)))?.hostModules
@@ -1693,14 +1692,14 @@ describe("host:time replay and cancellation", () => {
         let step = expectSoleDriver(
           await host.begin({
             principal: "owner",
-            projectDialog: projectorFor(dialog),
+            message: userMessage(dialog),
           }),
         );
         const [registration] = takeModuleEffects(host);
         const next = await host.advanceAction(
           step.arcRunId,
           step.frontier.frontierId,
-          { ...registration!.effect, projectDialog: projectorFor(dialog) },
+          { ...registration!.effect },
         );
         if (next.kind !== "action")
           throw new Error("Expected action frontier.");
@@ -1709,7 +1708,6 @@ describe("host:time replay and cancellation", () => {
           const [removal] = takeModuleEffects(host);
           await host.advanceAction(step.arcRunId, step.frontier.frontierId, {
             ...removal!.effect,
-            projectDialog: projectorFor(dialog),
           });
         }
         const saved = (await store.getState(arcRunKey(step.arcRunId)))!;
@@ -1722,7 +1720,7 @@ describe("host:time replay and cancellation", () => {
         await host.stop();
         clock.advanceTo(1500);
         host = await createTestArcHost({ store, replayStore, ...clock });
-        const restored = await beginDriver(host, step.arcRunId, dialog);
+        const restored = await beginDriver(host, step.arcRunId);
         expect(restored.frontier.briefs.instructions[0]?.text).toBe(
           "after removal",
         );
@@ -1778,15 +1776,9 @@ describe("host:time replay and cancellation", () => {
         join(tmpdir(), "arcade-time-removal-recovery-"),
       );
       const clock = makeControlledTime();
-      const store =
-        kind === "memory"
-          ? new InMemoryArcHostStore()
-          : new JsonFileArcHostStore({ dir: join(dir, "host") });
-      const replayStore =
-        kind === "memory"
-          ? new InMemoryReplayStore()
-          : new JsonFileReplayStore({ dir: join(dir, "replay") });
-      let host = await createTestArcHost({ store, replayStore, ...clock });
+      const stores = replayStores(kind, dir);
+      const { store, replayStore } = stores;
+      let host = await createTestArcHost({ ...stores, ...clock });
       const put = store.putState.bind(store);
       try {
         await host.registerArc(
@@ -1800,7 +1792,7 @@ describe("host:time replay and cancellation", () => {
         let step = expectSoleDriver(
           await host.begin({
             principal: "owner",
-            projectDialog: projectorFor(dialog),
+            message: userMessage(dialog),
           }),
         );
         if (boundary === "resolution") {
@@ -1808,7 +1800,7 @@ describe("host:time replay and cancellation", () => {
           const next = await host.advanceAction(
             step.arcRunId,
             step.frontier.frontierId,
-            { ...registration!.effect, projectDialog: projectorFor(dialog) },
+            { ...registration!.effect },
           );
           if (next.kind !== "action")
             throw new Error("Expected action frontier.");
@@ -1830,7 +1822,6 @@ describe("host:time replay and cancellation", () => {
         await expect(
           host.advanceAction(step.arcRunId, step.frontier.frontierId, {
             ...delivery!.effect,
-            projectDialog: projectorFor(dialog),
           }),
         ).rejects.toThrow("removal commit failed");
         const saved = (await store.getState(arcRunKey(step.arcRunId)))!;
@@ -1845,8 +1836,8 @@ describe("host:time replay and cancellation", () => {
         await host.stop();
         store.putState = put;
         clock.advanceTo(1500);
-        host = await createTestArcHost({ store, replayStore, ...clock });
-        const restored = await beginDriver(host, step.arcRunId, dialog);
+        host = await createTestArcHost({ ...stores, ...clock });
+        const restored = await beginDriver(host, step.arcRunId);
         expect(restored.frontier.briefs.instructions[0]?.text).toBe(
           "after removal",
         );
@@ -1905,7 +1896,7 @@ describe("host:time replay and cancellation", () => {
             : await env.host.rewind(first.arcRunId, checkpoint.position);
         if (!("arcRunId" in fork)) throw new Error("Expected successor.");
         expect(env.clock.pendingCount).toBe(1);
-        const resumed = await beginDriver(env.host, fork.arcRunId, dialog);
+        const resumed = await beginDriver(env.host, fork.arcRunId);
         expect(env.clock.pendingCount).toBe(2);
         expect(
           (await env.store.getState(arcRunKey(fork.arcRunId)))!.hostModules
@@ -1918,7 +1909,7 @@ describe("host:time replay and cancellation", () => {
         expect(env.clock.pendingCount).toBe(1);
         env.clock.advanceTo(1300);
         env.clock.fireDue();
-        const completed = (await resumed.deliverEffects({ dialog })).driver;
+        const completed = (await resumed.deliverEffects()).driver;
         expect(completed.frontier.traversals[0]?.state).toBe("interrupted");
         const calls = (await env.store.getState(arcRunKey(fork.arcRunId)))!
           .hostModules.calls;
@@ -1953,7 +1944,6 @@ describe("host:time replay and cancellation", () => {
           await env.replayStore.listCheckpoints(first.arcRunId)
         ).at(-1)!;
         await first.advance({
-          dialog,
           input: {
             reports: [{ outcome: "completed" }],
             instructionCoverage: Object.fromEntries(
@@ -1982,15 +1972,14 @@ describe("host:time replay and cancellation", () => {
           (await env.store.getState(arcRunKey(fork.arcRunId)))!.hostModules
             .calls,
         ).toHaveLength(1);
-        const resumed = await beginDriver(env.host, fork.arcRunId, dialog);
+        const resumed = await beginDriver(env.host, fork.arcRunId);
         expect(resumed.frontier.briefs.instructions[0]?.text).toBe(
           operation === "jump" ? "different" : "before",
         );
         env.clock.advanceTo(1100);
         env.clock.fireDue();
         expect(
-          (await resumed.deliverEffects({ dialog })).driver.frontier
-            .traversals[0]?.state,
+          (await resumed.deliverEffects()).driver.frontier.traversals[0]?.state,
         ).toBe("interrupted");
         expect(
           (await env.store.getState(arcRunKey(first.arcRunId)))!.hostModules
@@ -2069,13 +2058,13 @@ describe("host:time replay and cancellation", () => {
         if (operation === "jump")
           expect(saved.call.sourceRef).toContain("renamed");
         env.clock.advanceTo(1100);
-        const resumed = await beginDriver(env.host, fork.arcRunId, dialog);
+        const resumed = await beginDriver(env.host, fork.arcRunId);
         expect(env.clock.pendingCount).toBe(2);
         await env.host.releaseAction(first.arcRunId, first.frontier.frontierId);
         expect(env.clock.pendingCount).toBe(1);
         env.clock.advanceTo(1200);
         env.clock.fireDue();
-        const awakened = (await resumed.deliverEffects({ dialog })).driver;
+        const awakened = (await resumed.deliverEffects()).driver;
         expect(awakened.frontier.tasks[0]?.kind).toBe("instruction");
         expect(
           (await env.store.getState(arcRunKey(first.arcRunId)))?.hostModules
@@ -2143,7 +2132,7 @@ describe("host:time replay and cancellation", () => {
         await host.stop();
         clock.advanceTo(1100);
         host = await createTestArcHost({ store, replayStore, ...clock });
-        const next = await beginDriver(host, first.arcRunId, dialog);
+        const next = await beginDriver(host, first.arcRunId);
         expect(next.frontier.traversals[0]?.state).toBe("interrupted");
         expect(
           (await store.getState(arcRunKey(first.arcRunId)))?.hostModules
@@ -2210,7 +2199,7 @@ describe("host:time operation failure and execution control", () => {
         let step = expectSoleDriver(
           await env.host.begin({
             principal: "owner",
-            projectDialog: projectorFor(dialog),
+            message: userMessage(dialog),
           }),
         );
         if (boundary === "advance") {
@@ -2226,7 +2215,6 @@ describe("host:time operation failure and execution control", () => {
                   "applied" as const,
                 ]),
               ),
-              projectDialog: projectorFor(dialog),
             },
           );
           if (next.kind !== "action")
@@ -2274,7 +2262,6 @@ describe("host:time operation failure and execution control", () => {
           {
             reports: [],
             instructionCoverage: {},
-            projectDialog: projectorFor(dialog),
           },
         );
         if (next.kind !== "action")
@@ -2294,7 +2281,6 @@ describe("host:time operation failure and execution control", () => {
           expect(
             await restarted.begin({
               arcRunId: step.arcRunId,
-              projectDialog: projectorFor(dialog),
             }),
           ).toEqual([]);
         } finally {
@@ -2352,7 +2338,7 @@ describe("host:time operation failure and execution control", () => {
       expect(
         await env.host.begin({
           principal: "owner",
-          projectDialog: projectorFor(dialog),
+          message: userMessage(dialog),
         }),
       ).toEqual([]);
       expect(probeRetention(env.host).transient).toMatchObject({
@@ -2431,16 +2417,15 @@ describe("host:time operation failure and execution control", () => {
         env.clock.advanceTo(1100);
         env.clock.fireDue();
         const delivery = takeModuleEffects(env.host)[0]!;
+        beforeNextHistoryRead(env.host, async () => {
+          projected.resolve();
+          await proceed.promise;
+        });
         const pending = env.host.advanceAction(
           driver.arcRunId,
           driver.frontier.frontierId,
           {
             ...delivery.effect,
-            projectDialog: async () => {
-              projected.resolve();
-              await proceed.promise;
-              return dialog;
-            },
           },
         );
         const observed = pending.then(
@@ -2486,7 +2471,7 @@ describe("host:time operation failure and execution control", () => {
           const next = await env.host.advanceAction(
             driver.arcRunId,
             driver.frontier.frontierId,
-            { ...delivery.effect, projectDialog: projectorFor(dialog) },
+            { ...delivery.effect },
           );
           expect(
             next.kind === "action" && next.frontier.traversals[0]?.state,
@@ -2570,15 +2555,9 @@ describe("host:time recording boundaries", () => {
     async (kind) => {
       const dir = await mkdtemp(join(tmpdir(), "arcade-module-recovery-"));
       const clock = makeControlledTime();
-      const store =
-        kind === "memory"
-          ? new InMemoryArcHostStore()
-          : new JsonFileArcHostStore({ dir: join(dir, "host") });
-      const replayStore =
-        kind === "memory"
-          ? new InMemoryReplayStore()
-          : new JsonFileReplayStore({ dir: join(dir, "replay") });
-      let host = await createTestArcHost({ store, replayStore, ...clock });
+      const stores = replayStores(kind, dir);
+      const { store, replayStore } = stores;
+      let host = await createTestArcHost({ ...stores, ...clock });
       const put = store.putState.bind(store);
       try {
         await host.registerArc(
@@ -2594,15 +2573,15 @@ describe("host:time recording boundaries", () => {
         };
         clock.advanceTo(1100);
         clock.fireDue();
-        await expect(first.deliverEffects({ dialog })).rejects.toThrow(
+        await expect(first.deliverEffects()).rejects.toThrow(
           "result commit failed",
         );
         expect(await store.getState(arcRunKey(first.arcRunId))).toEqual(before);
         expect(probeRetention(host).transient.actioning).toBe(0);
         await host.stop();
         store.putState = put;
-        host = await createTestArcHost({ store, replayStore, ...clock });
-        const restored = await beginDriver(host, first.arcRunId, dialog);
+        host = await createTestArcHost({ ...stores, ...clock });
+        const restored = await beginDriver(host, first.arcRunId);
         expect(restored.frontier.tasks[0]?.kind).toBe("instruction");
         const record = (await store.getState(arcRunKey(first.arcRunId)))!
           .hostModules.calls[0]!;
@@ -2640,13 +2619,13 @@ describe("host:time recording boundaries", () => {
       const id = pending.hostModules.calls[0]!.call.hostCallId;
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await first.deliverEffects({ dialog });
+      await first.deliverEffects();
       const fork = await env.host.rewind(first.arcRunId, pending.position);
       expect(
         (await env.store.getState(arcRunKey(fork.arcRunId)))?.hostModules
           .calls[0]?.effects,
       ).toEqual([]);
-      const resumed = await beginDriver(env.host, fork.arcRunId, dialog);
+      const resumed = await beginDriver(env.host, fork.arcRunId);
       expect(resumed.frontier.tasks[0]?.kind).toBe("instruction");
       expect(
         (await env.store.getState(arcRunKey(fork.arcRunId)))?.hostModules
@@ -2681,16 +2660,16 @@ describe("host:time recording boundaries", () => {
       expect(
         (await env.store.getState(arcRunKey(fork.arcRunId)))?.hostModules.calls,
       ).toEqual([]);
-      const next = await beginDriver(env.host, fork.arcRunId, dialog);
+      const next = await beginDriver(env.host, fork.arcRunId);
       const fresh = (await env.store.getState(arcRunKey(fork.arcRunId)))!
         .hostModules.calls[0]!;
       expect(fresh.call.hostCallId).not.toBe(original.call.hostCallId);
       expect(fresh.call.moduleData).toEqual({ deadlineMillis: 2100 });
       env.clock.advanceTo(2100);
       env.clock.fireDue();
-      expect(
-        (await next.deliverEffects({ dialog })).driver.frontier.tasks[0]?.kind,
-      ).toBe("instruction");
+      expect((await next.deliverEffects()).driver.frontier.tasks[0]?.kind).toBe(
+        "instruction",
+      );
       expect(
         (await env.store.getState(arcRunKey(first.arcRunId)))?.hostModules
           .calls[0],
@@ -2789,14 +2768,12 @@ it("time.hub retains an interruption when pause wins during its dialog projectio
         paused
       )
         return advance(runId, frontierId, input);
+      beforeNextHistoryRead(env.host, async () => {
+        await workerHub.requestPause(runId);
+        paused = true;
+      });
       return advance(runId, frontierId, {
         ...input,
-        projectDialog: async (view) => {
-          const projected = await input.projectDialog(view);
-          await workerHub.requestPause(runId);
-          paused = true;
-          return projected;
-        },
       });
     },
   );
@@ -2876,7 +2853,7 @@ it("time.replay retains a completed registration and starts only the changed pen
       handoffCheckpoint(jumped.regenerated).hostModules.calls[0]!.effects,
     ).toEqual(original.hostModules.calls[0]!.effects);
     expect(env.clock.pendingCount).toBe(handles);
-    const continued = await beginDriver(env.host, jumped.arcRunId, dialog);
+    const continued = await beginDriver(env.host, jumped.arcRunId);
     const retained = (await env.store.getState(arcRunKey(jumped.arcRunId)))!
       .hostModules.calls;
     expect(retained).toHaveLength(2);
@@ -2891,15 +2868,15 @@ it("time.replay retains a completed registration and starts only the changed pen
     env.clock.advanceTo(1100);
     env.clock.fireDue();
     expect(
-      (await pending.deliverEffects({ dialog })).driver.frontier.briefs
-        .instructions[0]?.text,
+      (await pending.deliverEffects()).driver.frontier.briefs.instructions[0]
+        ?.text,
     ).toBe("after");
     expect(continued.frontier.status).toBe("blocked");
     env.clock.advanceTo(1250);
     env.clock.fireDue();
     expect(
-      (await continued.deliverEffects({ dialog })).driver.frontier.briefs
-        .instructions[0]?.text,
+      (await continued.deliverEffects()).driver.frontier.briefs.instructions[0]
+        ?.text,
     ).toBe("after");
   } finally {
     await env.host.stop();
@@ -2981,7 +2958,7 @@ it("time.replay retains admitted interruption and a sleep hidden by a divergent 
     const pending = await beginActivatedDriver(env.host, dialog);
     env.clock.advanceTo(1100);
     env.clock.fireDue();
-    const catching = (await pending.deliverEffects({ dialog })).driver;
+    const catching = (await pending.deliverEffects()).driver;
     expect(catching.frontier.briefs.judgments[0]?.question).toBe("old catch");
     const original = (await env.store.getState(arcRunKey(pending.arcRunId)))!;
     const sleep = original.hostModules.calls.find(
@@ -3005,13 +2982,12 @@ it("time.replay retains admitted interruption and a sleep hidden by a divergent 
         (event) => event.kind === "run:interruption-occurred",
       ),
     ).toEqual([]);
-    const resumed = await beginDriver(env.host, jumped.arcRunId, dialog);
+    const resumed = await beginDriver(env.host, jumped.arcRunId);
     expect(resumed.frontier.briefs.judgments[0]?.question).toBe("new catch");
     env.clock.advanceTo(1200);
     env.clock.fireDue();
     const after = (
       await resumed.advance({
-        dialog,
         input: {
           reports: [
             {
@@ -3082,19 +3058,16 @@ it.each(["accepted", "rejected"] as const)(
         host,
         await host.begin({
           principal: "owner",
-          projectDialog: projectorFor(secondDialog),
+          message: userMessage(secondDialog),
         }),
-        secondDialog,
       );
       const handshake = expectSoleHandshake(selection);
-      const resolved = await host.resolveHandshake(
-        handshake.handshakeId,
-        { runChoice: { action: "join", arcRunId: first.arcRunId } },
-        { projectDialog: projectorFor(secondDialog) },
-      );
+      const resolved = await host.resolveHandshake(handshake.handshakeId, {
+        runChoice: { action: "join", arcRunId: first.arcRunId },
+      });
       if (resolved.status !== "ok")
         throw new Error("Expected accepted re-entry.");
-      await drainModuleEffects(host, [resolved.step], secondDialog);
+      await drainModuleEffects(host, [resolved.step]);
       const original = (await store.getState(arcRunKey(first.arcRunId)))!;
       expect(original.reactivationCount).toBe(1);
       await host.registerArc(

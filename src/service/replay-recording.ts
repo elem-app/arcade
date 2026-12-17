@@ -2,7 +2,6 @@ import type {
   ActionBrief,
   ArcRef,
   ArcTraversalSet,
-  Dialog,
   TerminalBrief,
   TriggerBrief,
 } from "@elem-app/arc/runtime";
@@ -13,6 +12,7 @@ import {
   type ActionBriefStep,
   type ActionReplayPosition,
   type ActionReportStep,
+  type HistoryRange,
   type ReplayCheckpoint,
   type TerminalBriefStep,
   type TriggerBriefStep,
@@ -24,13 +24,13 @@ import {
 /** Build detached execution records without retaining runtime brief identities. */
 export function recordTriggerStart(
   position: TriggerReplayPosition,
-  dialog: Dialog,
+  historyRange: HistoryRange,
   arcRefs?: readonly ArcRef[],
 ): TriggerStartStep {
   return structuredClone({
     kind: "trigger-start",
     position,
-    dialog,
+    historyRange,
     ...(arcRefs && { arcRefs }),
   });
 }
@@ -39,13 +39,11 @@ export function recordTriggerStart(
 export function recordTriggerOutput(
   position: TriggerReplayPosition,
   brief: TriggerBrief,
-  dialog: Dialog,
   hostModules: HostModuleState,
 ): TriggerBriefStep {
   return structuredClone({
     kind: "trigger-brief",
     position,
-    dialog,
     brief: stripBrief(brief),
     hostModules,
   });
@@ -56,32 +54,35 @@ export function recordActionSeed(
   position: ActionReplayPosition,
   traversals: ArcTraversalSet,
   hostModules: HostModuleState,
+  historyLength: number,
 ): ReplayCheckpoint {
-  return structuredClone({ position, traversals, hostModules });
+  return structuredClone({
+    position,
+    traversals,
+    hostModules,
+    historyLength,
+  });
 }
 
 /** Store an action or terminal brief at its output position. Its traversals belong to the checkpoint. */
 export function recordActionOutput(
   position: ActionReplayPosition,
   brief: ActionBrief | TerminalBrief,
-  dialog: Dialog,
 ): ActionBriefStep | TerminalBriefStep {
   return brief.canProgress
     ? structuredClone({
         kind: "action-brief",
         position,
-        dialog,
         brief: stripBrief(brief),
       })
     : structuredClone({
         kind: "terminal-brief",
         position,
-        dialog,
         brief: stripBrief(brief),
       });
 }
 
-/** Detach a submitted report together with its Dialog, origin and any host effect. */
+/** Detach a submitted report together with its origin and any host effect. */
 export function recordReport<T extends ActionReportStep | TriggerReportStep>(
   step: T,
 ): T {

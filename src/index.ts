@@ -81,6 +81,11 @@ export type {
   HandshakeResolution,
 } from "./types/handshake.js";
 export type {
+  HistoryEntry,
+  HistoryMessage,
+  HistoryParty,
+} from "./types/history.js";
+export type {
   HostCall,
   HostCallAck,
   HostCallRecord,
@@ -94,7 +99,6 @@ export type {
   ArcHostStep,
   ArcRunView,
   BeginInput,
-  DialogProjector,
   FreezeRunResult,
   RemoveRunResult,
   ResolvedDocumentSnapshot,
@@ -121,6 +125,7 @@ export type {
   ActionReplayPosition,
   CompatibleReplay,
   FailedReplay,
+  HistoryRange,
   JumpedReplay,
   RegeneratedReplay,
   ReplayCheckpoint,

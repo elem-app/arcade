@@ -255,6 +255,7 @@ describe("Concurrent production dispatch", () => {
         ? new JsonFileWorkEventStore(storePaths.events)
         : new InMemoryWorkEventStore();
       const arcHost = await createTestArcHost({
+        historyStore,
         store: fileBacked
           ? new JsonFileArcHostStore(storePaths.host)
           : new InMemoryArcHostStore(),
@@ -276,7 +277,6 @@ describe("Concurrent production dispatch", () => {
       };
       const { workerHub } = makeWorkerHub({
         arcHost,
-        historyStore,
         workers: { researcher: worker },
         routineDiagnosticsDir: join(directory, "diagnostics"),
       });

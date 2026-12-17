@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { historyFor, userMessage } from "./work-event-fixtures.js";
 
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toNodeRef } from "@elem-app/arc/runtime";
@@ -14,7 +15,6 @@ import {
 } from "./work-event-fixtures.js";
 
 import {
-  DEFAULT_WORKER_ROLE,
   InMemoryArcHostStore,
   JsonFileArcHostStore,
   arcRunKey,
@@ -31,7 +31,6 @@ import {
   expectSoleDriver,
   expectSoleTrigger,
   observeSnapshotReads,
-  projectorFor,
 } from "./arc-host-helpers.js";
 import {
   ALICE_OWNER,
@@ -106,7 +105,7 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
         const probe = expectSoleTrigger(
           await host.begin({
             principal: ALICE_OWNER,
-            projectDialog: projectorFor(snapshotDialog),
+            message: userMessage(snapshotDialog),
           }),
         );
         const ref = toNodeRef("trigger-cache", ["Main"]);
@@ -458,7 +457,7 @@ ${roots === "ambiguous roots" ? 'function Other() { this.trigger = () => judge("
       );
       const [step] = await host.begin({
         principal: ALICE_OWNER,
-        projectDialog: projectorFor(snapshotDialog),
+        message: userMessage(snapshotDialog),
       });
       if (step?.kind !== "trigger" && step?.kind !== "action")
         throw new Error("Expected live session");
@@ -615,7 +614,7 @@ function Third() {
     const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
     const [step] = await host.begin({
       principal: ALICE_OWNER,
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     if (step?.kind !== "trigger") throw new Error("Expected trigger work");
     expect(step.frontier.tasks).toHaveLength(1);
@@ -668,7 +667,7 @@ function Third() {
       const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
       const [step] = await host.begin({
         principal: ALICE_OWNER,
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       });
       if (step?.kind !== "handshake") throw new Error("Expected handshake");
       const id = step.arcRunId;
@@ -691,11 +690,9 @@ function Third() {
         if (fail) throw new Error("commit failed");
         await put(key, state);
       };
-      const resolving = host.resolveHandshake(
-        step.handshakeId,
-        { workspace: "/tmp/preparing-view" },
-        { projectDialog: projectorFor(dialog) },
-      );
+      const resolving = host.resolveHandshake(step.handshakeId, {
+        workspace: "/tmp/preparing-view",
+      });
       const completed = resolving.then(
         (value) => ({ value }),
         (error) => ({ error }),
@@ -765,7 +762,7 @@ function Third() {
     const steps = await host.begin({
       principal: ALICE_OWNER,
       activationPolicy: "choose",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     const first = steps[0];
     if (first?.kind !== "handshake") throw new Error("Expected arc choice");
@@ -777,11 +774,9 @@ function Third() {
         observed = true;
       }
     });
-    const next = await host.resolveHandshake(
-      first.handshakeId,
-      { arcChoice: { activate: true } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const next = await host.resolveHandshake(first.handshakeId, {
+      arcChoice: { activate: true },
+    });
     expect(observed).toBe(true);
     expect(next).toMatchObject({ status: "ok", step: { kind: "handshake" } });
     expect(await host.getRunView(id)).toMatchObject({ stage: "handshaking" });
@@ -804,7 +799,7 @@ function Main() {
       "semantic",
     ]);
     const id = driver.frontier.briefs.judgments[0]!.id;
-    const applying = await advanceView(driver, dialog, {
+    const applying = await advanceView(driver, {
       instructionCoverage: {},
       reports: [
         { outcome: "completed", semantic: { judgments: { [id]: true } } },
@@ -847,7 +842,7 @@ function Main() {
       expect(instruction.guidance).toEqual([
         "Use the current completion criteria.",
       ]);
-      const postcheck = await advanceView(driver, dialog, {
+      const postcheck = await advanceView(driver, {
         reports: [],
         instructionCoverage: { [taskId(instruction)]: "applied" },
       });
@@ -901,7 +896,7 @@ function Main() {
       const [pending, applied] = task.briefIds;
       if (!pending || !applied)
         throw new Error("Expected two instruction IDs.");
-      await advanceView(driver, snapshotDialog, {
+      await advanceView(driver, {
         reports: [],
         instructionCoverage: { [pending]: "ignored", [applied]: "applied" },
       });
@@ -943,7 +938,7 @@ function Main() {
     expect(begun.tasks.some((task) => task.kind === "instruction")).toBe(true);
     expect(begun.briefs.judgments).toHaveLength(1);
 
-    const deflected = await advanceView(driver, dialog, {
+    const deflected = await advanceView(driver, {
       instructionCoverage: {},
       reports: [
         {
@@ -998,7 +993,7 @@ function Main() {
       }),
     );
 
-    const postcheck = await advanceView(driver, dialog, {
+    const postcheck = await advanceView(driver, {
       reports: [],
       instructionCoverage: {
         [taskId(firstInstruction!)]: "applied",
@@ -1009,7 +1004,6 @@ function Main() {
 
     const repeated = await advanceView(
       new StepDriver(arcHost, { ...driver.step, frontier: postcheck }),
-      dialog,
       {
         instructionCoverage: {},
         reports: [
@@ -1039,7 +1033,6 @@ function Main() {
 
     const repeatedPostcheck = await advanceView(
       new StepDriver(arcHost, { ...driver.step, frontier: repeated }),
-      dialog,
       {
         reports: [],
         instructionCoverage: {
@@ -1081,7 +1074,7 @@ function Main() {
       (task) => task.kind === "instruction",
     );
 
-    const postcheck = await advanceView(driver, dialog, {
+    const postcheck = await advanceView(driver, {
       reports: [],
       instructionCoverage: {
         [taskId(firstInstruction!)]: "applied",
@@ -1552,26 +1545,22 @@ function Main() {
       }),
     ]);
 
-    const committed = await advanceView(
-      driver,
-      { cursor: { user: 0, self: 0 }, lastTurns: [] },
-      {
-        instructionCoverage: {},
-        reports: [
-          {
-            outcome: "completed",
-            semantic: {
-              observations: {
-                [begun.briefs.observations[0]!.id]: {
-                  status: "resolved",
-                  value: "warm",
-                },
+    const committed = await advanceView(driver, {
+      instructionCoverage: {},
+      reports: [
+        {
+          outcome: "completed",
+          semantic: {
+            observations: {
+              [begun.briefs.observations[0]!.id]: {
+                status: "resolved",
+                value: "warm",
               },
             },
           },
-        ],
-      },
-    );
+        },
+      ],
+    });
 
     expect(committed.status).toBe("ready");
     expect(committed.tasks).toEqual([
@@ -1611,28 +1600,24 @@ function Main() {
       }),
     ]);
 
-    const committed = await advanceView(
-      driver,
-      { cursor: { user: 0, self: 0 }, lastTurns: [] },
-      {
-        instructionCoverage: {},
-        reports: [
-          {
-            outcome: "completed",
-            semantic: {
-              observations: {
-                [begun.briefs.observations[0]!.id]: {
-                  fields: {
-                    interest: { status: "resolved", value: "warm" },
-                    mood: { status: "resolved", value: "high" },
-                  },
+    const committed = await advanceView(driver, {
+      instructionCoverage: {},
+      reports: [
+        {
+          outcome: "completed",
+          semantic: {
+            observations: {
+              [begun.briefs.observations[0]!.id]: {
+                fields: {
+                  interest: { status: "resolved", value: "warm" },
+                  mood: { status: "resolved", value: "high" },
                 },
               },
             },
           },
-        ],
-      },
-    );
+        },
+      ],
+    });
 
     // The whole group commits atomically, so both cells are readable in the
     // instruction the runtime reaches next.
@@ -1694,32 +1679,28 @@ function Main() {
       },
     });
 
-    const committed = await advanceView(
-      driver,
-      { cursor: { user: 0, self: 0 }, lastTurns: [] },
-      {
-        instructionCoverage: {},
-        reports: [
-          {
-            outcome: "completed",
-            semantic: {
-              observations: {
-                [begun.briefs.observations[0]!.id]: {
-                  status: "resolved",
-                  value: {
-                    destination: "Kyoto",
-                    stops: [
-                      { city: "Osaka", nights: 2 },
-                      { city: "Nara", nights: 1 },
-                    ],
-                  },
+    const committed = await advanceView(driver, {
+      instructionCoverage: {},
+      reports: [
+        {
+          outcome: "completed",
+          semantic: {
+            observations: {
+              [begun.briefs.observations[0]!.id]: {
+                status: "resolved",
+                value: {
+                  destination: "Kyoto",
+                  stops: [
+                    { city: "Osaka", nights: 2 },
+                    { city: "Nara", nights: 1 },
+                  ],
                 },
               },
             },
           },
-        ],
-      },
-    );
+        },
+      ],
+    });
 
     expect(committed.status).toBe("ready");
     expect(committed.tasks).toEqual([
@@ -1763,8 +1744,15 @@ function Main() {
         return next;
       });
     try {
-      const updated = { ...snapshotDialog, view: "updated" };
-      const next = await advanceView(driver, updated, {
+      await host.recordMessage(driver.arcRunId, userMessage("updated"));
+      const updated: Dialog = {
+        cursor: { user: 2, self: 0 },
+        lastTurns: [
+          ...initial.dialog.lastTurns,
+          { role: "user", message: "updated" },
+        ],
+      };
+      const next = await advanceView(driver, {
         reports: [],
         instructionCoverage: { [id]: "applied" },
       });
@@ -1822,7 +1810,7 @@ function Main() {
   });
 });
 
-describe("transitions and view rotation", () => {
+describe("transitions and dialog projection", () => {
   const VIEW_SOURCE = `"arc";
 function Main() {
   this.trigger = () => { return true; };
@@ -1835,13 +1823,19 @@ function Main() {
       }
     };
 
-    $instruct(\`review work\`);  }
+    $instruct(\`review work\`);
+    $instruct("follow up");
+  }
 }`;
 
   const DEFAULT_VIEW: Dialog = {
     cursor: { user: 1, self: 0 },
     lastTurns: [{ role: "user", message: "hello" }],
   };
+  const reviewerMessage = {
+    ...userMessage("approve"),
+    to: { kind: "role", role: "reviewer" },
+  } as const;
   const REVIEWER_VIEW: Dialog = {
     cursor: { user: 1, self: 0 },
     lastTurns: [{ role: "user", message: "approve" }],
@@ -1879,17 +1873,12 @@ function Main() {
 }
 `,
     );
-    const requested: string[] = [];
     const steps = await arcHost.begin({
       principal: ALICE_OWNER,
-      projectDialog: async ({ roleId }) => {
-        requested.push(roleId);
-        return roleId === "reviewer" ? REVIEWER_VIEW : DEFAULT_VIEW;
-      },
+      message: reviewerMessage,
     });
 
     const step = expectSoleDriver(steps);
-    expect(requested).toEqual([DEFAULT_WORKER_ROLE, "reviewer"]);
     expect(step.frontier.tasks).toEqual([
       expect.objectContaining({
         kind: "instruction",
@@ -1899,21 +1888,16 @@ function Main() {
     ]);
   });
 
-  it("rotates the settle view to the entered node's worker role", async () => {
+  it("projects the entered node's role for its guard and work", async () => {
     const arcHost = await makeArcHostWithSource("review", VIEW_SOURCE);
-    const requested: string[] = [];
     const steps = await arcHost.begin({
       principal: ALICE_OWNER,
-      projectDialog: async ({ roleId }) => {
-        requested.push(roleId);
-        return roleId === "reviewer" ? REVIEWER_VIEW : DEFAULT_VIEW;
-      },
+      message: reviewerMessage,
     });
 
     // The reviewer node's guard passes only under the reviewer projection —
     // the default view never contains "approve".
     const step = expectSoleDriver(steps);
-    expect(requested).toContain("reviewer");
     expect(
       step.frontier.tasks.some(
         (task) =>
@@ -1928,32 +1912,42 @@ function Main() {
     ).toBe(true);
   });
 
-  it("projects the stationary report-time view for the run's current position", async () => {
+  it("refreshes the same role’s dialog on the next report", async () => {
     const arcHost = await makeArcHostWithSource("review", VIEW_SOURCE);
     const steps = await arcHost.begin({
       principal: ALICE_OWNER,
-      projectDialog: async ({ roleId }) =>
-        roleId === "reviewer" ? REVIEWER_VIEW : DEFAULT_VIEW,
+      message: reviewerMessage,
     });
     const step = expectSoleDriver(steps);
 
-    // The run rests at the reviewer node's instruction; a later advance must
-    // derive that position's worker role before its first report.
-    const requested: string[] = [];
-    await arcHost.advanceAction(step.arcRunId, step.frontier.frontierId, {
-      reports: [],
-      projectDialog: async ({ roleId }) => {
-        requested.push(roleId);
-        return roleId === "reviewer" ? REVIEWER_VIEW : DEFAULT_VIEW;
-      },
-      instructionCoverage: Object.fromEntries(
-        step.frontier.briefs.instructions.map((item) => [
-          item.id,
-          "applied" as const,
-        ]),
-      ),
+    const before = await arcHost.getRunView(step.arcRunId);
+    await arcHost.recordMessage(step.arcRunId, {
+      ...reviewerMessage,
+      content: "approve again",
     });
-    expect(requested[0]).toBe("reviewer");
+    expect(await arcHost.getRunView(step.arcRunId)).toEqual(before);
+    const next = await arcHost.advanceAction(
+      step.arcRunId,
+      step.frontier.frontierId,
+      {
+        reports: [],
+
+        instructionCoverage: Object.fromEntries(
+          step.frontier.briefs.instructions.map((item) => [
+            item.id,
+            "applied" as const,
+          ]),
+        ),
+      },
+    );
+    expect(expectSoleDriver([next]).frontier.tasks[0]?.dialog).toEqual({
+      ...REVIEWER_VIEW,
+      cursor: { user: 2, self: 0 },
+      lastTurns: [
+        ...REVIEWER_VIEW.lastTurns,
+        { role: "user", message: "approve again" },
+      ],
+    });
   });
 
   it("carries transition metadata from the run's immutable snapshot", async () => {
@@ -1978,7 +1972,7 @@ function Main() {
     const begun = expectSoleDriver(
       await first.begin({
         principal: ALICE_OWNER,
-        projectDialog: projectorFor(DEFAULT_VIEW),
+        message: userMessage(DEFAULT_VIEW),
       }),
     );
     const second = await createTestArcHost({ store });
@@ -2024,7 +2018,7 @@ function Main() {
     const dialog = DEFAULT_VIEW;
     const steps = await arcHost.begin({
       principal: ALICE_OWNER,
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     });
     const step = expectSoleDriver(steps);
     // 20 guard-less children: one entry and one exit transition each.
@@ -2044,7 +2038,7 @@ function Main() {
     const dialog = DEFAULT_VIEW;
     const steps = await arcHost.begin({
       principal: ALICE_OWNER,
-      projectDialog: async () => dialog,
+      message: userMessage(dialog),
     });
     const step = expectSoleDriver(steps);
     expect(step.frontier.status).toBe("poisoned");
@@ -2057,26 +2051,15 @@ function Main() {
     ).toBe(true);
   });
 
-  it("poisons the frontier when the projector fails at a transition", async () => {
+  it("rejects activation when the host cannot read history", async () => {
     const arcHost = await makeArcHostWithSource("review", VIEW_SOURCE);
-    const steps = await arcHost.begin({
-      principal: ALICE_OWNER,
-      projectDialog: async ({ roleId }) => {
-        if (roleId === "reviewer") {
-          throw new Error("history store unavailable");
-        }
-        return DEFAULT_VIEW;
-      },
-    });
-    const step = expectSoleDriver(steps);
-    expect(step.frontier.status).toBe("poisoned");
-    expect(
-      step.frontier.issues.some(
-        (issue) =>
-          issue.kind === "poisoned-traversal" &&
-          issue.reasonCode === "dialog-projection-failed",
-      ),
-    ).toBe(true);
+    vi.spyOn(historyFor(arcHost), "endCursor").mockRejectedValueOnce(
+      new Error("history store unavailable"),
+    );
+    await expect(
+      arcHost.begin({ principal: ALICE_OWNER, message: reviewerMessage }),
+    ).rejects.toThrow("history store unavailable");
+    expect(await arcHost.listRunViews()).toEqual([]);
   });
 });
 
@@ -2116,7 +2099,6 @@ it("commits schema-validated Union answers through the Arcade adapter into Arc",
   });
   driver = (
     await driver.advance({
-      dialog,
       input: { instructionCoverage: {}, reports: [pending] },
     })
   ).driver;
@@ -2139,7 +2121,7 @@ it("commits schema-validated Union answers through the Arcade adapter into Arc",
       },
     },
   });
-  const committed = await advanceView(driver, dialog, {
+  const committed = await advanceView(driver, {
     instructionCoverage: {},
     reports: [report],
   });
@@ -2177,7 +2159,7 @@ it("commits a schema-validated workspace Artifact through the Arcade adapter", a
   });
   for (const value of [".", {}, { $path: ".", extra: true }])
     expect(() => contract.parse(result(value))).toThrow();
-  const view = await advanceView(driver, dialog, {
+  const view = await advanceView(driver, {
     instructionCoverage: {},
     reports: [contract.parse(result({ $path: "." }))],
   });

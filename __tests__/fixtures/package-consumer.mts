@@ -6,7 +6,6 @@ import type {
   ArcadeConfigInput,
   ArcHostStep,
   Backend,
-  DialogProjector,
   RawWorkerSlot,
   RoutineContext,
   StartArcadeOptions,
@@ -149,12 +148,14 @@ type Contract = [
 
 function checkPublicCalls(
   host: Host,
-  projectDialog: DialogProjector,
+  message: api.HistoryMessage,
   raw: RawWorkerSlot,
 ) {
-  const skip = { skip: { frontierId: "turn" }, projectDialog };
+  host.begin({ principal: "owner", message });
+  host.recordMessage("run", message);
+  const skip = { skip: { frontierId: "turn" } };
   host.advanceTrigger("run", skip);
-  host.advanceTrigger("run", { reports: [], projectDialog });
+  host.advanceTrigger("run", { reports: [] });
   // @ts-expect-error Skip and feedback are mutually exclusive.
   host.advanceTrigger("run", { ...skip, reports: [] });
   // @ts-expect-error Skip requires the current frontier ID.

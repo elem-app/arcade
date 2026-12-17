@@ -13,7 +13,6 @@ import {
 import {
   DEFAULT_WORKER_ROLE,
   InMemoryArcHostStore,
-  InMemoryHistoryStore,
   arcRunKey,
   probeRetention,
   type ArcRunId,
@@ -63,9 +62,7 @@ describe("Routines, dialog projection, and work events", () => {
     });
   });
 
-  it("projects each dispatched task's dialog for its own worker role", async () => {
-    // The first routine stands in for audience traffic recorded before the
-    // second routine dispatches.
+  it("preserves the host dialog at dispatch and projects new messages on the next advance", async () => {
     const arcHost = await makeArcHostWithSource(
       "watch",
       `"arc";
@@ -76,33 +73,30 @@ function Watch() {
   $instruct(\`Watch for updates.\`);
 }`,
     );
-    const historyStore = new InMemoryHistoryStore();
-    const at = "2026-05-21T00:00:00.000Z";
+    const begin = arcHost.begin.bind(arcHost);
+    vi.spyOn(arcHost, "begin").mockImplementationOnce(async (input) => {
+      const steps = await begin(input);
+      const step = steps[0];
+      if (step?.kind !== "action") throw new Error("Expected an action task");
+      // Both writes commit after the host creates the task, before the hub sees it.
+      for (const [role, content] of [
+        ["researcher", "approved"],
+        ["other-role", "secret"],
+      ] as const) {
+        await arcHost.recordMessage(step.arcRunId, {
+          from: { kind: "audience", name: "supervisor", ofRole: role },
+          to: { kind: "role", role: role },
+          content,
+        });
+      }
+      return steps;
+    });
     const received: Task[] = [];
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: {
         researcher: async (task) => {
           received.push(task);
-          if (received.length === 1) {
-            await historyStore.appendEntry(task.arcRunId, {
-              from: { kind: "audience", name: "supervisor", ofRole: task.role },
-              to: { kind: "role", id: task.role },
-              content: "approved",
-              at,
-            });
-            await historyStore.appendEntry(task.arcRunId, {
-              from: {
-                kind: "audience",
-                name: "supervisor",
-                ofRole: "other-role",
-              },
-              to: { kind: "role", id: "other-role" },
-              content: "secret",
-              at,
-            });
-          }
           return { outcome: "completed" };
         },
       },
@@ -111,8 +105,11 @@ function Watch() {
     await submitActivation(workerHub, "watch it");
     await waitFor(() => received.length === 2);
 
-    // The worker sees the principal's shared turn and its own forwarded audience
-    // reply, but not another role's scoped traffic.
+    expect(received[0]?.dialog).toEqual({
+      view: "researcher",
+      cursor: { user: 1, self: 0 },
+      lastTurns: [{ role: "user", message: "watch it" }],
+    });
     expect(received[1]?.dialog.lastTurns).toEqual([
       { role: "user", message: "watch it" },
       { role: "self", message: "(forwarded from supervisor) approved" },
@@ -136,8 +133,6 @@ function Watch() {
     expect(advanceInputs[0]).toMatchObject({ reports: [] });
     expectAppliedCoverage(advanceInputs[0]);
     expect(worker).toHaveBeenCalledWith(
-      // The dispatched task's dialog is re-projected for the worker's own role,
-      // so it carries that role's view stamp.
       expect.objectContaining({
         kind: "instruction",
         role: "researcher",
@@ -701,7 +696,7 @@ function Main() {
   function B() {
     this.hostParams = { workerRole: "researcher" };
     this.guard = () => {
-      if (!/token-42/.test(Dialog.lastTurns(6))) {
+      if (Dialog.lastTurns(1) != [{ role: "self", message: "token-42" }]) {
         return State.SKIPPED;
       }
     };

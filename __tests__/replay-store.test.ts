@@ -25,7 +25,6 @@ function actionBriefStep(
   return {
     kind: "action-brief",
     position: { stage: "action", index, reactivationCount },
-    dialog: { cursor: { user: 0, self: 0 }, lastTurns: [] },
     brief: {
       active,
       canProgress: true,
@@ -44,7 +43,6 @@ function triggerBriefStep(index: number): ReplayStep {
     kind: "trigger-brief",
     hostModules: { calls: [] },
     position: { stage: "trigger", index, reactivationCount: 0 },
-    dialog: { cursor: { user: 0, self: 0 }, lastTurns: [] },
     brief: {
       deps: [],
       issues: [],
@@ -60,7 +58,6 @@ function terminalBriefStep(index: number): ReplayStep {
   return {
     kind: "terminal-brief",
     position: { stage: "action", index, reactivationCount: 0 },
-    dialog: { cursor: { user: 0, self: 0 }, lastTurns: [] },
     brief: {
       canProgress: false,
       root: "arc:s:A",
@@ -73,6 +70,7 @@ function terminalBriefStep(index: number): ReplayStep {
 function checkpoint(index: number, reactivationCount = 0): ReplayCheckpoint {
   return {
     position: { stage: "action", index, reactivationCount },
+    historyLength: 1,
     traversals: [],
     hostModules: { calls: [] },
   };
@@ -82,10 +80,7 @@ async function exercise(store: ReplayStore): Promise<void> {
   const start: ReplayStep = {
     kind: "trigger-start",
     position: { stage: "trigger", index: 0, reactivationCount: 0 },
-    dialog: {
-      cursor: { user: 1, self: 0 },
-      lastTurns: [{ role: "user", message: "start" }],
-    },
+    historyRange: { start: 0, end: 1 },
     arcRefs: ["arc:s:A"],
   };
   await store.appendStep(RUN, start);
@@ -203,6 +198,7 @@ describe("ReplayStore implementations", () => {
       store.putCheckpoint(RUN, {
         position: { stage: "action", index: 0, reactivationCount: 0 },
         hostModules: { calls: [] },
+        historyLength: 1,
         traversals: [
           { ref: "arc:s:A" },
         ] as unknown as ReplayCheckpoint["traversals"],

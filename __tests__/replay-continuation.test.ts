@@ -7,11 +7,8 @@ import { expect, it, vi } from "vitest";
 
 import {
   arcRunKey,
+  DEFAULT_WORKER_ROLE,
   handoffCheckpoint,
-  InMemoryArcHostStore,
-  InMemoryReplayStore,
-  JsonFileArcHostStore,
-  JsonFileReplayStore,
   type CompatibleReplay,
   type FailedReplay,
   type ReplayStep,
@@ -21,11 +18,19 @@ import {
   beginDriver,
   expectSoleHandshake,
   observeSnapshotReads,
-  projectorFor,
   type StepDriver,
 } from "./arc-host-helpers.js";
-import { makeReplayHost, REPLAY_OWNER, userDialog } from "./replay-helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import {
+  makeReplayHost,
+  REPLAY_OWNER,
+  replayStores,
+  userDialog,
+} from "./replay-helpers.js";
+import {
+  createTestArcHost,
+  historyFor,
+  userMessage,
+} from "./work-event-fixtures.js";
 
 const source = (body: string) =>
   parse(`"arc"; function Main() { this.trigger = () => true; ${body} }`);
@@ -39,13 +44,9 @@ function compatible(result: CompatibleReplay | FailedReplay): CompatibleReplay {
   if (result.status !== "compatible") throw new Error(result.reason);
   return result;
 }
-async function complete(
-  driver: StepDriver,
-  view = dialog,
-): Promise<StepDriver> {
+async function complete(driver: StepDriver): Promise<StepDriver> {
   return (
     await driver.advance({
-      dialog: view,
       input: {
         reports: [],
         instructionCoverage: Object.fromEntries(
@@ -104,25 +105,27 @@ it.each(["memory", "json"] as const)(
   "replay.jump reconstructs and repeatedly replays its divergent continuation in %s storage",
   async (kind) => {
     const dir = await mkdtemp(join(tmpdir(), "arc-replay-continuation-"));
-    const store =
-      kind === "memory"
-        ? new InMemoryArcHostStore()
-        : new JsonFileArcHostStore({ dir: join(dir, "host") });
-    const replay =
-      kind === "memory"
-        ? new InMemoryReplayStore()
-        : new JsonFileReplayStore({ dir: join(dir, "replay") });
-    let host = await createTestArcHost({ store, replayStore: replay });
+    const stores = replayStores(kind, dir);
+    const replay = stores.replayStore;
+    let host = await createTestArcHost(stores);
     try {
       await host.registerArc(
         "source",
         source('$instruct("A"); $instruct("B");'),
       );
-      const afterA = userDialog("A is done", 2);
-      const pending = await complete(
-        await beginActivatedDriver(host, dialog),
-        afterA,
-      );
+      const first = await beginActivatedDriver(host, dialog);
+      await host.recordMessage(first.arcRunId, userMessage("A is done"));
+      const afterA: typeof dialog = {
+        cursor: { user: 2, self: 0 },
+        lastTurns: [
+          ...dialog.lastTurns,
+          { role: "user", message: "A is done" },
+        ],
+      };
+      const pending = await complete(first);
+      const history = historyFor(host);
+      const prefix = await history.listEntries(first.arcRunId);
+      await host.recordMessage(first.arcRunId, userMessage("only for B"));
       await host.registerArc(
         "candidate",
         source('$instruct("A"); $instruct("C");'),
@@ -130,15 +133,28 @@ it.each(["memory", "json"] as const)(
       const jumped = await host.jump(pending.arcRunId, "arc:candidate:Main");
       if (jumped.status !== "compatible") throw new Error(jumped.reason);
       const finalOutput = jumped.regenerated.actionSteps.at(-1)!;
-      expect(finalOutput.dialog).toEqual(afterA);
+      expect(finalOutput).not.toHaveProperty("dialog");
+      expect(
+        jumped.regenerated.checkpoints.map((c) => c.historyLength),
+      ).toEqual([1, 1, 2]);
+      expect(await history.listEntries(jumped.arcRunId)).toEqual(prefix);
+      expect(await replay.listCheckpoints(jumped.arcRunId)).toEqual(
+        jumped.regenerated.checkpoints,
+      );
       expect(
         compatible(
           await host.verifyReplay(jumped.arcRunId, "arc:candidate:Main"),
         ).handoff,
       ).toBe("reproduced");
       const again = await host.jump(jumped.arcRunId, "arc:candidate:Main");
-      expect(handoffCheckpoint(compatible(again).regenerated).position).toEqual(
+      if (again.status !== "compatible") throw new Error(again.reason);
+      expect(handoffCheckpoint(again.regenerated).position).toEqual(
         position(2),
+      );
+      expect(await history.listEntries(again.arcRunId)).toEqual(prefix);
+      const earlier = await host.rewind(again.arcRunId, position(1));
+      expect(await history.listEntries(earlier.arcRunId)).toEqual(
+        prefix.slice(0, 1),
       );
       const rewound = await host.rewind(jumped.arcRunId, position(2));
       const rewindReplay = compatible(
@@ -147,16 +163,17 @@ it.each(["memory", "json"] as const)(
       expect(handoffCheckpoint(rewindReplay.regenerated).position).toEqual(
         position(2),
       );
-      const rewindDriver = await beginDriver(host, rewound.arcRunId, afterA);
+      const rewindDriver = await beginDriver(host, rewound.arcRunId);
       expect(
         rewindDriver.frontier.briefs.instructions.map((item) => item.text),
       ).toEqual(["C"]);
-      expect((await complete(rewindDriver, afterA)).frontier.status).toBe(
-        "completed",
-      );
+      expect((await complete(rewindDriver)).frontier.status).toBe("completed");
       await host.stop();
-      host = await createTestArcHost({ store, replayStore: replay });
-      const continued = await beginDriver(host, jumped.arcRunId, afterA);
+      host = await createTestArcHost(
+        kind === "json" ? replayStores(kind, dir) : stores,
+      );
+      const continued = await beginDriver(host, jumped.arcRunId);
+      expect(continued.frontier.tasks[0]?.dialog).toEqual(afterA);
       expect(
         continued.frontier.briefs.instructions.map((item) => item.text),
       ).toEqual(["C"]);
@@ -165,7 +182,7 @@ it.each(["memory", "json"] as const)(
           (step) => step.kind === "action-report",
         ),
       ).toHaveLength(1);
-      await complete(continued, afterA);
+      await complete(continued);
       // Registering current candidate material enables verification after the service restart.
       await host.registerArc(
         "candidate",
@@ -215,6 +232,117 @@ it("replay.iso discards tentative pairings when a later item in the frontier dif
   }
 });
 
+it("replay.jump projects the inherited history for a new candidate role at divergence", async () => {
+  const { host } = await makeReplayHost();
+  try {
+    await host.registerArc("source", source('$instruct("A"); $instruct("B");'));
+    const first = await beginActivatedDriver(host, dialog);
+    for (const role of ["review", "search"])
+      await host.recordMessage(first.arcRunId, {
+        ...userMessage("for " + role),
+        to: { kind: "role", role },
+      });
+    const second = await complete(first);
+    await host.recordMessage(first.arcRunId, userMessage("after B started"));
+    await complete(second);
+    await host.registerArc(
+      "candidate",
+      source(`
+      $instruct("A");
+      $enter(Review);
+      function Review(){this.hostParams={workerRole:"review"}; $instruct("C");}
+    `),
+    );
+    const jump = await host.jump(first.arcRunId, "arc:candidate:Main");
+    if (jump.status !== "compatible") throw new Error(jump.reason);
+    expect(jump.handoff).toBe("diverged");
+    expect(handoffCheckpoint(jump.regenerated).historyLength).toBe(3);
+    expect(
+      (await historyFor(host).listEntries(jump.arcRunId)).map(
+        (entry) => entry.content,
+      ),
+    ).toEqual(["first", "for review", "for search"]);
+    const live = await beginDriver(host, jump.arcRunId);
+    expect(live.frontier.tasks[0]).toMatchObject({
+      role: "review",
+      dialog: {
+        view: "review",
+        cursor: { user: 2, self: 0 },
+        lastTurns: [
+          ...dialog.lastTurns,
+          { role: "user", message: "for review" },
+        ],
+      },
+    });
+  } finally {
+    await host.stop();
+  }
+});
+
+it.each(["memory", "json"] as const)(
+  "replay.jump rejects unavailable handoff history and cleans up failed copies in %s storage",
+  async (kind) => {
+    const dir = await mkdtemp(join(tmpdir(), "jump-failure-"));
+    const stores = replayStores(kind, dir);
+    const { historyStore: history, replayStore: replay } = stores;
+    const host = await createTestArcHost(stores);
+    try {
+      await host.registerArc(
+        "source",
+        source('$instruct("A"); $instruct("B");'),
+      );
+      const first = await beginActivatedDriver(host, dialog);
+      const id = first.arcRunId;
+      await host.recordMessage(id, userMessage("second"));
+      await complete(first);
+      const sourceEntries = await history.listEntries(id);
+      const runs = await host.listRunViews();
+      const jump = () => host.jump(id, "arc:source:Main");
+      const checkpoints = await replay.listCheckpoints(id);
+      for (const historyLength of [
+        undefined,
+        -1,
+        1.5,
+        sourceEntries.length + 1,
+      ]) {
+        const invalid = structuredClone(checkpoints);
+        Reflect.set(invalid.at(-1)!, "historyLength", historyLength);
+        vi.spyOn(replay, "listCheckpoints").mockResolvedValueOnce(invalid);
+        await expect(jump()).rejects.toThrow(
+          "Checkpoint history is unavailable",
+        );
+      }
+      const append = history.appendEntry.bind(history);
+      const write = vi
+        .spyOn(history, "appendEntry")
+        .mockImplementationOnce(append)
+        .mockRejectedValueOnce(new Error("copy failed"));
+      await expect(jump()).rejects.toThrow("copy failed");
+      expect(write).toHaveBeenCalledTimes(2);
+      const failed = write.mock.calls[0]![0];
+      expect(failed).not.toBe(id);
+      expect(write.mock.calls[1]![0]).toBe(failed);
+      expect(await history.listEntries(failed)).toEqual([]);
+      expect(await replay.listCheckpoints(failed)).toEqual([]);
+      expect(await replay.listSteps(failed)).toEqual([]);
+      expect(await history.listEntries(id)).toEqual(sourceEntries);
+      const reads = vi
+        .spyOn(history, "listEntries")
+        .mockResolvedValueOnce(sourceEntries.slice(0, 1));
+      await expect(host.verifyReplay(id, "arc:source:Main")).rejects.toThrow(
+        "Checkpoint history is unavailable",
+      );
+      expect(reads).toHaveBeenCalledTimes(1);
+      reads.mockResolvedValueOnce(sourceEntries.slice(0, 1));
+      await expect(jump()).rejects.toThrow("Checkpoint history is unavailable");
+      expect(await host.listRunViews()).toEqual(runs);
+    } finally {
+      await host.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 it("replay.verify validates targets against the selected prefix and preserves earlier divergence", async () => {
   const { host } = await makeReplayHost();
   try {
@@ -236,9 +364,12 @@ it("replay.verify validates targets against the selected prefix and preserves ea
       untilPosition: position(0),
     });
     if (seedJump.status !== "compatible") throw new Error(seedJump.reason);
+    expect(await historyFor(host).listEntries(seedJump.arcRunId)).toEqual(
+      await historyFor(host).listEntries(first.arcRunId),
+    );
     expect(
       (
-        await beginDriver(host, seedJump.arcRunId, dialog)
+        await beginDriver(host, seedJump.arcRunId)
       ).frontier.briefs.instructions.map((item) => item.text),
     ).toEqual(["A"]);
     const early = compatible(
@@ -284,7 +415,6 @@ it("replay.verify bounds source reads by saved state and selects the latest equi
     const first = await beginActivatedDriver(host, dialog);
     // An accepted empty report creates a second position with identical state.
     await first.advance({
-      dialog,
       input: { reports: [], instructionCoverage: {} },
     });
     const savedSteps = await replay.listSteps(first.arcRunId);
@@ -300,7 +430,6 @@ it("replay.verify bounds source reads by saved state and selects the latest equi
     const tail: ReplayStep = {
       kind: "action-report",
       position: position(2),
-      dialog,
       report: { move: "proceed" },
       origin: "worker",
     };
@@ -308,7 +437,7 @@ it("replay.verify bounds source reads by saved state and selects the latest equi
     await replay.appendStep(first.arcRunId, {
       kind: "trigger-report",
       position: { stage: "trigger", index: 1, reactivationCount: 1 },
-      dialog,
+      historyRange: { start: 1, end: 2 },
       report: {},
       origin: "worker",
     });
@@ -454,18 +583,16 @@ it.each([
       const firstBoundary = (await replay.listCheckpoints(first.arcRunId)).at(
         -1,
       )!;
-      const secondDialog = userDialog("second", 2);
+      const secondDialog = userDialog("second");
       const handshake = expectSoleHandshake(
         await host.begin({
           principal: REPLAY_OWNER,
-          projectDialog: projectorFor(secondDialog),
+          message: userMessage(secondDialog),
         }),
       );
-      const reentry = await host.resolveHandshake(
-        handshake.handshakeId,
-        { runChoice: { action: "join", arcRunId: first.arcRunId } },
-        { projectDialog: projectorFor(secondDialog) },
-      );
+      const reentry = await host.resolveHandshake(handshake.handshakeId, {
+        runChoice: { action: "join", arcRunId: first.arcRunId },
+      });
       expect(reentry.status).toBe("ok");
       const starts = (await replay.listSteps(first.arcRunId)).filter(
         (step) => step.kind === "trigger-start",
@@ -474,12 +601,12 @@ it.each([
         {
           kind: "trigger-start",
           position: { stage: "trigger", index: 0, reactivationCount: 0 },
-          dialog,
+          historyRange: { start: 0, end: 1 },
         },
         {
           kind: "trigger-start",
           position: { stage: "trigger", index: 0, reactivationCount: 1 },
-          dialog: secondDialog,
+          historyRange: { start: 1, end: 2 },
           arcRefs: ["arc:source:Main"],
         },
       ]);
@@ -515,12 +642,17 @@ it.each([
           (step) => step.kind === "trigger-start",
         ),
       ).toEqual(starts.slice(0, count + 1));
+      const jumped = await host.jump(first.arcRunId, "arc:source:Main");
+      if (jumped.status !== "compatible") throw new Error(jumped.reason);
+      expect(
+        (await historyFor(host).listEntries(jumped.arcRunId)).map(
+          (entry) => entry.content,
+        ),
+      ).toEqual(count === 0 ? ["first"] : ["first", "second"]);
       if (edit === "later-trigger") {
         expect(handoffCheckpoint(result.regenerated).traversals).toEqual(
           firstBoundary.traversals,
         );
-        const jumped = await host.jump(first.arcRunId, "arc:source:Main");
-        if (jumped.status !== "compatible") throw new Error(jumped.reason);
         expect(await host.getRunView(jumped.arcRunId)).toMatchObject({
           lifecycle: "deflected",
         });
@@ -595,7 +727,7 @@ it("replay.jump keeps the captured candidate snapshot stable through materializa
     expect(jumped.regenerated.actionSteps.at(-1)).toMatchObject({
       brief: { instructions: [expect.objectContaining({ text: "C" })] },
     });
-    const continued = await beginDriver(host, jumped.arcRunId, dialog);
+    const continued = await beginDriver(host, jumped.arcRunId);
     expect(
       continued.frontier.briefs.instructions.map((item) => item.text),
     ).toEqual(["C"]);
@@ -666,7 +798,7 @@ it("pins rewind and jump bundle mappings independently of later registrations", 
     [jumped.arcRunId, "/tmp/jump-candidate", "candidate", "Candidate label"],
     [rewound.arcRunId, "/tmp/rewind-original", "source", "Original label"],
   ] as const) {
-    await beginDriver(restarted, id, dialog);
+    await beginDriver(restarted, id);
     expect(
       (await restarted.getRunWorkspaceContext(id)).workspaceBundle,
     ).toEqual(policy(path).bundle);
@@ -679,4 +811,492 @@ it("pins rewind and jump bundle mappings independently of later registrations", 
     expect(reads.counts()).toEqual({ state: 0, snapshot: 0, record: 0 });
   }
   await restarted.stop();
+});
+
+it("rewinds the full role history captured at deflected reentry", async () => {
+  const { host, replay } = await makeReplayHost();
+  try {
+    await host.registerArc(
+      "source",
+      parse(`"arc";
+      function Main() {
+        this.trigger = () => true;
+        this.forgetfulEntry = true;
+        this.hostParams = {workerRole:"search"};
+        $instruct("work");
+        $enter(Wait);
+        function Wait(){this.guard=()=>State.DEFLECTED;}
+      }`),
+    );
+    const first = await beginActivatedDriver(host, dialog, {
+      principal: REPLAY_OWNER,
+    });
+    const id = first.arcRunId;
+    const history = historyFor(host);
+    const before = await replay.listCheckpoints(id);
+    const message = {
+      ...userMessage("answer"),
+      to: { kind: "role" as const, role: "search" },
+    };
+    await host.recordMessage(id, message);
+    message.to.role = "review";
+    await host.recordMessage(id, { ...message, content: "other role" });
+    expect(await replay.listCheckpoints(id)).toEqual(before);
+    await complete(first);
+    expect(await host.getRunView(id)).toMatchObject({ lifecycle: "deflected" });
+    const second = userMessage("second");
+    const gate = expectSoleHandshake(
+      await host.begin({ principal: REPLAY_OWNER, message: second }),
+    );
+    expect(await history.listEntries(id)).toHaveLength(3);
+    const result = await host.resolveHandshake(gate.handshakeId, {
+      runChoice: { action: "join", arcRunId: id },
+    });
+    if (result.status !== "ok" || result.step.kind !== "action")
+      throw new Error("Expected reentry");
+    const expected = {
+      cursor: { user: 3, self: 0 },
+      view: "search",
+      lastTurns: ["first", "answer", "second"].map((message) => ({
+        role: "user",
+        message,
+      })),
+    };
+    expect(result.step.frontier.tasks[0]?.dialog).toEqual(expected);
+    const at = position(1, 1);
+    expect((await replay.listCheckpoints(id)).at(-1)).toMatchObject({
+      position: at,
+      historyLength: 4,
+    });
+    await host.recordMessage(id, userMessage("later"));
+    const fork = await host.rewind(id, at);
+    expect(
+      (await history.listEntries(fork.arcRunId)).map((entry) => entry.content),
+    ).toEqual(["first", "answer", "other role", "second"]);
+    expect(
+      (await beginDriver(host, fork.arcRunId)).frontier.tasks[0]?.dialog,
+    ).toEqual(expected);
+  } finally {
+    await host.stop();
+  }
+});
+
+it.each(["fresh", "join", "failed reentry"] as const)(
+  "appends the selected trigger conversation in order (%s)",
+  async (choice) => {
+    const { host, replay } = await makeReplayHost();
+    try {
+      await host.registerArc(
+        "source",
+        parse(`"arc";
+      function Main() {
+        this.trigger = () => Dialog.lastUserMessage == "first" ||
+          judge(\`again? \${fmt(Dialog.lastTurns(50))}\`);
+        this.forgetfulEntry = true;
+        $enter(newcopy(Empty));
+        function Empty() {}
+        $instruct("work");
+        $enter(Wait);
+        function Wait(){this.guard=()=>State.DEFLECTED;}
+      }`),
+      );
+      const first = await beginActivatedDriver(host, dialog, {
+        principal: REPLAY_OWNER,
+      });
+      const id = first.arcRunId;
+      expect(first.frontier.tasks[0]?.dialog.lastTurns).toEqual(
+        dialog.lastTurns,
+      );
+      const prior = ["first"];
+      if (choice === "join") {
+        for (let i = 1; i < 40; i++) {
+          prior.push(`earlier ${i}`);
+          await host.recordMessage(id, userMessage(prior[i]!));
+        }
+      }
+      await complete(first);
+      const history = historyFor(host);
+      const probes = await host.begin({
+        principal: REPLAY_OWNER,
+        message: userMessage("second"),
+      });
+      expect(probes).toHaveLength(2);
+      const results = [];
+      for (const [i, probe] of probes.entries()) {
+        if (probe.kind !== "trigger") throw new Error("Expected a probe");
+        await host.recordMessage(
+          probe.arcRunId,
+          userMessage(i === 0 ? "fresh-only" : "pinned-only"),
+        );
+        results.push(
+          ...(await host.advanceTrigger(probe.arcRunId, {
+            reports: [
+              {
+                outcome: "completed",
+                semantic: {
+                  judgments: { [probe.frontier.briefs.judgments[0]!.id]: true },
+                },
+              },
+            ],
+          })),
+        );
+      }
+      const gate = expectSoleHandshake(results);
+      expect((await history.listEntries(id)).map((row) => row.content)).toEqual(
+        prior,
+      );
+      if (choice === "failed reentry") {
+        const append = history.appendEntry.bind(history);
+        vi.spyOn(history, "appendEntry")
+          .mockImplementationOnce(append)
+          .mockRejectedValueOnce(new Error("history unavailable"));
+        await expect(
+          host.resolveHandshake(gate.handshakeId, {
+            runChoice: { action: "join", arcRunId: id },
+          }),
+        ).rejects.toThrow("history unavailable");
+        expect(
+          (await history.listEntries(id)).map((row) => row.content),
+        ).toEqual(["first", "second"]);
+        expect(await host.getRunView(id)).toMatchObject({
+          lifecycle: "deflected",
+        });
+        return;
+      }
+      const result = await host.resolveHandshake(gate.handshakeId, {
+        runChoice:
+          choice === "join"
+            ? { action: "join", arcRunId: id }
+            : { action: "fresh" },
+      });
+      if (result.status !== "ok" || result.step.kind !== "action")
+        throw new Error("Expected activation");
+      const selected = result.step.arcRunId;
+      const expected =
+        choice === "join"
+          ? [...prior, "second", "pinned-only"]
+          : ["second", "fresh-only"];
+      expect(selected === id).toBe(choice === "join");
+      expect(
+        result.step.frontier.tasks[0]?.dialog.lastTurns.map(
+          (turn) => turn.message,
+        ),
+      ).toEqual(expected);
+      expect(
+        (await history.listEntries(selected)).map((row) => row.content),
+      ).toEqual(expected);
+      expect((await replay.listCheckpoints(selected)).at(-1)).toMatchObject({
+        position: position(2, choice === "join" ? 1 : 0),
+        historyLength: expected.length,
+      });
+      const base = choice === "join" ? prior.length : 0;
+      const episode = (await replay.listSteps(selected)).filter(
+        (step) =>
+          step.position.reactivationCount === (choice === "join" ? 1 : 0),
+      );
+      expect(
+        episode.filter(
+          (step) =>
+            step.kind === "trigger-start" || step.kind === "trigger-report",
+        ),
+      ).toMatchObject([
+        { historyRange: { start: base, end: base + 1 } },
+        { historyRange: { start: base, end: base + 2 } },
+      ]);
+      expect(
+        compatible(await host.verifyReplay(selected, "arc:source:Main"))
+          .handoff,
+      ).toBe("reproduced");
+      const steps = await replay.listSteps(selected);
+      for (const range of [
+        undefined,
+        { start: base + 1, end: base + 2 },
+        { start: base, end: base },
+        { start: base, end: base + 1.5 },
+        { start: base, end: base + 3 },
+      ]) {
+        const invalid = structuredClone(steps);
+        const report = [...invalid]
+          .reverse()
+          .find((step) => step.kind === "trigger-report")!;
+        Reflect.set(report, "historyRange", range);
+        vi.spyOn(replay, "listSteps").mockResolvedValueOnce(invalid);
+        await expect(
+          host.verifyReplay(selected, "arc:source:Main"),
+        ).rejects.toThrow(/history/);
+      }
+    } finally {
+      await host.stop();
+    }
+  },
+);
+
+it("replay.recording refreshes history at a transition and preserves each output boundary", async () => {
+  const { host, replay } = await makeReplayHost();
+  try {
+    await host.registerArc(
+      "source",
+      source(`
+      let before=Str();
+      $instruct("Start");
+      before.$set(Dialog.lastUserMessage);
+      $enter(Empty);
+      function Empty(){}
+      $instruct(\`\${before} then \${Dialog.lastUserMessage}\`);
+    `),
+    );
+    const first = await beginActivatedDriver(host, dialog);
+    const id = first.arcRunId;
+    for (let i = 2; i <= 12; i++)
+      await host.recordMessage(id, userMessage(String(i)));
+    const history = historyFor(host);
+    const append = replay.appendStep.bind(replay);
+    vi.spyOn(replay, "appendStep").mockImplementation(async (run, step) => {
+      await append(run, step);
+      if (step.kind === "action-brief" && step.brief.transition)
+        await history.appendEntry(run, {
+          ...userMessage("13"),
+          at: new Date().toISOString(),
+        });
+    });
+    const next = await complete(first);
+    expect(next.frontier.tasks[0]).toMatchObject({
+      texts: ["12 then 13"],
+      dialog: { cursor: { user: 13 } },
+    });
+    await host.recordMessage(id, userMessage("14"));
+    const replayed = compatible(await host.verifyReplay(id, "arc:source:Main"));
+    expect(replayed.handoff).toBe("reproduced");
+    expect(
+      replayed.regenerated.checkpoints.map((cp) => cp.historyLength),
+    ).toEqual([1, 1, 12, 13]);
+    const invalid = await replay.listCheckpoints(id);
+    invalid.at(-1)!.historyLength = 11;
+    vi.spyOn(replay, "listCheckpoints").mockResolvedValueOnce(invalid);
+    await expect(host.verifyReplay(id, "arc:source:Main")).rejects.toThrow(
+      /history/,
+    );
+  } finally {
+    await host.stop();
+  }
+});
+
+it.each(['"reset"', '["reset"]'])(
+  "projects each trigger candidate and replays fan-out with %s replacing the role",
+  async (replacement) => {
+    const { host, replay } = await makeReplayHost();
+    try {
+      await host.registerArc(
+        "roles",
+        parse(`"arc";
+    function One(){
+      this.hostParams={workerRole:"reviewer"};
+      this.trigger=()=>Dialog.lastUserMessage=="private";
+      $instruct(\`One \${Dialog.lastUserMessage}\`,{hostParams:${replacement}});
+    }
+    function Two(){
+      this.hostParams={workerRole:"writer",tools:["edit"]};
+      let ready=Bool();
+      this.trigger=()=>{
+        $observe(ready,\`Check \${Dialog.lastUserMessage}\`,{hostParams:{workerRole:"reviewer"}});
+        return ready;
+      };
+      $instruct(\`Two \${Dialog.lastUserMessage}\`,{hostParams:{workerRole:"reviewer"}});
+    }`),
+      );
+      const [probe] = await host.begin({
+        principal: REPLAY_OWNER,
+        activationPolicy: "all",
+        message: {
+          ...userMessage("private"),
+          to: { kind: "role", role: "reviewer" },
+        },
+      });
+      if (probe?.kind !== "trigger") throw new Error("Expected probe");
+      expect(probe.frontier.tasks).toMatchObject([
+        {
+          role: "reviewer",
+          dialog: { view: "reviewer" },
+          requests: [{ question: "Check private" }],
+        },
+      ]);
+      await host.recordMessage(probe.arcRunId, userMessage("shared"));
+      const actions = await host.advanceTrigger(probe.arcRunId, {
+        reports: [
+          {
+            outcome: "completed",
+            semantic: {
+              observations: {
+                [probe.frontier.briefs.observations[0]!.id]: {
+                  status: "resolved",
+                  value: true,
+                },
+              },
+            },
+          },
+        ],
+      });
+      expect(actions).toHaveLength(2);
+      for (const action of actions) {
+        if (action.kind !== "action") throw new Error("Expected action");
+        const arcRef = action.frontier.arcRef;
+        if (!arcRef) throw new Error("Expected activated root");
+        const task = action.frontier.tasks[0]!;
+        if (arcRef === "arc:roles:One") {
+          expect(task).toMatchObject({
+            role: DEFAULT_WORKER_ROLE,
+            texts: ["One shared"],
+          });
+          expect(task.dialog.view).toBeUndefined();
+          expect(task.dialog.lastTurns.map((t) => t.message)).toEqual([
+            "shared",
+          ]);
+        } else {
+          expect(arcRef).toBe("arc:roles:Two");
+          expect(task).toMatchObject({
+            role: "reviewer",
+            tools: ["edit"],
+            texts: ["Two shared"],
+          });
+          expect(task.dialog.lastTurns.map((t) => t.message)).toEqual([
+            "private",
+            "shared",
+          ]);
+        }
+        const steps = await replay.listSteps(action.arcRunId);
+        expect(
+          steps
+            .filter(
+              (s) => s.kind === "trigger-start" || s.kind === "trigger-report",
+            )
+            .map((s) => s.historyRange),
+        ).toEqual([
+          { start: 0, end: 1 },
+          { start: 0, end: 2 },
+        ]);
+        const verified = compatible(
+          await host.verifyReplay(action.arcRunId, arcRef),
+        );
+        expect(verified.handoff).toBe("reproduced");
+        expect(
+          verified.regenerated.triggerSteps.filter(
+            (s) => s.kind === "trigger-report",
+          ),
+        ).toMatchObject([
+          { historyRange: { start: 0, end: 2 } },
+          {
+            origin: "host-preferred-match",
+            historyRange: { start: 0, end: 2 },
+          },
+        ]);
+      }
+    } finally {
+      await host.stop();
+    }
+  },
+);
+
+it.each(["memory", "json"] as const)(
+  "reads only new history in a live session and rebuilds after release with %s storage",
+  async (kind) => {
+    const dir = await mkdtemp(join(tmpdir(), "arc-live-history-"));
+    const stores = replayStores(kind, dir);
+    const host = await createTestArcHost(stores);
+    const history = stores.historyStore;
+    const list = vi.spyOn(history, "listEntries");
+    const reads = vi.spyOn(history, "readEntries");
+    try {
+      await host.registerArc(
+        "source",
+        source(`
+        $instruct("Start");
+        $enter(Empty);
+        function Empty() {}
+        $instruct(\`A \${Dialog.lastUserMessage}\`);
+        $instruct(\`B \${Dialog.lastUserMessage}\`);
+        $instruct(\`C \${Dialog.lastUserMessage}\`);
+      `),
+      );
+      const first = await beginActivatedDriver(host, dialog);
+      const id = first.arcRunId;
+      await host.recordMessage(id, userMessage("second"));
+      const end2 = await history.endCursor(id);
+      const second = await complete(first);
+      expect(second.frontier.tasks[0]).toMatchObject({ texts: ["A second"] });
+      // The empty child acknowledges a transition at the same end without rereading.
+      expect(reads.mock.calls).toEqual([
+        [id, null, expect.anything()],
+        [id, reads.mock.calls[0]![2], end2],
+      ]);
+      await host.recordMessage(id, userMessage("third"));
+      const end3 = await history.endCursor(id);
+      vi.spyOn(history, "endCursor").mockImplementationOnce(async () => {
+        await host.recordMessage(id, userMessage("fourth"));
+        return end3;
+      });
+      const third = await complete(second);
+      expect(third.frontier.tasks[0]).toMatchObject({ texts: ["B third"] });
+      const fourth = await complete(third);
+      expect(fourth.frontier.tasks[0]).toMatchObject({ texts: ["C fourth"] });
+      const end4 = await history.endCursor(id);
+      expect(reads.mock.calls.slice(2)).toEqual([
+        [id, end2, end3],
+        [id, end3, end4],
+      ]);
+      expect(second.frontier.tasks[0]!.dialog.lastTurns).toHaveLength(2);
+      expect(
+        (await stores.replayStore.listCheckpoints(id)).map(
+          (c) => c.historyLength,
+        ),
+      ).toEqual([1, 1, 2, 2, 3, 4]);
+      await host.releaseAction(id, fourth.frontier.frontierId);
+      const restored = await beginDriver(host, id);
+      expect(reads).toHaveBeenLastCalledWith(id, null, end4);
+      expect(restored.frontier.tasks[0]!.dialog).toEqual(
+        fourth.frontier.tasks[0]!.dialog,
+      );
+      expect(list).not.toHaveBeenCalled();
+      expect(
+        compatible(await host.verifyReplay(id, "arc:source:Main")).handoff,
+      ).toBe("reproduced");
+    } finally {
+      await host.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it("discards a partial history read before reconstructing the action", async () => {
+  const { host } = await makeReplayHost();
+  try {
+    await host.registerArc(
+      "source",
+      source('$instruct("Start"); $instruct("Next");'),
+    );
+    const first = await beginActivatedDriver(host, dialog);
+    const id = first.arcRunId;
+    const history = historyFor(host);
+    await host.recordMessage(id, userMessage("second"));
+    const read = history.readEntries.bind(history);
+    vi.spyOn(history, "readEntries").mockImplementationOnce(
+      async function* (run, start, end) {
+        for await (const row of read(run, start, end)) {
+          yield row;
+          throw new Error("history read interrupted");
+        }
+      },
+    );
+    await expect(complete(first)).rejects.toThrow("history read interrupted");
+    const restored = await beginDriver(host, id);
+    expect(
+      restored.frontier.tasks[0]!.dialog.lastTurns.map((t) => t.message),
+    ).toEqual(["first", "second"]);
+    const next = await complete(restored);
+    expect(next.frontier.tasks[0]).toMatchObject({
+      texts: ["Next"],
+      dialog: { cursor: { user: 2 } },
+    });
+  } finally {
+    await host.stop();
+  }
 });

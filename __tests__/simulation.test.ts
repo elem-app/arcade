@@ -666,10 +666,15 @@ it("sim.comparisons revisits a group when unknown retains a different value", as
 
 it("sim.dialog preserves a fixed dialog on every handback", async () => {
   const { run, simulator } = fixture(`"arc"; function Main() {
+    this.hostParams = { workerRole: "writer" };
     this.trigger = () => judge("enter");
-    $instruct("Finish.");
+    $instruct(\`Finish \${Dialog.lastUserMessage}.\`, { hostParams: { workerRole: "reviewer" } });
   }`);
-  const fixed = { ...dialog, view: "audit-view" };
+  const fixed = {
+    view: "audit-view",
+    cursor: { user: 1, self: 0 },
+    lastTurns: [{ role: "user" as const, message: "the draft" }],
+  };
   const result = await run({ dialog: fixed, exploration: "exhaustive" });
   const paths = await Promise.all(
     result.paths.map((leaf) => simulator.getPath(leaf.id)),
@@ -678,24 +683,125 @@ it("sim.dialog preserves a fixed dialog on every handback", async () => {
   expect(steps.map((step) => step.kind)).toEqual(
     expect.arrayContaining(["trigger-report", "action-report"]),
   );
-  for (const step of steps) expect(step.dialog).toEqual(fixed);
+  for (const step of steps) {
+    expect(step.dialog).toEqual(fixed);
+    expect(step).not.toHaveProperty("historyRange");
+  }
+  expect(
+    steps.flatMap((step) =>
+      step.kind === "action-brief"
+        ? step.brief.instructions.map((item) => item.text)
+        : [],
+    ),
+  ).toContain("Finish the draft.");
+  for (const checkpoint of paths.flatMap((path) => path.checkpoints))
+    expect(checkpoint).not.toHaveProperty("historyLength");
+});
+
+it("sim.dialog charges a fixed snapshot once across branches and detaches exported steps", async () => {
+  const { run, simulator } = fixture(
+    '"arc";function Main(){this.trigger=()=>true;if(judge("branch")){$instruct("Yes");}}',
+  );
+  const message = "x".repeat(64 * 1024);
+  const fixed = {
+    cursor: { user: 1, self: 0 },
+    lastTurns: [{ role: "user" as const, message }],
+  };
+  const limits = { maxRecordBytes: 96 * 1024 };
+  const pending = run({ dialog: fixed, exploration: "exhaustive", limits });
+  fixed.lastTurns[0]!.message = "caller edit";
+  const result = await pending;
+  expect(result.unexplored).toEqual([]);
+  expect(result.paths).toHaveLength(2);
+  for (const leaf of result.paths) {
+    const path = await simulator.getPath(leaf.id);
+    expect(path.outcome.kind).toBe("covered");
+    expect(Buffer.byteLength(path.traceJsonl)).toBeGreaterThan(
+      limits.maxRecordBytes,
+    );
+    const rows = path.traceJsonl.trimEnd().split("\n");
+    for (const [i, step] of path.steps.entries()) {
+      expect(step.dialog.lastTurns[0]!.message).toBe(message);
+      expect(JSON.parse(rows[i]!).dialog).toEqual(step.dialog);
+      step.dialog.lastTurns[0]!.message = "reader edit";
+    }
+  }
+  await expect(
+    run({
+      dialog: { ...fixed, lastTurns: [{ role: "user", message }] },
+      limits: { maxRecordBytes: 48 * 1024 },
+    }),
+  ).rejects.toThrow(/maxRecordBytes/);
+});
+
+it("sim.dialog shares one provider snapshot across answers and isolates later calls", async () => {
+  const { run, simulator } = fixture(
+    '"arc";function Main(){this.trigger=()=>true;if(judge("branch")){} }',
+  );
+  const message = "y".repeat(64 * 1024);
+  const shared = {
+    cursor: { user: 1, self: 0 },
+    lastTurns: [{ role: "user" as const, message: "" }],
+  };
+  const limits = { maxRecordBytes: 96 * 1024 };
+  const result = await run({
+    exploration: "exhaustive",
+    limits,
+    dialog: ({ previousDialog, stage }) => {
+      previousDialog.lastTurns.length = 0;
+      shared.lastTurns[0]!.message = stage === "action" ? message : "initial";
+      return shared;
+    },
+  });
+  shared.lastTurns[0]!.message = "provider edit";
+  expect(result.unexplored).toEqual([]);
+  expect(result.paths).toHaveLength(2);
+  for (const leaf of result.paths) {
+    const path = await simulator.getPath(leaf.id);
+    expect(path.steps[0]!.dialog.lastTurns[0]!.message).toBe("initial");
+    expect(path.steps.at(-1)!.dialog.lastTurns[0]!.message).toBe(message);
+  }
+
+  // Even a reused provider object can represent a new snapshot on every call.
+  let call = 0;
+  const limited = await run({
+    exploration: "exhaustive",
+    limits,
+    dialog: () => {
+      shared.lastTurns[0]!.message = `${++call} ${message}`;
+      return shared;
+    },
+  });
+  expect(limited.unexplored).toContainEqual(
+    expect.objectContaining({ reason: "maxRecordBytes" }),
+  );
 });
 
 it("sim.dialog records caller-controlled progression", async () => {
   const { run, simulator } = fixture(
-    `"arc";function Main(){this.trigger=()=>true;let answer=Bool();$observeOrAsk(answer);$instruct("Finish.");}`,
+    `"arc";function Main(){this.trigger=()=>true;let answer=Bool();let seen=Str();$observeOrAsk(answer);$instruct("Finish.");seen.$set(Dialog.lastUserMessage);}`,
   );
   const result = await run({
-    dialog: (c) => ({
-      lastTurns: [],
-      cursor: { user: c.choices.length, self: 0 },
-      view: c.choices.length
+    dialog: (c) => {
+      const message = c.choices.length
         ? JSON.stringify(c.choices.at(-1)!.answer)
-        : "start",
-    }),
+        : "start";
+      return {
+        lastTurns: [{ role: "user", message }],
+        cursor: { user: c.choices.length, self: 0 },
+        view: message,
+      };
+    },
   });
-  const p = await simulator.getPath(result.paths[0]!.id);
-  expect(p.steps[0]!.dialog.view).toBe("start");
+  const seen = new Set<string>();
+  for (const leaf of [...result.paths].reverse()) {
+    const path = await simulator.getPath(leaf.id);
+    expect(path.steps[0]!.dialog.view).toBe("start");
+    const answer = path.steps.at(-1)!.dialog.lastTurns[0]!.message;
+    expect(path.finalTraversals[0]!.cells.seen).toBe(answer);
+    seen.add(answer);
+  }
+  expect(seen.size).toBeGreaterThan(1);
   expect(
     result.comparisons[0]?.additionalDifferences.some((e) =>
       e.excerpt.includes("Dialog"),

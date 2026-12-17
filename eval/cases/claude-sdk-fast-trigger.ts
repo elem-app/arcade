@@ -65,6 +65,7 @@ defineManagedEvalGroup(
     );
 
     const arcHost = new ArcHostService({
+      historyStore: new InMemoryHistoryStore(),
       executionControl: routineStore,
       workEvents,
       store: new InMemoryArcHostStore(),
@@ -77,7 +78,6 @@ defineManagedEvalGroup(
     );
     const workerHub = await createWorkerHubEvalRuntime({
       arcHost,
-      historyStore: new InMemoryHistoryStore(),
       routineStore,
       workEvents,
       routineDiagnosticsStore: new FileRoutineDiagnosticsStore(

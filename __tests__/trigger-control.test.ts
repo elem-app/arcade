@@ -1,4 +1,5 @@
 import { getEventListeners } from "node:events";
+import { userMessage } from "./work-event-fixtures.js";
 
 import { parse } from "@elem-app/arc/parser";
 import { toArcRef } from "@elem-app/arc/runtime";
@@ -14,11 +15,7 @@ import {
   type ArcHostStep,
   type Dialog,
 } from "../src/testing.js";
-import {
-  expectSoleDriver,
-  expectSoleTrigger,
-  projectorFor,
-} from "./arc-host-helpers.js";
+import { expectSoleDriver, expectSoleTrigger } from "./arc-host-helpers.js";
 import { ALICE_OWNER, deferred, HOST_MODULE_DECLARATIONS } from "./helpers.js";
 import { createTestArcHost } from "./work-event-fixtures.js";
 
@@ -28,7 +25,7 @@ const dialog: Dialog = {
 };
 const request = {
   principal: ALICE_OWNER,
-  projectDialog: projectorFor(dialog),
+  message: userMessage(dialog),
 };
 
 describe("Explicit trigger control", () => {
@@ -56,7 +53,6 @@ describe("Explicit trigger control", () => {
         expect(probe.frontier.briefs.judgments).toHaveLength(1);
         if (cancelled) controller.abort();
         const steps = await host.advanceTrigger(probe.arcRunId, {
-          projectDialog: request.projectDialog,
           reports: [
             {
               outcome: "completed",
@@ -112,7 +108,6 @@ describe("Explicit trigger control", () => {
             },
           },
         ],
-        projectDialog: request.projectDialog,
       });
       try {
         await host.registerArc(
@@ -174,7 +169,6 @@ describe("Explicit trigger control", () => {
         expect(
           await host.advanceTrigger(sibling.arcRunId, {
             skip: { frontierId: sibling.frontier.frontierId },
-            projectDialog: request.projectDialog,
           }),
         ).toEqual([]);
         expect(probeRetention(host).transient).toMatchObject({
@@ -302,7 +296,6 @@ describe("Explicit trigger control", () => {
               },
             },
           ],
-          projectDialog: request.projectDialog,
         });
         expect(old).toHaveLength(2);
         for (const step of old) {
@@ -339,7 +332,6 @@ describe("Explicit trigger control", () => {
           await expect(
             host.advanceTrigger(first.arcRunId, {
               skip: { frontierId: first.frontier.frontierId },
-              projectDialog: request.projectDialog,
             }),
           ).resolves.toEqual([]);
         expect(probeRetention(host).transient).toMatchObject({
@@ -355,7 +347,6 @@ describe("Explicit trigger control", () => {
         } else {
           const next = await host.advanceTrigger(second.arcRunId, {
             skip: { frontierId: second.frontier.frontierId },
-            projectDialog: request.projectDialog,
           });
           expect(next).toHaveLength(2);
           expect(next.every((step) => step.kind === "action")).toBe(true);
@@ -407,7 +398,6 @@ describe("Explicit trigger control", () => {
       expect(calls).toEqual(["value"]);
       const [action] = await host.advanceTrigger(probe.arcRunId, {
         skip: { frontierId: probe.frontier.frontierId },
-        projectDialog: request.projectDialog,
       });
       expect(action?.kind).toBe("action");
       expect(signals[0]?.aborted).toBe(true);
@@ -525,7 +515,7 @@ describe("Explicit trigger control", () => {
     const resolution = host.resolveHandshake(
       gate.handshakeId,
       { workspace: "/tmp/claimed-action" },
-      { projectDialog: request.projectDialog, signal: controller.signal },
+      { signal: controller.signal },
     );
     try {
       const executionSignal = await entered.promise;
@@ -566,7 +556,6 @@ describe("Explicit trigger control", () => {
         host.advanceTrigger(probe.arcRunId, {
           dialog,
           skip,
-          projectDialog: request.projectDialog,
         } as unknown as AdvanceTriggerInput),
       ).toThrow(TypeError);
     }
@@ -574,14 +563,13 @@ describe("Explicit trigger control", () => {
       host.advanceTrigger(probe.arcRunId, {
         dialog,
         skip: { frontierId: probe.frontier.frontierId },
-        projectDialog: request.projectDialog,
+
         reports: [],
       } as unknown as AdvanceTriggerInput),
     ).toThrow(TypeError);
     await expect(
       host.advanceAction(probe.arcRunId, probe.frontier.frontierId, {
         skip: { frontierId: probe.frontier.frontierId },
-        projectDialog: request.projectDialog,
       } as unknown as AdvanceActionInput),
     ).rejects.toThrow(TypeError);
     const entered = deferred();
@@ -699,7 +687,6 @@ describe("Explicit trigger control", () => {
             },
           },
         ],
-        projectDialog: request.projectDialog,
       });
       expect(decision?.kind).toBe("handshake");
       await vi.advanceTimersByTimeAsync(2 * 86_400_000);
@@ -709,11 +696,7 @@ describe("Explicit trigger control", () => {
       await host.releaseTrigger(decision.arcRunId);
       expect(probeRetention(host).transient.pendingHandshakes).toBe(0);
       await expect(
-        host.resolveHandshake(
-          decision.handshakeId,
-          { workspace: "/tmp/late" },
-          { projectDialog: request.projectDialog },
-        ),
+        host.resolveHandshake(decision.handshakeId, { workspace: "/tmp/late" }),
       ).resolves.toEqual({ status: "missing" });
     } finally {
       await host.stop();
@@ -735,14 +718,11 @@ describe("Explicit trigger control", () => {
       await expect(
         host.advanceTrigger(probe.arcRunId, {
           skip: { frontierId: "obsolete-frontier" },
-          projectDialog: () =>
-            Promise.reject(new Error("A stale skip must not project.")),
         }),
       ).resolves.toEqual([]);
       expect(probeRetention(host).transient.triggering).toBe(1);
       const steps = await host.advanceTrigger(probe.arcRunId, {
         skip: { frontierId: probe.frontier.frontierId },
-        projectDialog: request.projectDialog,
       });
       expect(steps).toHaveLength(1);
       expect(steps[0]).toMatchObject({
@@ -752,7 +732,6 @@ describe("Explicit trigger control", () => {
       await expect(
         host.advanceTrigger(probe.arcRunId, {
           skip: { frontierId: probe.frontier.frontierId },
-          projectDialog: request.projectDialog,
         }),
       ).resolves.toEqual([]);
       const action = steps[0]!;
@@ -764,6 +743,7 @@ describe("Explicit trigger control", () => {
         {
           origin: "host-preferred-match",
           report: { preferredMatch: "arc:mixed-skip:Ready" },
+          historyRange: { start: 0, end: 1 },
         },
       ]);
       await expect(
@@ -832,7 +812,6 @@ describe("Explicit trigger control", () => {
             },
           },
         ],
-        projectDialog: request.projectDialog,
       });
       const signal = await entered.promise;
       const release = ModuleExecution.prototype.release;

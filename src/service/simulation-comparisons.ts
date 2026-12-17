@@ -1,11 +1,7 @@
 import type { HostCallBrief, SemanticText } from "@elem-app/arc/types";
 import { isDeepStrictEqual } from "node:util";
 
-import {
-  positionKey,
-  type ReplayCheckpoint,
-  type ReplayStep,
-} from "../types/replay.js";
+import { positionKey, type ReplayCheckpoint } from "../types/replay.js";
 import type {
   ComparisonEvidence,
   SimulationComparison,
@@ -14,6 +10,7 @@ import type {
   SimulationPath,
   SimulationPathId,
   SimulationResult,
+  SimulationStep,
 } from "../types/simulation.js";
 import {
   encodeLine,
@@ -68,7 +65,7 @@ function answer(record: AnswerRecord, leaf: Prefix): ComparisonEvidence {
 
 function work(
   records: readonly {
-    steps: readonly ReplayStep[];
+    steps: readonly SimulationStep[];
     checkpoints?: readonly Pick<ReplayCheckpoint, "position" | "hostModules">[];
     hostCallIds?: Readonly<Record<string, string>>;
   }[],

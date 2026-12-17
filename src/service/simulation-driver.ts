@@ -1,5 +1,4 @@
 import {
-  Runtime,
   toArcRefParts,
   toNodeRef,
   type ActionBrief,
@@ -28,7 +27,6 @@ import type { ResolvedDocumentSnapshot } from "../types/host.js";
 import type {
   ActionReportStep,
   ReplayPosition,
-  ReplayStep,
   TriggerReportStep,
 } from "../types/replay.js";
 import type {
@@ -43,15 +41,11 @@ import type {
   SimulationPathId,
   SimulationPreferenceDiagnostic,
   SimulationResult,
+  SimulationStep,
   SimulationWitnessAnswer,
 } from "../types/simulation.js";
 import { createDocumentRuntime } from "./document-runtime.js";
-import {
-  recordActionOutput,
-  recordReport,
-  recordTriggerOutput,
-  recordTriggerStart,
-} from "./replay-recording.js";
+import { recordActionOutput, recordTriggerOutput } from "./replay-recording.js";
 import {
   behaviorSignature,
   compareForks,
@@ -68,6 +62,7 @@ import {
   type AnswerRecord,
   type Fork,
   type Prefix,
+  type SimulationExecution,
   type TapeState,
 } from "./simulation-trace.js";
 import {
@@ -350,7 +345,7 @@ export class SimulationDriver {
   /** Path summaries, comparisons and coverage accumulated by this run. */
   readonly result: SimulationResult;
   /** Captured runtime that owns this recording and its checkpoint briefs. */
-  readonly runtime: Runtime;
+  readonly execution: SimulationExecution;
   readonly #declaresCatch = new Map<NodeRef, boolean>();
   readonly #queue: Task[] = [];
   readonly #scheduledSites = new Set<string>();
@@ -360,6 +355,8 @@ export class SimulationDriver {
   readonly #targets = new Set<string>();
   readonly #groups = new Map<string, Set<string>>();
   readonly #nodes = new Map<string, SimulationCoverage["nodes"][number]>();
+  /** The first prefix to retain each dialog supplies its ID for byte accounting. */
+  readonly #dialogIds = new WeakMap<Dialog, number>();
   #bytes = 0;
   #reviewReserve = 0;
   #totalReports = 0;
@@ -375,7 +372,10 @@ export class SimulationDriver {
     private readonly limits: SimulationLimits,
     private readonly signal: AbortSignal,
   ) {
-    this.runtime = createDocumentRuntime(snapshot);
+    this.execution = {
+      runtime: createDocumentRuntime(snapshot),
+      dialog: emptyDialog(),
+    };
     const prefer = options.prefer ?? [];
     this.#preferred = new Map(prefer.map(({ cell, answer }) => [cell, answer]));
     const preferenceDiagnostics: SimulationPreferenceDiagnostic[] = prefer.map(
@@ -487,11 +487,11 @@ export class SimulationDriver {
     };
   }
   #dialog(context: SimulationContext) {
-    return structuredClone(
-      typeof this.options.dialog === "function"
-        ? this.options.dialog(structuredClone(context))
-        : this.options.dialog,
-    );
+    const { dialog } = this.options;
+    // simulate() already captured fixed input. Providers may reuse mutable objects.
+    return typeof dialog === "function"
+      ? structuredClone(dialog(structuredClone(context)))
+      : dialog;
   }
 
   /** Identify a route by its first visits to distinct instructions and host calls. */
@@ -524,7 +524,7 @@ export class SimulationDriver {
     state: TapeState,
     dialog: Dialog,
     position: ReplayPosition,
-    steps: ReplayStep[],
+    steps: SimulationStep[],
     parent?: Cursor,
     answers: AnswerRecord[] = [],
     report = false,
@@ -543,7 +543,7 @@ export class SimulationDriver {
     const checkpoint = (position.index - 1) % 32 === 0 ? state : undefined;
     let hostCallIds: Record<string, string> | undefined;
     if ("canProgress" in brief && position.stage === "action") {
-      steps.push(recordActionOutput(position, brief, dialog));
+      steps.push({ ...recordActionOutput(position, brief), dialog });
       if (brief.canProgress && brief.hostCalls.length) {
         const calls = [...host.calls].reverse();
         hostCallIds = Object.fromEntries(
@@ -554,7 +554,7 @@ export class SimulationDriver {
         );
       }
     } else if (!("canProgress" in brief) && position.stage === "trigger")
-      steps.push(recordTriggerOutput(position, brief, dialog, host));
+      steps.push({ ...recordTriggerOutput(position, brief, host), dialog });
     const nodeStates: Prefix["nodeStates"] = [];
     const seen = new Set<string>();
     const pending: Traversal[] = [...brief.traversals];
@@ -570,14 +570,18 @@ export class SimulationDriver {
       }
       pending.push(...t.ownedChildren, ...t.ephemeralChildren);
     }
+    const previousId = this.#dialogIds.get(dialog);
+    const dialogId = previousId ?? this.prefixes.size;
     this.#charge({
-      steps,
+      steps: steps.map((step) => ({ ...step, dialog: dialogId })),
+      ...(previousId === undefined && { dialog }),
       ...(checkpoint && { checkpoint }),
       ...(hostCallIds && { hostCallIds }),
       nodeStates,
       answers,
       ...(preferenceAnswers !== priorAnswers && { preferenceAnswers }),
     });
+    if (previousId === undefined) this.#dialogIds.set(dialog, dialogId);
     const prefix: Prefix = {
       parent: parent?.prefix,
       steps,
@@ -611,37 +615,36 @@ export class SimulationDriver {
       throw new BudgetReached("maxTotalReports");
     this.#totalReports++;
     const { position, brief } = cursor;
-    let step: ActionReportStep | TriggerReportStep;
+    let step: Omit<TriggerReportStep, "historyRange"> | ActionReportStep;
     const effect = hand.effect;
     if (position.stage === "trigger" && !("canProgress" in brief)) {
-      step = recordReport({
+      step = {
         kind: "trigger-report",
         position,
-        dialog,
         origin: hand.origin as TriggerReportStep["origin"],
         report: hand.report,
         ...(effect && { moduleEffect: effect }),
-      });
+      };
     } else if (
       position.stage === "action" &&
       "canProgress" in brief &&
       brief.canProgress &&
       "move" in hand.report
     ) {
-      step = recordReport({
+      step = {
         kind: "action-report",
         position,
-        dialog,
         origin: hand.origin as ActionReportStep["origin"],
         report: hand.report,
         ...(effect && { moduleEffect: effect }),
-      });
+      };
     } else throw new Error("Report does not belong to the current frontier.");
+    const recorded = { ...structuredClone(step), dialog };
     return this.#save(
-      progressTape(this.runtime, this.options.arcRef, cursor, step),
+      progressTape(this.execution, this.options.arcRef, cursor, recorded),
       dialog,
       { ...position, index: position.index + 1 },
-      [step],
+      [recorded],
       cursor,
       answers,
       true,
@@ -726,7 +729,8 @@ export class SimulationDriver {
     while (ref) {
       let catches = this.#declaresCatch.get(ref);
       if (catches === undefined) {
-        catches = this.runtime.nodeForRef(ref)?.catchDeflection !== undefined;
+        catches =
+          this.execution.runtime.nodeForRef(ref)?.catchDeflection !== undefined;
         this.#declaresCatch.set(ref, catches);
       }
       if (catches) return true;
@@ -761,14 +765,11 @@ export class SimulationDriver {
     if (segment?.kind !== "resolveWhen" && segment?.kind !== "deflectWhen")
       return;
     const deflects = (answer: boolean) => {
-      const next = this.runtime.progress(
-        brief,
-        {
-          move: "proceed",
-          judgments: { [input.site.briefId]: answer },
-        },
-        dialog,
-      );
+      this.execution.dialog = dialog;
+      const next = this.execution.runtime.progress(brief, {
+        move: "proceed",
+        judgments: { [input.site.briefId]: answer },
+      });
       if (!next.canProgress || next.deflection?.origin !== brief.active)
         return false;
       const owner = next.traversals.find((t) => t.activeFrame)?.activeFrame
@@ -1120,7 +1121,7 @@ export class SimulationDriver {
 
   #restore(task: Task): Cursor {
     const state = restorePosition(
-      this.runtime,
+      this.execution,
       this.options.arcRef,
       task.prefix,
     );
@@ -1209,7 +1210,12 @@ export class SimulationDriver {
           brief.matched === this.options.arcRef
         ) {
           const dialog = this.#dialog(this.#context(cursor));
-          const next = this.runtime.start(brief.traversals, dialog);
+          const { execution } = this;
+          execution.dialog = dialog;
+          const next = execution.runtime.start(
+            brief.traversals,
+            () => execution.dialog,
+          );
           cursor = this.#save(
             captureState(this.options.arcRef, next, cursor.host),
             dialog,
@@ -1596,14 +1602,18 @@ export class SimulationDriver {
     const arc = this.options.arcRef,
       position = { stage: "trigger" as const, index: 0, reactivationCount: 0 };
     const dialog = this.#dialog(this.#context());
-    const initial = this.runtime.startTrigger([], dialog, { arcRefs: [arc] });
+    const { execution } = this;
+    execution.dialog = dialog;
+    const initial = execution.runtime.startTrigger([], () => execution.dialog, {
+      arcRefs: [arc],
+    });
     let cursor: Cursor;
     try {
       cursor = this.#save(
         captureState(arc, initial, { calls: [] }),
         dialog,
         { ...position, index: 1 },
-        [recordTriggerStart(position, dialog, [arc])],
+        [{ kind: "trigger-start", position, dialog, arcRefs: [arc] }],
       );
     } catch (error) {
       if (error instanceof BudgetReached)

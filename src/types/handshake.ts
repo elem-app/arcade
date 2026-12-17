@@ -1,4 +1,5 @@
-import type { ArcRef, ArcTraversalSet, Dialog } from "@elem-app/arc/runtime";
+import type { ArcRef, ArcTraversalSet } from "@elem-app/arc/runtime";
+import type { HistoryEntry } from "./history.js";
 
 import type {
   ArcDocumentSnapshotId,
@@ -21,14 +22,7 @@ export type RunChoiceCandidate = {
 };
 
 /** Trigger-selected continuation of one persisted deflected run. */
-export type PendingReentrySelection = {
-  arcRunId: ArcRunId;
-  arcRef: ArcRef;
-  arcDescription?: string;
-  deps: readonly ArcRef[];
-  snapshotId: ArcDocumentSnapshotId;
-  traversals: ArcTraversalSet;
-  triggerSteps?: readonly TriggerReplayStep[];
+export type PendingReentrySelection = PendingTriggerSelection & {
   expectedUpdatedAt: string;
   reactivationCount: number;
 };
@@ -63,6 +57,8 @@ export type PendingTriggerSelection = {
   deps: readonly ArcRef[];
   snapshotId: ArcDocumentSnapshotId;
   traversals: ArcTraversalSet;
+  /** Ordered conversation of the probe that produced this match. */
+  triggerHistory: readonly HistoryEntry[];
   /**
    * Buffered trigger replay steps produced while probing, carried so activation
    * — whether immediate or deferred through a handshake — flushes them under
@@ -90,11 +86,6 @@ export type PendingHandshake = {
   reentrySelections?: readonly PendingReentrySelection[];
   /** False for a group produced only by pinned deflected-run probes. */
   freshAvailable?: boolean;
-  /**
-   * Dialog that planned this activation's trigger, captured at stage time.
-   * Propagated across next-round handshakes.
-   */
-  dialog: Dialog;
   /** Outstanding requirements the client must resolve. */
   requirements: readonly ActivationRequirement[];
   /** ISO timestamp this handshake was staged. */

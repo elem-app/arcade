@@ -89,6 +89,7 @@ describe("service-to-provider context propagation", () => {
     const historyStore = new InMemoryHistoryStore();
     const routineStore = new InMemoryWorkerHubStore();
     const arcHost = await createTestArcHost({
+      historyStore,
       executionControl: routineStore,
       store: new InMemoryArcHostStore(),
       artifactRoot: join(root, "artifacts"),
@@ -96,7 +97,6 @@ describe("service-to-provider context propagation", () => {
     });
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       routineStore,
       workerSlots: { roles: { writer: "openai-sdk" } },
       fastTriggerBackend: "openai-sdk-tst",

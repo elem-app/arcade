@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   createTestArcHost,
+  historyFor,
   moduleHubFor,
+  userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
 
@@ -35,7 +37,6 @@ import {
   expectSoleDriver,
   expectSoleHandshake,
   expectSoleTrigger,
-  projectorFor,
   type TriggerStep,
 } from "./arc-host-helpers.js";
 import {
@@ -148,10 +149,6 @@ describe("Arc runs", () => {
           expect(
             await restored.begin({
               arcRunId: runId,
-              projectDialog: async () => ({
-                cursor: { user: 0, self: 0 },
-                lastTurns: [],
-              }),
             }),
           ).toEqual([]);
         } finally {
@@ -306,7 +303,6 @@ describe("Arc runs", () => {
           ? driver.frontier
           : await advanceView(
               driver,
-              dialog,
               lifecycle === "completed"
                 ? {
                     reports: [],
@@ -339,12 +335,10 @@ describe("Arc runs", () => {
         replayStore,
         workEvents: workEventsFor(host),
       });
-      const projectDialog = vi.fn(async () => dialog);
+      const readHistory = vi.spyOn(historyFor(host), "endCursor");
       try {
         for (const entry of [host, restarted]) {
-          await expect(
-            entry.begin({ arcRunId: id, projectDialog }),
-          ).resolves.toEqual([]);
+          await expect(entry.begin({ arcRunId: id })).resolves.toEqual([]);
           await expect(
             entry.advanceTrigger(
               {
@@ -353,7 +347,7 @@ describe("Arc runs", () => {
                 frontier: terminal,
                 signal: new AbortController().signal,
               }.arcRunId,
-              { reports: [], projectDialog },
+              { reports: [] },
             ),
           ).resolves.toEqual([]);
           expect(await store.getState(arcRunKey(id))).toEqual(state);
@@ -361,13 +355,13 @@ describe("Arc runs", () => {
           expect(await replayStore.listCheckpoints(id)).toEqual(checkpoints);
           expect(await workEventsFor(host).list(id)).toEqual(events);
         }
-        expect(projectDialog).not.toHaveBeenCalled();
+        expect(readHistory).not.toHaveBeenCalled();
         expect(write).not.toHaveBeenCalled();
         expect(append).not.toHaveBeenCalled();
         expect(checkpoint).not.toHaveBeenCalled();
         const next = await host.advanceAction(id, terminal.frontierId, {
           instructionCoverage: {},
-          projectDialog,
+
           reports: [],
         });
         if (next.kind !== "action") throw new Error("Expected action");
@@ -421,7 +415,7 @@ describe("Arc runs", () => {
     const settlement = host
       .advanceAction(id, driver.frontier.frontierId, {
         reports: [],
-        projectDialog: projectorFor(dialog),
+
         instructionCoverage: { [taskId(driver.frontier.tasks[0]!)]: "applied" },
       })
       .then(async (terminal) => {
@@ -440,9 +434,9 @@ describe("Arc runs", () => {
     const checkpoint = vi.spyOn(replayStore, "putCheckpoint");
     const serialized = vi.spyOn(KeyedSerializer.prototype, "run");
     const start = vi.spyOn(Runtime.prototype, "start");
-    const projectDialog = vi.fn(async () => dialog);
+    const readHistory = vi.spyOn(historyFor(host), "endCursor");
     let began = false;
-    const queued = host.begin({ arcRunId: id, projectDialog }).then((steps) => {
+    const queued = host.begin({ arcRunId: id }).then((steps) => {
       began = true;
       return steps;
     });
@@ -453,7 +447,7 @@ describe("Arc runs", () => {
       release();
       const terminal = await settlement;
       await expect(queued).resolves.toEqual([]);
-      expect(projectDialog).not.toHaveBeenCalled();
+      expect(readHistory).not.toHaveBeenCalled();
       expect(start).not.toHaveBeenCalled();
       expect(write).toHaveBeenCalledTimes(1);
       expect(append).not.toHaveBeenCalled();
@@ -472,7 +466,7 @@ describe("Arc runs", () => {
         terminal.frontier.frontierId,
         {
           instructionCoverage: {},
-          projectDialog,
+
           reports: [],
         },
       );
@@ -508,12 +502,12 @@ describe("Arc runs", () => {
         await put(key, state);
         if (state.lifecycle === "completed") throw failure;
       });
-    const projectDialog = vi.fn(async () => dialog);
+    const readHistory = vi.spyOn(historyFor(host), "endCursor");
     try {
       await expect(
         host.advanceAction(driver.arcRunId, driver.frontier.frontierId, {
           reports: [],
-          projectDialog,
+
           instructionCoverage: {
             [taskId(driver.frontier.tasks[0]!)]: "applied",
           },
@@ -523,14 +517,14 @@ describe("Arc runs", () => {
       expect(state?.lifecycle).toBe("completed");
       const events = await workEventsFor(host).list(driver.arcRunId);
       write.mockClear();
-      projectDialog.mockClear();
-      await expect(
-        host.begin({ arcRunId: driver.arcRunId, projectDialog }),
-      ).resolves.toEqual([]);
+      readHistory.mockClear();
+      await expect(host.begin({ arcRunId: driver.arcRunId })).resolves.toEqual(
+        [],
+      );
       await expect(
         host.advanceAction(driver.arcRunId, driver.frontier.frontierId, {
           instructionCoverage: {},
-          projectDialog,
+
           reports: [],
         }),
       ).rejects.toThrow(
@@ -539,7 +533,7 @@ describe("Arc runs", () => {
       expect(await store.getState(arcRunKey(driver.arcRunId))).toEqual(state);
       expect(await workEventsFor(host).list(driver.arcRunId)).toEqual(events);
       expect(write).not.toHaveBeenCalled();
-      expect(projectDialog).not.toHaveBeenCalled();
+      expect(readHistory).not.toHaveBeenCalled();
     } finally {
       write.mockRestore();
       host.stop();
@@ -558,7 +552,7 @@ describe("Arc runs", () => {
     const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
     const [step] = await host.begin({
       principal: ALICE_OWNER,
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     if (step?.kind !== "trigger") throw new Error("Expected trigger");
     expect(await host.getRunView(step.arcRunId)).toMatchObject({
@@ -868,22 +862,17 @@ function Stock() {
       $instruct("Reply.");
     }`),
     );
-    const project = (message: string) =>
-      projectorFor({
-        cursor: { user: 1, self: 0 },
-        lastTurns: [{ role: "user", message }],
-      });
     await expect(
       arcHost.begin({
         principal: ALICE_OWNER,
-        projectDialog: project("goodbye"),
+        message: userMessage("goodbye"),
       }),
     ).resolves.toEqual([]);
     await expect(collectArcRunStates(store)).resolves.toEqual([]);
     const matched = expectSoleDriver(
       await arcHost.begin({
         principal: ALICE_OWNER,
-        projectDialog: project("hello"),
+        message: userMessage("hello"),
       }),
     );
     await expect(collectArcRunStates(store)).resolves.toEqual([
@@ -891,7 +880,7 @@ function Stock() {
     ]);
   });
 
-  it("begins an instruction from caller-provided dialog and commits coverage", async () => {
+  it("projects the activating message for an instruction and commits coverage", async () => {
     const arcHost = await makeArcHostWithSource("greet", GREET_SOURCE);
     const dialog = {
       cursor: { user: 0, self: 0 },
@@ -907,23 +896,21 @@ function Stock() {
         role: "greeter",
         texts: ["Welcome the user warmly."],
         arcRunId: driver.arcRunId,
-        dialog,
+        dialog: { ...dialog, cursor: { user: 1, self: 0 }, view: "greeter" },
       }),
     ]);
+    await arcHost.recordMessage(driver.arcRunId, {
+      from: { kind: "role", role: "greeter" },
+      to: { kind: "audience", name: "originator" },
+      content: "Welcome.",
+    });
 
-    const committed = await advanceView(
-      driver,
-      {
-        cursor: { user: 0, self: 0 },
-        lastTurns: [...dialog.lastTurns, { role: "self", message: "Welcome." }],
+    const committed = await advanceView(driver, {
+      reports: [],
+      instructionCoverage: {
+        [taskId(begun.tasks[0]!)]: "applied",
       },
-      {
-        reports: [],
-        instructionCoverage: {
-          [taskId(begun.tasks[0]!)]: "applied",
-        },
-      },
-    );
+    });
 
     expect(committed.status).toBe("completed");
   });
@@ -940,10 +927,6 @@ function Stock() {
     if (driver.kind !== "action") return;
 
     const advanced = await driver.advance({
-      dialog: {
-        cursor: { user: 0, self: 0 },
-        lastTurns: [...dialog.lastTurns, { role: "self", message: "Welcome." }],
-      },
       input: {
         reports: [],
         instructionCoverage: {
@@ -971,7 +954,6 @@ function Stock() {
     const driver = new StepDriver(arcHost, expectSoleDriver(begun));
 
     const advanced = await driver.advance({
-      dialog,
       input: {
         reports: [
           {
@@ -1097,19 +1079,12 @@ function Helper() {
       toArcRef("helper", "Helper"),
     ]);
     expect(begun.snapshotId).toMatch(/^arc-snapshot:/);
-    await advanceView(
-      driver,
-      {
-        cursor: { user: 0, self: 0 },
-        lastTurns: [{ role: "self", message: "Helped." }],
+    await advanceView(driver, {
+      reports: [],
+      instructionCoverage: {
+        [taskId(begun.tasks[0]!)]: "applied",
       },
-      {
-        reports: [],
-        instructionCoverage: {
-          [taskId(begun.tasks[0]!)]: "applied",
-        },
-      },
-    );
+    });
     const state = await store.getState(arcRunKey(driver.arcRunId));
     expect(state?.deps).toEqual(begun.deps);
     expect(state?.snapshotId).toBe(begun.snapshotId);
@@ -1293,7 +1268,7 @@ function Main() {
       { workspaceScope: "run", bundle: {}, contextIsolation: "node" },
       { replace: true },
     );
-    const continued = await advanceView(existing, dialog, {
+    const continued = await advanceView(existing, {
       reports: [],
       instructionCoverage: { [taskId(firstTask)]: "applied" },
     });
@@ -1456,7 +1431,7 @@ function Main() {
       throw new Error("Expected a live generation");
     expect(first.artifactCount).toBe(2);
 
-    await advanceView(driver, dialog, {
+    await advanceView(driver, {
       reports: [],
       instructionCoverage: {
         [taskId(driver.frontier.tasks[0]!)]: "applied",
@@ -1530,7 +1505,7 @@ function Main() {
     const notePath = join(workspacePath, "notes", "shared.md");
     await writeFile(notePath, "artifact text from writer", "utf8");
 
-    const committed = await advanceView(driver, dialog, {
+    const committed = await advanceView(driver, {
       reports: [],
       instructionCoverage: {
         [taskId(begun.tasks[0]!)]: "applied",
@@ -1568,11 +1543,9 @@ function Main() {
 
   it("returns idle for a missing targeted run even when a registered trigger matches", async () => {
     const arcHost = await makeArcHostWithSource("greeting", GREET_SOURCE);
-    const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
 
     const begun = await arcHost.begin({
       arcRunId: ARC_RUN_ID,
-      projectDialog: projectorFor(dialog),
     });
 
     expect(begun).toEqual([]);
@@ -1590,7 +1563,7 @@ function Main() {
     const activated = await beginActivatedView(first, dialog);
 
     const second = await createTestArcHost({ store });
-    const restored = await beginView(second, activated.arcRunId, dialog);
+    const restored = await beginView(second, activated.arcRunId);
 
     expect(restored.status).toBe("ready");
     expect(restored.briefs.instructions).toEqual(activated.briefs.instructions);
@@ -1610,7 +1583,7 @@ function Main() {
       restored.frontierId,
       {
         reports: [],
-        projectDialog: projectorFor(dialog),
+
         instructionCoverage: {
           [taskId(instruction!)]: "applied",
         },
@@ -1651,7 +1624,7 @@ function Main() {
       activated.frontierId,
       {
         reports: [],
-        projectDialog: projectorFor(dialog),
+
         instructionCoverage: {
           [taskId(instruction!)]: "applied",
         },
@@ -1666,7 +1639,7 @@ function Main() {
     expect(postcheck.briefs.judgments).toHaveLength(1);
 
     const second = await createTestArcHost({ store });
-    const restored = await beginView(second, activated.arcRunId, dialog);
+    const restored = await beginView(second, activated.arcRunId);
     expect(restored.briefs.instructions).toEqual(postcheck.briefs.instructions);
     expect(restored.briefs.judgments).toEqual(postcheck.briefs.judgments);
     expect(restored.tasks.some((task) => task.kind === "instruction")).toBe(
@@ -1678,7 +1651,7 @@ function Main() {
       restored.frontierId,
       {
         instructionCoverage: {},
-        projectDialog: projectorFor(dialog),
+
         reports: [
           {
             outcome: "completed",
@@ -1705,19 +1678,12 @@ function Main() {
       lastTurns: [],
     });
     const begun = driver.frontier;
-    await advanceView(
-      driver,
-      {
-        cursor: { user: 0, self: 0 },
-        lastTurns: [{ role: "self", message: "Welcome." }],
+    await advanceView(driver, {
+      reports: [],
+      instructionCoverage: {
+        [taskId(begun.tasks[0]!)]: "applied",
       },
-      {
-        reports: [],
-        instructionCoverage: {
-          [taskId(begun.tasks[0]!)]: "applied",
-        },
-      },
-    );
+    });
 
     expect(
       records
@@ -1815,12 +1781,11 @@ function Beta() {
       principal: ALICE_OWNER,
       clientId: "client-1",
       activationPolicy: "all",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     const trig = expectSoleTrigger(begun);
 
     const advanced = await arcHost.advanceTrigger(trig.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -1883,7 +1848,7 @@ function Gated() {
     const begun = await arcHost.begin({
       principal: ALICE_OWNER,
       activationPolicy: "all",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
 
     const action = begun.find((step) => step.kind === "action");
@@ -1945,7 +1910,6 @@ function Stock() {
     });
     const trig = expectSoleTrigger(begun);
     const advanced = await arcHost.advanceTrigger(trig.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -1977,7 +1941,6 @@ function Stock() {
     });
     const againTrig = expectSoleTrigger(again);
     const repeated = await arcHost.advanceTrigger(againTrig.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -2041,7 +2004,6 @@ function Stock() {
 
     await expect(
       arcHost.advanceTrigger(trig.arcRunId, {
-        projectDialog: projectorFor(dialog),
         reports: trig.frontier.briefs.judgments.map((judgment) => ({
           error: "failed" as const,
           code: "semantic-failed",
@@ -2103,13 +2065,9 @@ function Main() {
       ],
     });
 
-    const resolved = await arcHost.resolveHandshake(
-      handshake.handshakeId,
-      { runChoice: { action: "join", arcRunId: first.arcRunId } },
-      {
-        projectDialog: projectorFor(secondDialog),
-      },
-    );
+    const resolved = await arcHost.resolveHandshake(handshake.handshakeId, {
+      runChoice: { action: "join", arcRunId: first.arcRunId },
+    });
     assert(
       resolved.status === "ok" && resolved.step.kind === "action",
       "Expected resolution to return an action step.",
@@ -2174,17 +2132,14 @@ function Main() {
       }),
     );
 
+    vi.spyOn(replay, "putCheckpoint").mockRejectedValueOnce(
+      new Error("checkpoint failed"),
+    );
     await expect(
-      arcHost.resolveHandshake(
-        failedChoice.handshakeId,
-        { runChoice: { action: "join", arcRunId: first.arcRunId } },
-        {
-          projectDialog: async () => {
-            throw new Error("projection failed");
-          },
-        },
-      ),
-    ).rejects.toThrow("projection failed");
+      arcHost.resolveHandshake(failedChoice.handshakeId, {
+        runChoice: { action: "join", arcRunId: first.arcRunId },
+      }),
+    ).rejects.toThrow("checkpoint failed");
     await expect(store.getState(arcRunKey(first.arcRunId))).resolves.toEqual(
       expect.objectContaining({ reactivationCount: 0 }),
     );
@@ -2216,11 +2171,9 @@ function Main() {
         principal: ALICE_OWNER,
       }),
     );
-    const retried = await arcHost.resolveHandshake(
-      retryChoice.handshakeId,
-      { runChoice: { action: "join", arcRunId: first.arcRunId } },
-      { projectDialog: projectorFor(dialog) },
-    );
+    const retried = await arcHost.resolveHandshake(retryChoice.handshakeId, {
+      runChoice: { action: "join", arcRunId: first.arcRunId },
+    });
     expect(retried.status).toBe("ok");
     await expect(store.getState(arcRunKey(first.arcRunId))).resolves.toEqual(
       expect.objectContaining({ reactivationCount: 1 }),
@@ -2264,11 +2217,9 @@ function Main() {
 
     const results = await Promise.all(
       handshakes.map((handshake) =>
-        arcHost.resolveHandshake(
-          handshake.handshakeId,
-          { runChoice: { action: "join", arcRunId: first.arcRunId } },
-          { projectDialog: projectorFor(dialog) },
-        ),
+        arcHost.resolveHandshake(handshake.handshakeId, {
+          runChoice: { action: "join", arcRunId: first.arcRunId },
+        }),
       ),
     );
     expect(results.filter((result) => result.status === "ok")).toHaveLength(1);
@@ -2315,18 +2266,16 @@ function Main() {
       await arcHost.begin({
         principal: ALICE_OWNER,
         activationPolicy: "choose",
-        projectDialog: projectorFor(oldDialog),
+        message: userMessage(oldDialog),
       }),
     );
     expect(choice).toMatchObject({
       arcDescription: "Watch for old.",
       requirement: { kind: "arc-choice" },
     });
-    const selected = await arcHost.resolveHandshake(
-      choice.handshakeId,
-      { arcChoice: { activate: true } },
-      { projectDialog: projectorFor(oldDialog) },
-    );
+    const selected = await arcHost.resolveHandshake(choice.handshakeId, {
+      arcChoice: { activate: true },
+    });
     assert(
       selected.status === "ok" && selected.step.kind === "handshake",
       "Expected run choice.",
@@ -2339,20 +2288,14 @@ function Main() {
       candidates: [expect.objectContaining({ arcRunId: first.arcRunId })],
     });
     await expect(
-      arcHost.resolveHandshake(
-        handshake.handshakeId,
-        { runChoice: { action: "fresh" } },
-        {
-          projectDialog: projectorFor(oldDialog),
-        },
-      ),
+      arcHost.resolveHandshake(handshake.handshakeId, {
+        runChoice: { action: "fresh" },
+      }),
     ).resolves.toMatchObject({ status: "invalid" });
 
-    const reentered = await arcHost.resolveHandshake(
-      handshake.handshakeId,
-      { runChoice: { action: "join", arcRunId: first.arcRunId } },
-      { projectDialog: projectorFor(oldDialog) },
-    );
+    const reentered = await arcHost.resolveHandshake(handshake.handshakeId, {
+      runChoice: { action: "join", arcRunId: first.arcRunId },
+    });
     assert(
       reentered.status === "ok" && reentered.step.kind === "action",
       "Expected resolution to return an action step.",
@@ -2396,17 +2339,15 @@ function Main() {
         await arcHost.begin({
           principal: ALICE_OWNER,
           activationPolicy: policy,
-          projectDialog: projectorFor(dialog),
+          message: userMessage(dialog),
         }),
       );
       if (policy === "choose") {
         expect(handshake.requirement.kind).toBe("arc-choice");
         expect(handshake).not.toHaveProperty("arcDescription");
-        const accepted = await arcHost.resolveHandshake(
-          handshake.handshakeId,
-          { arcChoice: { activate: true } },
-          { projectDialog: projectorFor(dialog) },
-        );
+        const accepted = await arcHost.resolveHandshake(handshake.handshakeId, {
+          arcChoice: { activate: true },
+        });
         assert(accepted.status === "ok" && accepted.step.kind === "handshake");
         handshake = accepted.step;
         expect(handshake).not.toHaveProperty("arcDescription");
@@ -2418,11 +2359,9 @@ function Main() {
         freshAvailable: true,
         candidates: [expect.objectContaining({ arcRunId: existing.arcRunId })],
       });
-      const reentered = await arcHost.resolveHandshake(
-        handshake.handshakeId,
-        { runChoice: { action: "join", arcRunId: existing.arcRunId } },
-        { projectDialog: projectorFor(dialog) },
-      );
+      const reentered = await arcHost.resolveHandshake(handshake.handshakeId, {
+        runChoice: { action: "join", arcRunId: existing.arcRunId },
+      });
       assert(
         reentered.status === "ok" && reentered.step.kind === "action",
         "Expected resolution to return an action step.",
@@ -2503,13 +2442,12 @@ function Fresh() {
       await arcHost.begin({
         principal: ALICE_OWNER,
         activationPolicy: "first",
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       }),
     );
 
     const settled = expectSoleDriver(
       await arcHost.advanceTrigger(probe.arcRunId, {
-        projectDialog: projectorFor(dialog),
         reports: [
           {
             outcome: "completed",
@@ -2548,7 +2486,6 @@ function Main() {
     );
     const first = expectSoleDriver(
       await arcHost.advanceTrigger(firstProbe.arcRunId, {
-        projectDialog: projectorFor(dialog),
         reports: [
           {
             outcome: "completed",
@@ -2569,7 +2506,6 @@ function Main() {
     const results = await Promise.all(
       probes.map((probe) =>
         arcHost.advanceTrigger(probe.arcRunId, {
-          projectDialog: projectorFor(dialog),
           reports: [
             {
               outcome: "completed",
@@ -2623,7 +2559,6 @@ function Main() {
           });
         const match = (probe: TriggerStep) =>
           arcHost.advanceTrigger(probe.arcRunId, {
-            projectDialog: projectorFor(dialog),
             reports: [
               {
                 outcome: "completed",
@@ -2643,7 +2578,6 @@ function Main() {
         if (!retiringFirst)
           await expect(match(probes[1]!)).resolves.toEqual([]);
         const retiredSteps = await arcHost.advanceTrigger(probes[0]!.arcRunId, {
-          projectDialog: projectorFor(dialog),
           reports: [retiringReport],
         });
         if (retiringFirst) expect(retiredSteps).toEqual([]);
@@ -2696,7 +2630,6 @@ function Main() {
 
     const activated = expectSoleDriver(
       await arcHost.advanceTrigger(probe.arcRunId, {
-        projectDialog: projectorFor(dialog),
         reports: [
           {
             outcome: "completed",
@@ -2736,7 +2669,6 @@ function Main() {
     await host.registerArcs([{ source: "deleted-probe", delete: true }]);
     await host.registerArc("deleted-probe", document);
     const steps = await host.advanceTrigger(probe.arcRunId, {
-      projectDialog: projectorFor(dialog),
       reports: [
         {
           outcome: "completed",
@@ -2780,7 +2712,6 @@ function Main() { this.trigger = () => judge("event matches"); }
 
     await expect(
       arcHost.advanceTrigger(probe.arcRunId, {
-        projectDialog: projectorFor(dialog),
         reports: [
           {
             outcome: "completed",
@@ -2814,7 +2745,7 @@ function Main() { this.trigger = () => judge("event matches"); }
       }),
     ]);
 
-    const committed = await advanceView(driver, dialog, {
+    const committed = await advanceView(driver, {
       instructionCoverage: {},
       reports: [{ outcome: "disposition", deflect: {} }],
     });
@@ -2874,7 +2805,7 @@ function Main() {
   this.effects = () => { if (judge(\`close?\`)) closed.$set(true); };
   $instruct(\`Work.\`);
 }`);
-    const effects = await advanceView(closing.driver, dialog, {
+    const effects = await advanceView(closing.driver, {
       reports: [],
       instructionCoverage: {
         [taskId(closing.driver.frontier.tasks[0]!)]: "applied",
@@ -2926,7 +2857,7 @@ function Main() {
     $instruct(\`Do the work.\`);
   }
 }`);
-    const caught = await advanceView(driver, dialog, {
+    const caught = await advanceView(driver, {
       reports: [interrupt("external", "ping")],
       instructionCoverage: { [taskId(driver.frontier.tasks[0]!)]: "ignored" },
     });
@@ -2937,7 +2868,7 @@ function Main() {
 
   it("leaves the run active after an uncaught worker interrupt disposition", async () => {
     const { driver, store } = await activate(GREET_SOURCE);
-    const interrupted = await advanceView(driver, dialog, {
+    const interrupted = await advanceView(driver, {
       reports: [interrupt("external")],
       instructionCoverage: { [taskId(driver.frontier.tasks[0]!)]: "ignored" },
     });
@@ -2952,7 +2883,7 @@ function Main() {
 
   it("poisons a worker disposition the frontier does not accept", async () => {
     const instructing = await activate(GREET_SOURCE);
-    const deflected = await advanceView(instructing.driver, dialog, {
+    const deflected = await advanceView(instructing.driver, {
       reports: [
         { error: "failed", code: "worker-timeout", message: "Timed out." },
         { outcome: "disposition", deflect: {} },
@@ -2982,7 +2913,6 @@ function Main() {
 }`);
     const effects = (
       await closing.driver.advance({
-        dialog,
         input: {
           reports: [],
           instructionCoverage: {
@@ -2991,7 +2921,7 @@ function Main() {
         },
       })
     ).driver;
-    const interrupted = await advanceView(effects, dialog, {
+    const interrupted = await advanceView(effects, {
       reports: [interrupt("external")],
       instructionCoverage: {},
     });
@@ -3005,7 +2935,7 @@ function Main() {
   it("lets a disposition override completed and failed feedback in its batch", async () => {
     const { driver, store, records } = await activate(DEFLECTABLE_SOURCE);
     const judgmentId = driver.frontier.briefs.judgments[0]!.id;
-    const interrupted = await advanceView(driver, dialog, {
+    const interrupted = await advanceView(driver, {
       reports: [
         {
           outcome: "completed",
@@ -3037,13 +2967,13 @@ function Main() {
 
   it("redispatches the instruction an uncaught interrupt disposition left unapplied", async () => {
     const { arcHost, driver } = await activate(GREET_SOURCE);
-    await advanceView(driver, dialog, {
+    await advanceView(driver, {
       reports: [interrupt("external")],
       instructionCoverage: { [taskId(driver.frontier.tasks[0]!)]: "ignored" },
     });
     await arcHost.releaseAction(driver.arcRunId, driver.frontier.frontierId);
 
-    const continued = await beginView(arcHost, driver.arcRunId, dialog);
+    const continued = await beginView(arcHost, driver.arcRunId);
     expect(continued.tasks).toEqual([
       expect.objectContaining({
         kind: "instruction",
@@ -3239,7 +3169,6 @@ describe("pinned source manifests", () => {
     );
     const next = (
       await driver.advance({
-        dialog,
         input: {
           instructionCoverage: Object.fromEntries(
             driver.frontier.briefs.instructions.map((item) => [
@@ -3272,7 +3201,7 @@ describe("pinned source manifests", () => {
     const fresh = expectSoleDriver(
       await host.begin({
         principal: "another-owner",
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       }),
     );
     expect(
@@ -3285,7 +3214,7 @@ describe("pinned source manifests", () => {
     const restarted = await createTestArcHost({
       store: new JsonFileArcHostStore({ dir }),
     });
-    const resumed = await beginView(restarted, driver.arcRunId, dialog);
+    const resumed = await beginView(restarted, driver.arcRunId);
     const resumedTask = resumed.tasks[0]!;
     if (resumedTask.kind !== "instruction")
       throw new Error("Expected resumed instruction");
@@ -3314,7 +3243,7 @@ describe("pinned source manifests", () => {
       });
       const [gate] = await host.begin({
         principal: ALICE_OWNER,
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       });
       await host.registerArc(
         "source",
@@ -3335,7 +3264,6 @@ describe("pinned source manifests", () => {
         ).toEqual({ "guide/": "/tmp/original-manifest" });
         activated = expectSoleDriver(
           await host.advanceTrigger(gate.arcRunId, {
-            projectDialog: projectorFor(dialog),
             reports: [
               {
                 outcome: "completed",
@@ -3347,11 +3275,9 @@ describe("pinned source manifests", () => {
           }),
         );
       } else if (gate?.kind === "handshake") {
-        const result = await host.resolveHandshake(
-          gate.handshakeId,
-          { workspace: "/tmp/original-workspace" },
-          { projectDialog: projectorFor(dialog) },
-        );
+        const result = await host.resolveHandshake(gate.handshakeId, {
+          workspace: "/tmp/original-workspace",
+        });
         if (result.status !== "ok" || result.step.kind !== "action")
           throw new Error("Expected activated handshake");
         activated = result.step;

@@ -39,6 +39,8 @@ Only `arcRef` and `dialog` are required.
 
 Every input has a `SimulationSite` in `site`: the requesting node's `sourceRef`, the runtime `briefId`, and optional grouped observation `field`.
 
+The simulator captures a fixed dialog once per simulation or a provider’s result once per call. Every role and alternative at that step reads the same snapshot. `getPath()` returns a complete, detached dialog for each step. Replay requires no history store.
+
 `SimulationContext` supplies the current `stage` (`trigger` or `action`), replay `position`, `sourceRef`, `previousDialog`, traversal state in `traversals`, and earlier `choices` on this path. For `accept`, `choices` also includes earlier choices in the same proposed group. Each `SimulationChoice` has its `input`, one-based `occurrence`, and `answer`: a Boolean for judgments, an `ObservationReport` for observations, or a `HostCallReport` for host calls.
 
 The `values` callback returns `SimulationValues` with three fields:
@@ -83,7 +85,7 @@ Omitted fields use these defaults. Values must be positive safe integers, except
 | `maxValuesPerInput` | 32 | Concrete candidates per input; unknown is additional. |
 | `maxArrayLength` | 3 | Length of automatically generated arrays. |
 | `maxPendingPrefixes` | 2,048 | Retained frontiers and pending variations. |
-| `maxRecordBytes` | 33,554,432 | Serialized recording data, including steps and checkpoints; a materialized JSONL trace can be larger. |
+| `maxRecordBytes` | 33,554,432 | Serialized recording data, including steps, checkpoints and one copy of each retained dialog snapshot. A materialized JSONL trace can be larger. |
 
 ### Reading `SimulationResult`
 

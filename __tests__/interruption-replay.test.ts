@@ -1,7 +1,7 @@
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toArcRef } from "@elem-app/arc/runtime";
-import type { Dialog } from "@elem-app/arc/types";
 import { expect, it } from "vitest";
+import { bindDialogSnapshot } from "../src/service/dialog-projection.js";
 import { RecordingRuntime } from "../src/service/replay-recorder.js";
 import {
   alignActionReplay,
@@ -52,8 +52,8 @@ it.each(["interrupted", "poisoned", "covered"] as const)(
     };
     const initial = structuredClone(hostModules);
     recorder.setHostModuleState(hostModules);
-    const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
-    const brief = await recorder.start([root], dialog);
+    const snapshot = bindDialogSnapshot([]);
+    const brief = await recorder.start([root], snapshot);
     if (!brief.canProgress) throw new Error("Expected pending work");
     const terminal = await recorder.progress(
       brief,
@@ -65,7 +65,7 @@ it.each(["interrupted", "poisoned", "covered"] as const)(
             },
           }
         : { move: "interrupt", interruption: { id: "deadline", reason: "" } },
-      dialog,
+      snapshot,
       "host-interruption",
     );
     expect(terminal).toMatchObject({ canProgress: false, outcome });
@@ -91,18 +91,18 @@ it.each(["live", "reconstructed"] as const)(
     const root = runtime.newTraversal(toArcRef("interrupt", "Main"));
     root.phase = "entered";
     root.enterCount = 1;
-    const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
+    const snapshot = bindDialogSnapshot([]);
     const store = new InMemoryReplayStore();
     const run = "interruption-replay" as ArcRunId;
     let recording = new RecordingRuntime(runtime, store, run, {
       reactivationCount: 0,
     });
-    const brief = await recording.start([root], dialog);
+    const brief = await recording.start([root], snapshot);
     if (!brief.canProgress) throw new Error("Expected pending instruction");
     const stopped = await recording.progress(
       brief,
       { move: "interrupt", interruption: { id: "network", reason: "lost" } },
-      dialog,
+      snapshot,
       "worker",
     );
     await recording.captureHostModuleState(stopped);
@@ -130,6 +130,7 @@ it.each(["live", "reconstructed"] as const)(
     const candidate = () => new Runtime().add("interrupt", document).init();
     const verify = async () =>
       alignActionReplay({
+        history: [],
         snapshotRuntime: candidate(),
         steps: await store.listSteps(run),
         checkpoints: await store.listCheckpoints(run),
@@ -145,7 +146,7 @@ it.each(["live", "reconstructed"] as const)(
       recording = new RecordingRuntime(candidate(), store, run, {
         reactivationCount: 0,
       });
-    let resumed = await recording.start(stopped.traversals, dialog);
+    let resumed = await recording.start(stopped.traversals, snapshot);
     if (!resumed.canProgress) throw new Error("Expected continued instruction");
     expect(resumed.traversals[0]?.enterCount).toBe(1);
     expect(resumed.traversals[0]?.state).toBeUndefined();
@@ -155,7 +156,7 @@ it.each(["live", "reconstructed"] as const)(
       });
       resumed = await recording.start(
         structuredClone(resumed.traversals),
-        dialog,
+        snapshot,
       );
       if (!resumed.canProgress)
         throw new Error("Expected reconstructed instruction");
@@ -163,7 +164,7 @@ it.each(["live", "reconstructed"] as const)(
     const stoppedAgain = await recording.progress(
       resumed,
       { move: "interrupt", interruption: { id: "network", reason: "lost" } },
-      dialog,
+      snapshot,
       "worker",
     );
     await recording.captureHostModuleState(stoppedAgain);
@@ -175,7 +176,7 @@ it.each(["live", "reconstructed"] as const)(
       });
     resumed = await recording.start(
       structuredClone(stoppedAgain.traversals),
-      dialog,
+      snapshot,
     );
     if (!resumed.canProgress)
       throw new Error("Expected second continued instruction");
@@ -185,7 +186,7 @@ it.each(["live", "reconstructed"] as const)(
       });
       resumed = await recording.start(
         structuredClone(resumed.traversals),
-        dialog,
+        snapshot,
       );
       if (!resumed.canProgress)
         throw new Error("Expected second reconstructed instruction");
@@ -196,7 +197,7 @@ it.each(["live", "reconstructed"] as const)(
         move: "proceed",
         instructions: { [resumed.instructions[0]!.id]: { status: "applied" } },
       },
-      dialog,
+      snapshot,
       "worker",
     );
     await recording.captureHostModuleState(done);

@@ -12,11 +12,7 @@ import {
 } from "../src/testing.js";
 import { beginActivatedDriver } from "./arc-host-helpers.js";
 import { GREET_SOURCE } from "./helpers.js";
-import {
-  makeReplayHost,
-  runToCompletion,
-  userDialog,
-} from "./replay-helpers.js";
+import { makeReplayHost, runToCompletion } from "./replay-helpers.js";
 
 function summarize(steps: readonly ReplayStep[]): string[] {
   return steps.map((step) => {
@@ -96,7 +92,6 @@ describe("replay recording", () => {
     const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
     const driver = await beginActivatedDriver(host, dialog);
     await driver.advance({
-      dialog,
       input: {
         reports: [
           {
@@ -134,7 +129,7 @@ describe("replay recording", () => {
     expect(triggerSteps[0]).toEqual({
       kind: "trigger-start",
       position: { stage: "trigger", index: 0, reactivationCount: 0 },
-      dialog: userDialog("hi"),
+      historyRange: { start: 0, end: 1 },
     });
     expect(triggerSteps[1]).toMatchObject({
       kind: "trigger-brief",

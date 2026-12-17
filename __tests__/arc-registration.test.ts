@@ -1,7 +1,11 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTestArcHost, moduleHubFor } from "./work-event-fixtures.js";
+import {
+  createTestArcHost,
+  moduleHubFor,
+  userMessage,
+} from "./work-event-fixtures.js";
 
 import { parse } from "@elem-app/arc/parser";
 import { RuntimeRegistrationError, toArcRef, toNodeRef } from "@elem-app/arc/runtime";
@@ -67,7 +71,7 @@ describe("Arc registration and discovery", () => {
       ]);
       const input = {
         principal: ALICE_OWNER,
-        projectDialog: async () => dialog,
+        message: userMessage(dialog),
         activationPolicy: "all" as const,
       };
       expect(await host.begin({ ...input, arcRefs: [] })).toEqual([]);
@@ -83,7 +87,6 @@ describe("Arc registration and discovery", () => {
       expect(
         await host.begin({
           arcRunId: action.arcRunId,
-          projectDialog: input.projectDialog,
         }),
       ).toHaveLength(1);
     } finally {
@@ -91,10 +94,8 @@ describe("Arc registration and discovery", () => {
     }
   });
 
-  it("captures trigger root selection before awaiting the initial dialog", async () => {
+  it("captures trigger root selection before asynchronous admission", async () => {
     const host = await createTestArcHost({ store: new InMemoryArcHostStore() });
-    const entered = deferred();
-    const unblock = deferred();
     try {
       await host.registerArc(
         "selection",
@@ -107,21 +108,14 @@ describe("Arc registration and discovery", () => {
         principal: ALICE_OWNER,
         arcRefs: refs,
         activationPolicy: "all",
-        projectDialog: async () => {
-          entered.resolve();
-          await unblock.promise;
-          return { cursor: { user: 0, self: 0 }, lastTurns: [] };
-        },
+        message: userMessage("start"),
       });
-      await entered.promise;
       refs.splice(0, 1, toArcRef("selection", "Two"));
-      unblock.resolve();
       const action = expectSoleDriver(await pending);
       expect(await host.getRunView(action.arcRunId)).toMatchObject({
         arcRef: toArcRef("selection", "One"),
       });
     } finally {
-      unblock.resolve();
       await host.stop();
     }
   });
@@ -615,7 +609,7 @@ function Main() {
     );
 
     await expect(
-      advanceView(driver, dialog, {
+      advanceView(driver, {
         reports: [],
         instructionCoverage: { [taskId(driver.frontier.tasks[0]!)]: "applied" },
       }),
@@ -634,9 +628,9 @@ function Main() {
         async () => false,
       ),
     );
-    const restarted = await beginDriver(arcHost, driver.arcRunId, dialog);
+    const restarted = await beginDriver(arcHost, driver.arcRunId);
     await expect(
-      advanceView(restarted, dialog, {
+      advanceView(restarted, {
         reports: [],
         instructionCoverage: {
           [taskId(driver.frontier.tasks[0]!)]: "applied",
@@ -817,64 +811,91 @@ function BadContextIsolation() {
     );
   });
 
-  it("rejects a workerRole declared inside instruction hostParams at registration", async () => {
-    const arcHost = await makeArcHost();
-
-    await expect(
-      arcHost.registerArc(
-        "instruction-worker-role",
-        parse(`
-"arc";
-
-function Delegate() {
-  this.trigger = () => {
-    return true;
-  };
-  this.hostParams = { workerRole: "writer" };
-  $instruct(\`Draft the reply.\`, {
-    hostParams: { workerRole: "reviewer" },
-  });
-}
-`),
-      ),
-    ).rejects.toThrow(
-      'Arc source "instruction-worker-role" node "Delegate" declares a workerRole inside instruction hostParams',
-    );
-
-    // Rejection precedes every registration side effect, so the same source
-    // registers cleanly afterwards.
-    await expect(
-      arcHost.registerArc("instruction-worker-role", parse(GREET_SOURCE)),
-    ).resolves.toBeUndefined();
-  });
-
-  it("rejects an instruction-level workerRole nested in branches and invoke bodies", async () => {
-    const arcHost = await makeArcHost();
-
-    await expect(
-      arcHost.registerArc(
-        "nested-worker-role",
-        parse(`
-"arc";
-
+  it("discovers instruction and observation roles in nested bodies and hooks", async () => {
+    const arcHost = await makeArcHostWithSource(
+      "nested-worker-role",
+      `"arc";
 function Outer() {
-  this.trigger = () => {
-    return true;
-  };
+  this.hostParams = {workerRole:"writer"};
   let ready = Bool();
+  let ok = Bool();
+  this.trigger = () => {
+    $observe(ready, {hostParams:{workerRole:"probe"}});
+    return ready;
+  };
   invoke(() => {
     if (ready == true) {
-      $instructLoop(\`Keep the user engaged.\`, {
-        resolveWhen: () => judge(\`is the user engaged\`),
-        hostParams: { workerRole: "entertainer" },
+      $instructLoop("Check", {
+        resolveWhen: () => {
+          $observe({ok,ready}, {hostParams:{workerRole:"auditor"}});
+          return ok;
+        },
+        hostParams: {workerRole:"reviewer", nested:{workerRole:"ignored"}},
       });
     }
   });
-}
-`),
-      ),
-    ).rejects.toThrow("declares a workerRole inside instruction hostParams");
+  $enterLoop(Child, {resolveWhen:()=>{
+    $observe(ready,{hostParams:{workerRole:"checker"}});
+    return ready;
+  }});
+  function Child() {
+    let items = Array(Str());
+    let a = Bool();
+    let b = Bool();
+    items.$map(() => {
+      task: {
+        $observeOrAsk({a,b}, {hostParams:{workerRole:"assistant"}});
+      }
+    });
+    this.catchDeflection = () => {
+      $observeOrAsk(a, {hostParams:{workerRole:"helper"}});
+      return a;
+    };
+  }
+}`,
+    );
+    expect(arcHost.knownWorkerRoles()).toEqual(
+      new Set([
+        DEFAULT_WORKER_ROLE,
+        "writer",
+        "probe",
+        "auditor",
+        "reviewer",
+        "checker",
+        "assistant",
+        "helper",
+      ]),
+    );
   });
+
+  it.each([
+    [
+      '$instruct("Draft", {hostParams:{workerRole:" "}})',
+      "malformed hostParams.workerRole",
+    ],
+    [
+      "$observe(a, {hostParams:{workerRole:3}})",
+      "malformed hostParams.workerRole",
+    ],
+    [
+      '$observeOrAsk({a,b}, {hostParams:{contextIsolation:"node"}})',
+      "contextIsolation inside observation",
+    ],
+  ])(
+    "rejects invalid action metadata before registration for %s",
+    async (body, message) => {
+      const arcHost = await makeArcHost();
+      await expect(
+        arcHost.registerArc(
+          "invalid-action",
+          parse(`"arc"; function Main(){let a=Bool();let b=Bool();${body};}`),
+        ),
+      ).rejects.toThrow(message);
+      await expect(
+        arcHost.registerArc("invalid-action", parse(GREET_SOURCE)),
+      ).resolves.toBeUndefined();
+    },
+  );
 
   it("rejects instruction context isolation nested inside a map body", async () => {
     const arcHost = await makeArcHost();
@@ -951,19 +972,14 @@ function Update() {
       }),
     );
 
-    const next = await advanceView(
-      driver,
-      { cursor: { user: 1, self: 0 }, lastTurns: [] },
-      {
-        reports: [],
-        instructionCoverage: { [taskId(instruction!)]: "applied" },
-      },
-    );
+    await arcHost.recordMessage(driver.arcRunId, userMessage("Sent"));
+    const next = await advanceView(driver, {
+      reports: [],
+      instructionCoverage: { [taskId(instruction!)]: "applied" },
+    });
     const semanticTask = next.tasks.find((task) => task.kind === "semantic");
 
-    // The postcheck observation inherits the instruction's merged host params, and
-    // with instruction-level worker roles rejected those always name the node's
-    // worker role.
+    // The instruction overrides only tools, so its postcheck inherits the node's role.
     expect(semanticTask).toEqual(
       expect.objectContaining({
         kind: "semantic",
@@ -1362,10 +1378,7 @@ function Main() {
     );
     const steps = await host.begin({
       principal: ALICE_OWNER,
-      projectDialog: async () => ({
-        cursor: { user: 0, self: 0 },
-        lastTurns: [],
-      }),
+      message: userMessage("start"),
     });
     expect(steps).toHaveLength(1);
     const step = steps[0]!;
@@ -1424,10 +1437,7 @@ function Main() {
       expect(
         await host.begin({
           principal: ALICE_OWNER,
-          projectDialog: async () => ({
-            cursor: { user: 0, self: 0 },
-            lastTurns: [],
-          }),
+          message: userMessage("start"),
         }),
       ).toEqual([]);
       await host.stop();

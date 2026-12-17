@@ -1,6 +1,11 @@
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  beforeNextHistoryRead,
+  historyFor,
+  userMessage,
+} from "./work-event-fixtures.js";
 
 import type {
   ArcHostStep,
@@ -21,7 +26,6 @@ import {
   beginActivatedDriver,
   beginDriver,
   drainModuleEffects,
-  projectorFor,
 } from "./arc-host-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {
@@ -729,7 +733,7 @@ describe("Host interruption ownership", () => {
     try {
       clock.advanceTo(1100);
       clock.fireDue();
-      const paused = (await driver.deliverEffects({ dialog })).driver;
+      const paused = (await driver.deliverEffects()).driver;
       expect(called).toBe(0);
       expect(paused.frontier.frontierId).not.toBe(driver.frontier.frontierId);
       await executionControl.putExecutionControl({
@@ -737,10 +741,10 @@ describe("Host interruption ownership", () => {
         status: "running",
         updatedAt: new Date().toISOString(),
       });
-      const resumed = await beginDriver(host, driver.arcRunId, dialog);
+      const resumed = await beginDriver(host, driver.arcRunId);
       expect(called).toBe(1);
       expect(resumed.frontier.tasks[0]?.kind).toBe("instruction");
-      await beginDriver(host, driver.arcRunId, dialog);
+      await beginDriver(host, driver.arcRunId);
       expect(called).toBe(1);
     } finally {
       await host.stop();
@@ -983,16 +987,15 @@ describe("Host interruption ownership", () => {
       env.clock.advanceTo(1100);
       env.clock.fireDue();
       const delivery = takeModuleEffects(env.host)[0]!;
+      beforeNextHistoryRead(env.host, async () => {
+        projecting.resolve();
+        await release.promise;
+      });
       const interruption = env.host.advanceAction(
         driver.arcRunId,
         driver.frontier.frontierId,
         {
           ...delivery.effect,
-          projectDialog: async () => {
-            projecting.resolve();
-            await release.promise;
-            return dialog;
-          },
         },
       );
       await projecting.promise;
@@ -1000,7 +1003,6 @@ describe("Host interruption ownership", () => {
         driver.arcRunId,
         driver.frontier.frontierId,
         {
-          projectDialog: projectorFor(dialog),
           instructionCoverage: Object.fromEntries(
             driver.frontier.tasks.map((task) => [
               taskId(task),
@@ -1033,9 +1035,6 @@ describe("Host interruption ownership", () => {
           {
             instructionCoverage: {},
             reports: [],
-            projectDialog: async () => {
-              throw new Error("stale projector used");
-            },
           },
         );
         expect(again).toEqual(next);
@@ -1059,20 +1058,17 @@ describe("Host interruption ownership", () => {
     try {
       const [probe] = await host.begin({
         principal: "owner",
-        projectDialog: projectorFor(dialog),
+        message: userMessage(dialog),
       });
       if (probe?.kind !== "trigger") throw new Error("Expected trigger.");
       const [delivery] = takeModuleEffects(host);
       const judging = await host.advanceTrigger(probe.arcRunId, {
         ...delivery!.effect,
-        projectDialog: projectorFor(dialog),
       });
       expect(judging).toEqual([expect.objectContaining({ kind: "trigger" })]);
       await expect(
         host.advanceTrigger(probe.arcRunId, {
           ...delivery!.effect,
-          projectDialog: () =>
-            Promise.reject(new Error("A duplicate outcome must not project.")),
         }),
       ).resolves.toEqual(judging);
       expect(probeRetention(host).transient.triggering).toBe(1);
@@ -1200,7 +1196,7 @@ describe("Host interruption ownership", () => {
       const next = await env.host.advanceAction(
         driver.arcRunId,
         driver.frontier.frontierId,
-        { ...effects[0]!.effect, projectDialog: projectorFor(dialog) },
+        { ...effects[0]!.effect },
       );
       expect(progress).toHaveBeenCalledTimes(1);
       expect(
@@ -1220,7 +1216,6 @@ describe("Host interruption ownership", () => {
         driver.arcRunId,
         driver.frontier.frontierId,
         {
-          projectDialog: projectorFor(dialog),
           reports: [],
           instructionCoverage: {},
         },
@@ -1272,7 +1267,6 @@ describe("Host interruption ownership", () => {
           driver.arcRunId,
           driver.frontier.frontierId,
           {
-            projectDialog: projectorFor(dialog),
             ...feedback,
           },
         );
@@ -1317,7 +1311,6 @@ describe("Host interruption ownership", () => {
       expect(await env.replayStore.listSteps(driver.arcRunId)).toEqual(replay);
       const [next] = await env.host.begin({
         arcRunId: driver.arcRunId,
-        projectDialog: projectorFor(dialog),
       });
       if (next?.kind !== "action") throw new Error("Expected action");
       expect(next.frontier.tasks[0]?.kind).toBe("instruction");
@@ -1327,10 +1320,9 @@ describe("Host interruption ownership", () => {
         env.host.advanceAction(driver.arcRunId, driver.frontier.frontierId, {
           reports: [],
           instructionCoverage: {},
-          projectDialog: projectorFor(dialog),
         }),
       ).rejects.toThrow("Begin action execution");
-      const [caught] = await drainModuleEffects(env.host, [next], dialog);
+      const [caught] = await drainModuleEffects(env.host, [next]);
       expect(
         caught?.kind === "action" && caught.frontier.briefs.judgments,
       ).toHaveLength(1);
@@ -1400,7 +1392,6 @@ describe("Host interruption ownership", () => {
         expect(
           await host.begin({
             arcRunId: `unknown-${i}`,
-            projectDialog: projectorFor(dialog),
           }),
         ).toEqual([]);
       }
@@ -1411,11 +1402,10 @@ describe("Host interruption ownership", () => {
       clock.advanceTo(1100);
       const steps = await host.begin({
         arcRunId: driver.arcRunId,
-        projectDialog: projectorFor(dialog),
       });
       expect(steps).toHaveLength(1);
       expect(probeRetention(host).transient.actioning).toBe(1);
-      const [interrupted] = await drainModuleEffects(host, steps, dialog);
+      const [interrupted] = await drainModuleEffects(host, steps);
       if (interrupted?.kind !== "action") throw new Error("Missing handoff.");
       expect(interrupted.frontier.traversals[0]?.state).toBe("interrupted");
       await host.releaseAction(
@@ -1438,13 +1428,13 @@ describe("Host interruption ownership", () => {
       const driver = await beginActivatedDriver(env.host, dialog);
       await env.host.releaseAction(driver.arcRunId, driver.frontier.frontierId);
       const before = await env.store.getState(arcRunKey(driver.arcRunId));
-      const failure = new Error("projection failed during reconstruction");
+      const failure = new Error("history unavailable during reconstruction");
+      vi.spyOn(historyFor(env.host), "endCursor").mockRejectedValueOnce(
+        failure,
+      );
       await expect(
         env.host.begin({
           arcRunId: driver.arcRunId,
-          projectDialog: async () => {
-            throw failure;
-          },
         }),
       ).rejects.toBe(failure);
       expect(probeRetention(env.host).transient).toMatchObject({
@@ -1456,7 +1446,6 @@ describe("Host interruption ownership", () => {
       );
       const [next] = await env.host.begin({
         arcRunId: driver.arcRunId,
-        projectDialog: projectorFor(dialog),
       });
       expect(next?.kind).toBe("action");
     } finally {
@@ -1474,17 +1463,17 @@ describe("Host interruption ownership", () => {
     `),
     );
     const failure = new Error("second activation failed");
-    let projections = 0;
+    const history = historyFor(host);
+    const endCursor = history.endCursor.bind(history);
+    vi.spyOn(history, "endCursor")
+      .mockImplementationOnce(endCursor)
+      .mockRejectedValueOnce(failure);
     try {
       await expect(
         host.begin({
           principal: "owner",
           activationPolicy: "all",
-          // The first projection is the trigger-stage view.
-          projectDialog: async () => {
-            if (++projections === 3) throw failure;
-            return dialog;
-          },
+          message: userMessage("start"),
         }),
       ).rejects.toBe(failure);
       expect(probeRetention(host).transient).toMatchObject({
@@ -1566,7 +1555,7 @@ describe("Host interruption ownership", () => {
       env.clock.advanceTo(1100);
       env.clock.fireDue();
       const delivery = takeModuleEffects(env.host)[0]!;
-      const input = { ...delivery.effect, projectDialog: projectorFor(dialog) };
+      const input = { ...delivery.effect };
       await expect(
         env.host.advanceAction(
           driver.arcRunId,
@@ -1635,7 +1624,7 @@ describe("Host module execution retirement", () => {
     );
     const pending = host.begin({
       principal: "owner",
-      projectDialog: projectorFor(dialog),
+      message: userMessage(dialog),
     });
     const rejection = expect(pending).rejects.toThrow();
     await entered.promise;
@@ -1753,7 +1742,6 @@ describe("Host module execution generation boundaries", () => {
     );
     const driver = await beginActivatedDriver(host, dialog);
     const pending = driver.advance({
-      dialog,
       input: {
         reports: [{ outcome: "completed" }],
         instructionCoverage: Object.fromEntries(
@@ -1825,7 +1813,6 @@ describe("Host module execution generation boundaries", () => {
       restoring = true;
       const [step] = await host.begin({
         arcRunId: first.arcRunId,
-        projectDialog: projectorFor(dialog),
       });
       expect(step).toMatchObject({
         kind: "action",
@@ -1844,7 +1831,6 @@ describe("Host module execution generation boundaries", () => {
         {
           reports: [],
           instructionCoverage: {},
-          projectDialog: projectorFor(dialog),
         },
       );
       expect(next.kind === "action" && next.frontier).toBe(step.frontier);

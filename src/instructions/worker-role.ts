@@ -31,6 +31,14 @@ export type WorkerInstructionResult =
   | { ok: true; instruction: WorkerInstruction }
   | { ok: false; issues: InstructionIssue[] };
 
+/** Resolve the effective worker for both dialog projection and dispatch. */
+export function roleFromHostParams(params: PayloadValue): string {
+  const role = isPayloadObject(params) ? params.workerRole : undefined;
+  return typeof role === "string" && role.trim() !== ""
+    ? role
+    : DEFAULT_WORKER_ROLE;
+}
+
 /**
  * Read worker-role metadata off an instruction brief.
  *
@@ -46,23 +54,15 @@ export function readWorkerInstruction(
   const params = isPayloadObject(brief.hostParams) ? brief.hostParams : {};
   const issues: InstructionIssue[] = [];
 
-  let role = DEFAULT_WORKER_ROLE;
-  if (params.workerRole !== undefined) {
-    if (
-      typeof params.workerRole === "string" &&
-      params.workerRole.trim() !== ""
-    ) {
-      role = params.workerRole;
-    } else {
-      issues.push({
-        instructionId: brief.id,
-        text,
-        code: "invalid-worker-role",
-        message:
-          "Instruction hostParams.workerRole must be a non-empty string.",
-        path: "hostParams.workerRole",
-      });
-    }
+  const role = roleFromHostParams(params);
+  if (params.workerRole !== undefined && params.workerRole !== role) {
+    issues.push({
+      instructionId: brief.id,
+      text,
+      code: "invalid-worker-role",
+      message: "Instruction hostParams.workerRole must be a non-empty string.",
+      path: "hostParams.workerRole",
+    });
   }
 
   let tools: string[] = [];

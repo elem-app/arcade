@@ -299,7 +299,7 @@ Reclaims a paused, parked, or inactive run and its associated data. The connecto
 - `in-use` means the run is running or still approaching a requested pause boundary. Its work continues. If the owner wants to pause it, use `requestPause` separately and wait for `paused` before retrying.
 - `missing` means the ID is unknown, provisional, or fully reclaimed. This includes a trigger that parked before activation.
 
-The worker hub calls `arcHost.freezeRun`. Once frozen, ordinary run and owner lookup return `undefined`. The hub discards the saved continuation, waits for admitted writes to settle, and reclaims dialog history, routine records, execution control, backend worker state, and routine diagnostics. It then calls `arcHost.removeRun` to delete the replay steps, checkpoints, and frozen run state. WorkEvents remain readable through `workerHub.listWorkEvents`. Workspace files, sibling runs, and existing replay forks are preserved.
+The worker hub calls `arcHost.freezeRun`. Once frozen, ordinary run and owner lookup return `undefined`. The hub discards the saved continuation, waits for admitted writes to settle, and reclaims routine records, execution control, backend worker state, and routine diagnostics. It then calls `arcHost.removeRun` to delete the dialog history, replay steps, checkpoints, and frozen run state. WorkEvents remain readable through `workerHub.listWorkEvents`. Workspace files, sibling runs, and existing replay forks are preserved.
 
 Concurrent calls share an attempt. A busy run returns `in-use` to each caller. A failure throws the same error to each caller. After cleanup, one receives `removed` and the others receive `missing`.
 
@@ -390,9 +390,23 @@ Advancement accepts worker feedback or one host module outcome; trigger advancem
 
 Both release methods abort the identified work immediately and resolve after cleanup, preserving durable progress and history. Repeated calls join ongoing cleanup and are harmless after retirement. Release returns no successor steps.
 
-Supply a dialog projector with every `begin` and advancement call. The arc host requests the dialog view for the worker role at the run's current position, and a new view whenever the position changes during the call. Projection is scoped to the call. A projector failure poisons the run with `dialog-projection-failed`, and exceeding the per-call transition limit poisons it with `transition-limit-exceeded`.
+Each synchronous runtime call uses one ordered history snapshot. The arc host projects it by effective worker role for evaluations and tasks. Every transition acknowledgement takes a fresh snapshot, including pending activation messages exactly once. Exceeding the per-call transition limit poisons the run with `transition-limit-exceeded`.
 
 ### Arc Run API
+
+#### `arcHost.recordMessage(arcRunId, message)`
+
+```ts
+await arcHost.recordMessage(arcRunId, {
+  from: { kind: "audience", name: "originator" },
+  to: { kind: "role", role: "reviewer" },
+  content: "Use quarterly figures.",
+});
+```
+
+The arc host timestamps and appends a `HistoryMessage`. For a live trigger probe, the host keeps the message in memory with that probe. For an activated run, it appends to the run’s history store. The returned `Promise<void>` resolves when recording completes. Recording leaves the frontier and its replay checkpoint unchanged. Tasks already on that frontier keep their original dialog, even if dispatch is still pending. Await the write before submitting feedback that needs the message. An interruption can proceed while a write is pending.
+
+Use `to: { kind: "arcade" }` for a shared inbound. A worker reply names the role as sender and the audience as recipient. An answer names the audience as sender and the asking role as recipient. Permission decisions stay outside the dialog.
 
 #### `arcHost.begin(input)`
 
@@ -402,9 +416,13 @@ begin(input: BeginInput): Promise<ArcHostStep[]>
 
 Opens execution and returns the step worklist. The input either targets a run or requests activation.
 
-A **targeted** begin names an active run and continues it, returning its `action` step. It returns `[]` when the run is inactive or has no frontier to hand off. It carries only the run ID and the dialog projector; history delivery and connector identity stay with the worker hub. Concurrent begins for the same run are serialized. When resuming saved work, `begin` returns the frontier before delivering overdue host module outcomes; continue handling those outcomes through advancement.
+A **targeted** begin names an active run and continues it, returning its `action` step. It returns `[]` when the run is inactive or has no frontier to hand off. Pass `{ arcRunId }` to continue without adding a message. Concurrent begins for the same run are serialized. When resuming saved work, `begin` returns the frontier before delivering overdue host module outcomes; continue handling those outcomes through advancement.
 
-An **activation** begin carries the principal of the activating inbound, and its projector's views must include that inbound. It considers fresh runs under the latest registered documents and eligible deflected runs belonging to the same principal. Deflected runs use their existing Arc version and progress, so they can remain eligible after their source is replaced, even when the latest document no longer matches. Fresh and deflected evaluations keep separate run IDs, each with one current frontier. Activation choices become available when their trigger evaluations settle, including through explicit step skips.
+An **activation** begin takes `{ principal, message }` and optional activation settings. The message starts each probe’s history. The host preserves the entire conversation for each match through any handshake rounds. Each fresh run receives its own copy. Deflected re-entry appends the selected probe’s conversation once to the existing run. Idle, rejected and joined outcomes leave existing histories unchanged.
+
+The host appends the selected conversation one entry at a time. If a write fails during deflected re-entry, the host attempts to restore the prior run state. Entries already written remain in the history.
+
+The host considers fresh runs under the latest registered documents and eligible deflected runs belonging to the same principal. Deflected runs use their existing Arc version and progress, so they can remain eligible after their source is replaced, even when the latest document no longer matches. Fresh and deflected evaluations keep separate run IDs, each with one current frontier. Activation choices become available when their trigger evaluations settle, including through explicit step skips.
 
 A `handshake` step identifies the offered root by `arcRef` and exposes its authored `description` as `arcDescription`, preserving an empty string and omitting the field when the root supplies none. Matches sharing an `arcRef` produce one offer. The fresh selection represents the offer when it matches, otherwise the first matching deflected selection’s pinned revision represents it. A follow-on handshake uses the same selection.
 
@@ -421,9 +439,9 @@ advanceTrigger(
 ): Promise<ArcHostStep[]>
 ```
 
-Advances the named run's current trigger step with semantic feedback, a host module outcome, or `{ skip: { frontierId }, projectDialog }`. A skip relinquishes that step's unanswered work and preserves established matches. A stale skip returns `[]` without effects. Skip cannot be mixed with reports or module outcomes.
+Advances the named run's current trigger step with semantic feedback, a host module outcome, or `{ skip: { frontierId } }`. A skip relinquishes that step's unanswered work and preserves established matches. A stale skip returns `[]` without effects. Skip cannot be mixed with reports or module outcomes.
 
-The call returns another `trigger` step, resulting handshake/action steps, or `[]` while other evaluations remain pending or no result is available. Process every returned step as part of the originating request.
+Each new trigger step projects the probe’s conversation for its worker roles. The call returns another `trigger` step, resulting handshake/action steps, or `[]` while other evaluations remain pending or no result is available. Process every returned step as part of the originating request.
 
 A failed or deflected report ends only that trigger evaluation; successful siblings can still activate when the last evaluation settles. Keep the submitted report if you need its failure details. Existing deflected runs change only after successful re-entry.
 
@@ -468,7 +486,7 @@ Use any frontier returned by the execution you want to release; an older executi
 resolveHandshake(
   id: string,
   values: HandshakeResolution,
-  opts: { clientId?: string; projectDialog: DialogProjector; signal?: AbortSignal },
+  opts?: { clientId?: string; signal?: AbortSignal },
 ): Promise<ResolveHandshakeResult>
 ```
 
@@ -511,7 +529,7 @@ Deletes a frozen run's replay steps and checkpoints, then its durable state. A c
 
 Use replay to inspect where a run would continue under an updated Arc, create a continuation on that Arc, or return to an earlier point under the original Arc. These operations leave the source run unchanged. See [replay, jump, and rewind](./arcade.md#replay-jump-and-rewind) for the model.
 
-Configure `ArcHostService` with a replay store before recording runs you intend to replay. Verification reuses recorded results without dispatching workers or executing host operations. Creating a continuation also leaves pending work unstarted; call `begin` to continue an active run. Host module resources in the new run operate independently of the source run. See [replay limitations](./host-modules/time.md#replay-limitations) for how recorded time values and deadlines affect continuation.
+Record runs with a replay store and retain the corresponding history store across restarts. Verification reuses recorded results without dispatching workers or executing host operations. Creating a continuation leaves pending work unstarted. Call `begin` to continue an active run. Host module resources in the new run operate independently of the source run. See [replay limitations](./host-modules/time.md#replay-limitations) for how recorded time values and deadlines affect continuation.
 
 An `ActionReplayPosition` identifies an action point by `reactivationCount` and `index`, with `stage: "action"`. Reactivation count zero is the initial activation; each re-entry starts another count. Index zero is the start of that activation or re-entry, before any action work. Later indexes identify recorded action outputs, before any associated report is applied. Use positions from the run's recorded history; an invalid or unavailable position rejects the operation.
 
@@ -548,7 +566,7 @@ Checks the candidate using the same rules as `verifyReplay`. A compatible result
 
 The new run continues from the candidate handoff with reused work already completed. For example, if the source completed A and then reached B, and the candidate replaces B with C, the new run keeps A completed and waits at C. Call `begin` to execute its pending work. A completed handoff needs no further work; a deflected handoff requires ordinary re-entry.
 
-The last entry of the successful result's `regenerated.checkpoints` is the installed handoff; its position supplies the successor's initial `reactivationCount`. The new run uses the candidate Arc version checked by this call and has its own replay history. It can be verified, jumped, or rewound again.
+The last entry of the successful result's `regenerated.checkpoints` is the installed handoff; its position supplies the successor's initial `reactivationCount`. The new run uses the candidate Arc version checked by this call and has its own replay history. The successor inherits the source conversation through the handoff checkpoint. Live work sees the candidate role’s projection of those entries. A jump fails if the required history is unavailable. It can be verified, jumped, or rewound again.
 
 #### `arcHost.rewind(sourceArcRunId, atPosition)`
 
@@ -560,6 +578,8 @@ rewind(
 ```
 
 Creates a new run at the selected recorded action position under the source run's Arc version and returns its `arcRunId`. Work before that position stays completed; work at or after it can run again. Call `begin` to continue an active rewound run.
+
+The successor receives the ordered history through the selected checkpoint. Each role sees its own projection of that history, including when execution switches roles. A rewind fails if the required history is unavailable. Rewind leaves the workspace and external effects in place.
 
 ## Worker Interface
 

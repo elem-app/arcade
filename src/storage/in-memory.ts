@@ -3,6 +3,7 @@ import type { Document } from "@elem-app/arc/types";
 
 import type { ArcDocumentSnapshotId, ArcRunId } from "../types/core.js";
 import type { ExecutionControlState } from "../types/execution-control.js";
+import type { HistoryEntry } from "../types/history.js";
 import {
   assertHostModuleState,
   type HostModuleState,
@@ -16,7 +17,6 @@ import type {
 import type { RoutineState } from "../types/hub.js";
 import { canonicalizeJsonValue, type JsonValue } from "../types/json.js";
 import { parseArcManifest } from "../types/manifest.js";
-import type { HistoryEntry } from "../types/messaging.js";
 import type {
   ActionReplayPosition,
   ReplayCheckpoint,

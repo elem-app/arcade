@@ -11,6 +11,8 @@ import {
   bindModuleEffects,
   createTestArcHost,
   executionControlFor,
+  historyFor,
+  userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
 
@@ -42,7 +44,6 @@ import {
   DiscoveryService,
   FileRoutineDiagnosticsStore,
   InMemoryArcHostStore,
-  InMemoryHistoryStore,
   WorkerHubService,
   type ArcadeLogger,
   type ArcadeLogRecord,
@@ -296,7 +297,6 @@ export async function makeArcHostWithSource(
 
 export function makeWorkerHub(opts: {
   arcHost: ArcHostService;
-  historyStore?: HistoryStore;
   routineStore?: WorkerHubStore;
   runner?: NonNullable<PiAgentBackendOptions["runner"]>;
   workers?: Record<string, RoleWorker>;
@@ -320,7 +320,7 @@ export function makeWorkerHub(opts: {
   routineStore: WorkerHubStore;
   workEventStore: WorkEventStore;
 } {
-  const historyStore = opts.historyStore ?? new InMemoryHistoryStore();
+  const historyStore = historyFor(opts.arcHost);
   const routineStore = executionControlFor(opts.arcHost);
   if (opts.routineStore && opts.routineStore !== routineStore)
     throw new Error("Host and hub must share execution-control state.");
@@ -328,7 +328,6 @@ export function makeWorkerHub(opts: {
   const workEventStore = workEvents.store;
   const workerHub = new WorkerHubService({
     arcHost: opts.arcHost,
-    historyStore,
     routineStore,
     workEvents,
     routineDiagnosticsStore: new FileRoutineDiagnosticsStore(
@@ -424,7 +423,7 @@ export async function firstTaskWithArcHost(): Promise<{
   };
   const [step] = await arcHost.begin({
     principal: ALICE_OWNER,
-    projectDialog: async () => dialog,
+    message: userMessage(dialog),
   });
   if (!step || (step.kind !== "action" && step.kind !== "trigger")) {
     throw new Error("expected Arc work");

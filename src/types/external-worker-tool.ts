@@ -18,7 +18,7 @@ export type ExternalWorkerToolContext = {
   arcRunId: string;
   /** Identifier of the routine (one role activation) issuing the call. */
   routineId: string;
-  /** Arc role the worker is fulfilling (the activated node's `workerRole`). */
+  /** Effective worker role of the current task. */
   role: string;
   /**
    * The task the worker is executing. Carries the brief, dialog, and — for

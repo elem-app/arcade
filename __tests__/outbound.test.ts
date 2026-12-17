@@ -1,9 +1,9 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
+import { historyFor } from "./work-event-fixtures.js";
 
 import {
   InMemoryArcHostStore,
-  InMemoryHistoryStore,
   type OutboundMessage,
   type RoleWorker,
   probeRetention,
@@ -134,7 +134,7 @@ describe("Outbound situations and delivery", () => {
 
   it("lets role workers emit outbound messages without creating self replies", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const historyStore = new InMemoryHistoryStore();
+    const historyStore = historyFor(arcHost);
     const emitted: OutboundMessage[] = [];
     const worker = vi.fn<RoleWorker>(async (_task, _context, effects) => {
       await effects.emit({
@@ -145,7 +145,6 @@ describe("Outbound situations and delivery", () => {
     });
     const { workerHub } = makeWorkerHub({
       arcHost,
-      historyStore,
       workers: { researcher: worker },
     });
     workerHub.registerOutboundHandler(
@@ -177,7 +176,7 @@ describe("Outbound situations and delivery", () => {
       content: "watch this",
     });
     expect(entries[1]).toMatchObject({
-      from: { kind: "role", id: "researcher" },
+      from: { kind: "role", role: "researcher" },
       to: { kind: "audience", name: "originator" },
       content: "Research update.",
     });

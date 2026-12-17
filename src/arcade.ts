@@ -93,6 +93,7 @@ export async function startArcade(
     snapshotRuntimeCacheSize: config.arcHost.snapshotRuntimeCacheSize,
     documentRecordCacheSize: config.arcHost.documentRecordCacheSize,
     replayStore: options.replayStore,
+    historyStore: options.historyStore,
     logger,
   });
   const simulator = new SimulatorService({
@@ -101,7 +102,6 @@ export async function startArcade(
   const discovery = new DiscoveryService({ arcHost });
   const workerHub = new WorkerHubService({
     arcHost,
-    historyStore: options.historyStore,
     routineStore: options.workerHubStore,
     workEvents,
     routineDiagnosticsStore: options.routineDiagnosticsStore,

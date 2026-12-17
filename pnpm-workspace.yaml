@@ -1,8 +1,8 @@
 allowBuilds:
-  '@google/genai': false
   protobufjs: false
-  esbuild: true
   '@elem-app/arc': true
+  '@google/genai': false
+  esbuild: true
   '@elem-app/arc@git+ssh://git@github.com/elem-app/arc.git': true
   '@elem-app/arc@git+https://github.com/elem-app/arc.git': true
 minimumReleaseAgeExclude:

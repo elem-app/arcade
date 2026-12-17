@@ -4,7 +4,6 @@ import type {
   ArcRef,
   ArcTraversalSet,
   BriefId,
-  Dialog,
   NodeRef,
   TerminalBrief,
   TriggerBrief,
@@ -65,11 +64,14 @@ export function stripBrief<
   return rest as BareBrief<TBrief>;
 }
 
+/** Range of unfiltered run history visible to a trigger input. `start` is inclusive and `end` is exclusive. */
+export type HistoryRange = { start: number; end: number };
+
 /** Inputs that begin a trigger episode, recorded at trigger index 0. */
 export type TriggerStartStep = {
   kind: "trigger-start";
   position: TriggerReplayPosition;
-  dialog: Dialog;
+  historyRange: HistoryRange;
   /** Explicit root selection; omission considers all registered roots. */
   arcRefs?: readonly ArcRef[];
 };
@@ -82,7 +84,6 @@ export type TriggerBriefStep = {
   hostModules: HostModuleState;
   kind: "trigger-brief";
   position: TriggerReplayPosition;
-  dialog: Dialog;
   brief: BareTriggerBrief;
 };
 
@@ -90,7 +91,7 @@ export type TriggerBriefStep = {
 export type TriggerReportStep = {
   kind: "trigger-report";
   position: TriggerReplayPosition;
-  dialog: Dialog;
+  historyRange: HistoryRange;
   report: TriggerReport;
   origin: "worker" | "host-module" | "host-preferred-match";
   moduleEffect?: HostModuleEffect;
@@ -100,7 +101,6 @@ export type TriggerReportStep = {
 export type ActionBriefStep = {
   kind: "action-brief";
   position: ActionReplayPosition;
-  dialog: Dialog;
   brief: BareActionBrief;
 };
 
@@ -108,7 +108,6 @@ export type ActionBriefStep = {
 export type TerminalBriefStep = {
   kind: "terminal-brief";
   position: ActionReplayPosition;
-  dialog: Dialog;
   brief: BareTerminalBrief;
 };
 
@@ -116,7 +115,6 @@ export type TerminalBriefStep = {
 export type ActionReportStep = {
   kind: "action-report";
   position: ActionReplayPosition;
-  dialog: Dialog;
   report: ActionReport;
   origin:
     | "worker"
@@ -148,6 +146,8 @@ export type ReplayStep = TriggerReplayStep | ActionReplayStep;
  * activation seed; index N holds the traversals of action output N.
  */
 export type ReplayCheckpoint = {
+  /** Number of unfiltered conversation entries through this action checkpoint. */
+  historyLength: number;
   /** Host module recording at this exact traversal boundary. */
   hostModules: HostModuleState;
   position: ActionReplayPosition;

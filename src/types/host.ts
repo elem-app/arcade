@@ -3,7 +3,6 @@ import type {
   ArcRef,
   ArcTraversalSet,
   BriefId,
-  Dialog,
   InstructionBrief,
   JudgmentBrief,
   NodeRef,
@@ -12,6 +11,7 @@ import type {
   RuntimeIssue,
 } from "@elem-app/arc/runtime";
 import type { Document, HostModuleSpec } from "@elem-app/arc/types";
+import type { HistoryMessage } from "./history.js";
 
 import type {
   ArcDocumentSnapshotId,
@@ -192,26 +192,16 @@ export type RunFrontier = {
  */
 export type ActivationPolicy = "first" | "all" | "choose";
 
-/**
- * Hub-supplied dialog view for a worker role during one host operation.
- * Activation projects the held inbound; established action work projects run
- * history. The host requests a new view when traversal changes worker role.
- */
-export type DialogProjector = (view: { roleId: string }) => Promise<Dialog>;
-
 /** Input passed by agent management when beginning one inbound lifecycle. */
 export type BeginInput =
   | {
       /** Known Arc run whose persisted traversal should begin actioning. */
       arcRunId: ArcRunId;
-      /** Projects the run's dialog for a worker role at call time. */
-      projectDialog: DialogProjector;
     }
   | {
-      /** Absent when Arcade should match the inbound against registered arcs. */
       arcRunId?: undefined;
-      /** Projects the held inbound's dialog for a worker role at call time. */
-      projectDialog: DialogProjector;
+      /** The inbound message for this activation request. */
+      message: HistoryMessage;
       /** Opaque connector-supplied principal for this activation request. */
       principal: string;
       /** Connector-tagged client id recorded as the handshake resolver. */
@@ -228,10 +218,7 @@ export type BeginInput =
  * Input accepted by `advanceTrigger`: worker reports, one host module outcome,
  * or a skip of the named trigger step.
  */
-export type AdvanceTriggerInput = {
-  /** Projects the activating inbound's dialog for a worker role at call time. */
-  projectDialog: DialogProjector;
-} & (
+export type AdvanceTriggerInput =
   | ({ skip?: never } & (
       | { reports: readonly RoutineReport[] }
       | HostModuleEffect
@@ -241,24 +228,19 @@ export type AdvanceTriggerInput = {
       reports?: never;
       hostCallId?: never;
       hostCallOutcome?: never;
-    }
-);
+    };
 
 /**
  * Input accepted by `advanceAction`: worker feedback or one host module
  * outcome. Supply empty reports and coverage when there are no entries to
  * report.
  */
-export type AdvanceActionInput = {
-  /** Projects the run's dialog for a worker role at call time. */
-  projectDialog: DialogProjector;
-} & (
+export type AdvanceActionInput =
   | {
       reports: readonly RoutineReport[];
       instructionCoverage: InstructionCoverage;
     }
-  | HostModuleEffect
-);
+  | HostModuleEffect;
 
 /**
  * One acknowledged position change of a run's walk, surfaced on the frontier

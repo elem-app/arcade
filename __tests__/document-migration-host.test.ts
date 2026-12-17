@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { userMessage } from "./work-event-fixtures.js";
 
 import { parse } from "@elem-app/arc/parser";
 import { toArcRef, toNodeRef, type ArcTraversalSet } from "@elem-app/arc/runtime";
@@ -18,7 +19,6 @@ import {
   beginDriver,
   expectSoleDriver,
   expectSoleHandshake,
-  projectorFor,
 } from "./arc-host-helpers.js";
 import fixture from "./fixtures/document-migrations/node-owned-newcopy-aliases.json";
 import { ALICE_OWNER } from "./helpers.js";
@@ -27,7 +27,6 @@ import { createTestArcHost } from "./work-event-fixtures.js";
 const hosts: ArcHostService[] = [];
 const directories: string[] = [];
 const ref = toArcRef("main", "Main");
-const projectDialog = projectorFor(fixture.dialog);
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -63,7 +62,7 @@ async function seedHistoricalRun(store: ArcHostStore, caseName = "local") {
     await first.begin({
       principal: ALICE_OWNER,
       arcRefs: [ref],
-      projectDialog,
+      message: userMessage(fixture.dialog),
     }),
   );
   const state = (await store.getState(arcRunKey(step.arcRunId)))!;
@@ -121,7 +120,7 @@ describe("Arc host document migration", () => {
           state.arcRunId,
         ),
       ).toMatchObject({ name: caseName === "local" ? "Local" : "Helper" });
-      let driver = await beginDriver(reader, state.arcRunId, fixture.dialog);
+      let driver = await beginDriver(reader, state.arcRunId);
       expect(driver.frontier.briefs.instructions).toEqual(
         historical.instructions,
       );
@@ -136,7 +135,6 @@ describe("Arc host document migration", () => {
         expect(task).toMatchObject({ texts: [text] });
         driver = (
           await driver.advance({
-            dialog: fixture.dialog,
             input: {
               reports: [],
               instructionCoverage: { [taskId(task)]: "applied" },
@@ -166,7 +164,7 @@ describe("Arc host document migration", () => {
       await reader.begin({
         principal: ALICE_OWNER,
         arcRefs: [ref],
-        projectDialog,
+        message: userMessage(fixture.dialog),
       }),
     );
     expect(choice.requirement).toMatchObject({
@@ -175,11 +173,9 @@ describe("Arc host document migration", () => {
     });
     const before = await store.getState(arcRunKey(state.arcRunId));
     expect(
-      await reader.resolveHandshake(
-        choice.handshakeId,
-        { runChoice: { action: "join", arcRunId: state.arcRunId } },
-        { projectDialog },
-      ),
+      await reader.resolveHandshake(choice.handshakeId, {
+        runChoice: { action: "join", arcRunId: state.arcRunId },
+      }),
     ).toMatchObject({ status: "joined", arcRunId: state.arcRunId });
     expect(await store.getState(arcRunKey(state.arcRunId))).toEqual(before);
     const reads = vi.spyOn(store, "getArcDocumentRecord");
@@ -188,7 +184,7 @@ describe("Arc host document migration", () => {
       await reader.begin({
         principal: ALICE_OWNER,
         arcRefs: [ref],
-        projectDialog,
+        message: userMessage(fixture.dialog),
       }),
     );
     expect(repeated.requirement).toMatchObject({
@@ -208,7 +204,7 @@ describe("Arc host document migration", () => {
       await reader.begin({
         principal: ALICE_OWNER,
         arcRefs: [ref],
-        projectDialog,
+        message: userMessage(fixture.dialog),
       }),
     );
     expect(fresh.arcRunId).not.toBe(state.arcRunId);
@@ -258,16 +254,13 @@ describe("Arc host document migration", () => {
       document: { ...record.document, unexpected: true } as Document,
     });
     const reader = await hostFor(store);
-    await expect(
-      beginDriver(reader, state.arcRunId, fixture.dialog),
-    ).rejects.toThrow(
+    await expect(beginDriver(reader, state.arcRunId)).rejects.toThrow(
       new RegExp(`${record.id}.*main.*INVALID_DOCUMENT_SHAPE`, "s"),
     );
     await store.putArcDocumentRecord(record);
-    expect(
-      (await beginDriver(reader, state.arcRunId, fixture.dialog)).frontier
-        .status,
-    ).toBe("ready");
+    expect((await beginDriver(reader, state.arcRunId)).frontier.status).toBe(
+      "ready",
+    );
   });
 
   it("uses the enabled migration list when rebuilding a historical run", async () => {
@@ -278,13 +271,12 @@ describe("Arc host document migration", () => {
       migrate(document, []),
     );
     const reader = await hostFor(store);
-    await expect(
-      beginDriver(reader, state.arcRunId, fixture.dialog),
-    ).rejects.toThrow(/newcopyAliases.*unsupported field/);
+    await expect(beginDriver(reader, state.arcRunId)).rejects.toThrow(
+      /newcopyAliases.*unsupported field/,
+    );
     vi.restoreAllMocks();
-    expect(
-      (await beginDriver(reader, state.arcRunId, fixture.dialog)).frontier
-        .status,
-    ).toBe("ready");
+    expect((await beginDriver(reader, state.arcRunId)).frontier.status).toBe(
+      "ready",
+    );
   });
 });

@@ -48,13 +48,14 @@ The four parties:
   - Carry traffic inbound: inbound messages, activation-handshake resolutions, answers to outbound questions, and execution-control commands.
   - Deliver traffic outbound, after hub mediation: public receipts, outbound situations, work activity, and execution-control views.
 - **Worker hub** is the mediating hub.
-  - Owns laps, history, agent role dispatch, worker execution, routine work events, execution-control state, and outbound situation dispatch.
-  - Begins or advances Arc traversal through the Arc host, supplying a dialog projector with every call so the host can give each position of the walk its own worker role's view.
+  - Owns laps, agent role dispatch, worker execution, routine work events, execution-control state, and outbound situation dispatch.
+  - Routes messages to the arc host and separately decides when to begin or advance traversal.
   - Dispatches role tasks to backends; receives their reports and outbound emits.
   - Records visible work activity and resolves answer and permission waiters.
   - Returns connector-facing receipts, activity snapshots, and pause/resume results.
 - **Arc host** owns the Arc itself.
   - Registers and activates arcs.
+  - Records conversation history and projects the dialog for each worker role.
   - Owns traversal, lifecycle persistence, live preparation views, and node/run work events.
   - Renders artifacts for the current run.
   - Provides the host view of pending Arc work.
@@ -104,7 +105,7 @@ Observation schemas preserve complete struct and array values and use `anyOf` fo
 - **Semantic** — two senses. Broadly, natural-language content, as in the runtime's `SemanticText`. In task-speak, the judgment/observation question kind, as opposed to instruction work; this narrow sense always appears in compounds (semantic task, semantic frontier).
 - **Routine** — one carrying-out of a task by a worker. Durable, reports an outcome.
 - **Lap** — one continued execution of a run by the worker hub. A lap opens for activation, resume, or a run's own re-queued remainder and closes at a yield point: the frontier rests with nothing left to dispatch, the depth bound preempts, a routine parks, the trigger stage fans out, or the run terminates. An in-flight routine keeps the lap open while its worker waits on an ask. The correlated answer resolves that routine directly, and active-run attachment associates a connecting client session without opening a lap. Runs execute one lap at a time.
-- **Transition** — a runtime pause at a position change: the walk moved between nodes and announces it before evaluating anything at the new position. The host answers inline during the settle, rotating the run's dialog to the new position's worker role through the hub-supplied projector — no lap opens for it. Acknowledged transitions appear as node entered/exited work events.
+- **Transition** — a runtime pause before evaluation continues at a new position. Arcade refreshes history and acknowledges the transition inline, even when the role stays the same. Acknowledged transitions appear as node entered/exited work events.
 - **Outbound message / outbound situation** — work-carrying or reporting message from Arcade to a principal, and the `role`/`audience`/`cause` routing key.
 - **Work event** — a durable, originator-visible activity record appended during a routine.
 - **Execution control** — the mechanism for pausing and resuming an arc run, covering both a cooperative pause and the recoverable parks Arcade raises to hold a run through a recoverable backend failure.
@@ -153,9 +154,9 @@ See [host module implementation](./host-modules/README.md) for wiring, submissio
 
 An Arc run is one durable execution of one Arc.
 
-Conversation history is an append-only log per run. A consumer can capture its end position and read entries up to that point in append order. Each entry supplies the position of the next one so a consumer can resume reading the same range after later appends.
+The arc host keeps an append-only conversation log per run. Recording a message leaves the current frontier unchanged. The next action operation reads the committed log once and projects it for each role encountered during that operation. A consumer can capture its end position and read entries up to that point in append order. Each entry supplies the position of the next one so a consumer can resume reading the same range after later appends.
 
-A run begins when trigger evaluation and any required handshake admit an Arc. From that point on, Arcade records its history, traversal state, artifacts, emitted outbound messages, and completed agent work.
+Each trigger probe starts with the inbound and keeps its own conversation in memory through trigger evaluation and any handshakes. Every fresh run activated by the same probe inherits an independent copy of that entire conversation in order. Each role sees its usual projection, even when an exchange concerned a different root.
 
 Arcade does not require every inbound message to create a run. If no Arc matches, the submission is idle. If an Arc needs more information before it can start, such as a workspace or a run-choice decision, Arcade returns a handshake instead of inventing a guess. Arcs discovered from connector working roots carry the discovered workspace path into fresh activation; packaged arcs remain workspace-less and still use a workspace handshake when their policy requires one.
 
@@ -163,7 +164,7 @@ The Arc host advances a run one step at a time: the caller reports where the run
 
 Every run is addressed by id, and its traversal progress lives in durable state. The host also retains process-local coordination state, including pending handshakes, live execution capabilities, and action frontier identities.
 
-Existing runs can be joined through two activation paths. Selecting an active run from a free inbound's run-choice handshake is an active-run join: Arcade immediately attaches the submitting client session to the selected run and emits `joined` on that submission's lifecycle channel. The connector presents the selected run's existing open outbound items to the joining client session and exposes execution control separately. Joining does not action the Arc, append or project the selecting inbound, create a routine, change execution control, or rotate worker context; previously joined client sessions remain joined. Selecting a deflected run causes deflected re-entry because trigger probing has already produced a traversal plan against that run's pinned Arc snapshot and persisted traversals. Arcade commits that plan, records the activating inbound, and increments `reactivationCount` after the initial action settlement completes. If re-entry is interrupted earlier, the previous persisted run state and count remain authoritative, and the next re-entry retries that count. Continuing an interrupted active run by run id preserves its entry and reactivation count. Existing runs continue on their pinned source revision while fresh runs use the latest revision.
+Existing runs can be joined through two activation paths. Selecting an active run from a free inbound's run-choice handshake is an active-run join: Arcade immediately attaches the submitting client session to the selected run and emits `joined` on that submission's lifecycle channel. The connector presents the selected run's existing open outbound items to the joining client session and exposes execution control separately. Joining does not action the Arc, append or project the selecting inbound, create a routine, change execution control, or rotate worker context; previously joined client sessions remain joined. Selecting a deflected run causes deflected re-entry because trigger probing has already produced a traversal plan against that run's pinned Arc snapshot and persisted traversals. Arcade commits that plan, appends the selected probe’s entire conversation to the existing history, and increments `reactivationCount` after the initial action settlement completes. If re-entry is interrupted earlier, the previous persisted run state and count remain authoritative, and the next re-entry retries that count. Continuing an interrupted active run by run id preserves its entry and reactivation count. Existing runs continue on their pinned source revision while fresh runs use the latest revision.
 
 A connector can reclaim storage for a paused, parked, or inactive run through the worker hub. A running run continues and removal returns `in-use`, including while a cooperative pause is pending. The worker hub checks eligibility, asks the arc host to freeze the run, and reclaims its own data. While frozen, the run disappears from ordinary lookup and remains discoverable through the frozen filter. The arc host deletes replay and run state last so the hub can finish an interrupted removal. WorkEvents, workspace files, and independent replay forks survive reclamation. See [Run Removal](./service-apis.md#run-removal) for results and retry behavior.
 
@@ -201,7 +202,7 @@ A replay does not ask workers to redo their work and does not mutate the source 
 
 Replay uses the selected trigger roots when the recording names them. For an untargeted start it evaluates surviving participants in the order established by the recorded trigger briefs. The candidate definitions supply their imports. An unused import can be renamed or moved while the recorded action still reproduces.
 
-Jump creates a new run on updated Arc material at the candidate state reached by replay. Every successfully replayed report preserves its completed progress. If the source completed A and then reached B, while the candidate keeps A and replaces B with C, replay applies A’s report and hands off at C. The successor carries A’s completion and the candidate output for C in its own history; live continuation executes C. Output and traversal matching determine whether the next source report can be reused. Replay stops at the first divergence, including across reactivations. The source run remains unchanged.
+Jump creates a new run on updated Arc material at the candidate state reached by replay. Every successfully replayed report preserves its completed progress. If the source completed A and then reached B, while the candidate keeps A and replaces B with C, replay applies A’s report and hands off at C. The successor retains A’s completion and the conversation through the point where B was reached. Live work on C sees that conversation projected for C’s role. Output and traversal matching determine whether the next source report can be reused. Replay stops at the first divergence, including across reactivations. The source run remains unchanged.
 
 The final checkpoint in the replay result defines the continuation: its position, traversals, and host module state. Matching a complete frontier transfers setup for its corresponding calls; applying an admitted recorded outcome advances their retained effects. A divergent frontier keeps the state produced by preceding reports, and new candidate calls receive their own occurrence identities and setup during live execution. Replayed host operations and control reports produce no live effects or interruption publications.
 
@@ -209,25 +210,26 @@ Source capture selects the latest checkpoint in the committed reactivation count
 
 Rewind is the time-moving use of replay. A run can be rewound to an earlier recorded checkpoint by creating a new run at that earlier point under the same Arc material. The source run remains intact, and the rewound run resumes from the selected checkpoint with the same owner, workspace, and artifact context.
 
+The history store owns the ordered conversation. Replay records the range each trigger input saw and the unfiltered history length at each action checkpoint. Verification projects those entries for the candidate’s roles. Jump and rewind copy the conversation through the handoff checkpoint, including private turns the current role cannot see.
+
 Replay therefore gives Arcade three related behaviors: verify that a run still fits an Arc, jump a run onto revised Arc material, and rewind a run to an earlier point. All three are run-level host behavior. They preserve source runs and produce new continuation runs when movement is requested.
 
 ## Agent Roles
 
-Arc scripts assign instruction work to roles through `hostParams.workerRole`.
+Arcade uses `hostParams.workerRole` to select the dialog and worker for a task. A node sets its own role. An instruction, `$observe` or `$observeOrAsk` can override it for that scope, including grouped observations.
 
-Conceptually:
+For example, the reviewer checks the writer’s draft and the writer handles the next instruction.
 
 ```js
-this.hostParams = {
-  workerRole: "reviewer",
-};
+this.hostParams = { workerRole: "writer" };
 
-$instruct(`Review the draft and identify blocking issues.`);
+$instruct("Review the draft.", { hostParams: { workerRole: "reviewer" } });
+$instruct("Publish the draft.");
 ```
 
-Arcade dispatches an instruction in its `apply` phase before evaluating its semantic postchecks. Application coverage advances Arc to the `postcheck` phase, whose tasks receive the updated conversation. Postcheck requests advertised on an apply brief remain deferred until that application is committed.
+Arcade dispatches an instruction in its `apply` phase and waits for application coverage before dispatching its semantic postchecks. Each postcheck gets its role’s refreshed dialog. Arcade groups requests by role and owning instruction. It includes `activeInstruction` only when both roles match, so an auditor checking a reviewer’s work receives the observation without the reviewer’s private instruction.
 
-The `workerRole` value becomes the Arcade agent role for that instruction. The worker hub resolves an explicit role slot, then an in-process role worker, then the default slot. A deployment may choose different strategies for different roles:
+The worker hub resolves an explicit role slot, then an in-process role worker, then the default slot. A deployment may choose different strategies for different roles.
 
 - The in-process backend for tests or local custom logic.
 - The PI-agent backend for semantic or lightweight agent work.
@@ -239,11 +241,11 @@ The same Arc can therefore run in a local developer daemon and in a managed ente
 
 ### Roles And The Dialog View
 
-A node's worker role also selects the conversation view Arcade projects for it. While the walk stands at a node declaring `workerRole: "reviewer"`, every evaluation there — the instruction, its `resolveWhen` and `deflectWhen` hooks, guards, judgments, and observations — runs against the reviewer's projection of the run's history, and `Dialog.view` carries that role id. A node declaring no role evaluates under the default worker role's view, which Arcade projects with no `view` stamp. Roles do not inherit: each node either declares one or takes the default.
+Arc supplies the effective `hostParams` whenever evaluation needs a dialog. Within a node, object overrides retain unspecified fields. An instruction’s text and hooks use its effective role. An observation inside a hook inherits that role unless it supplies its own override. Its question and any answer follow the asking role. When the scope ends, evaluation resumes with the enclosing parameters, even without a node transition.
 
-This tie is Arcade's convention, not an Arc rule. Arc treats `hostParams` as opaque and `Dialog.view` as an opaque token it only compares for equality; Arcade is what decides that the token is the position's worker role. The runtime's transitions are what make the rotation possible: at each position change the host resolves the new position's role from the transition's host params and projects that role's view before evaluation continues.
+Arcade uses the effective role as `Dialog.view`. If the effective parameters have no role, including after a scalar or array replacement, Arcade uses the default worker role and omits the view stamp. A single runtime call can read several roles’ views of the same ordered history snapshot.
 
-Because cursors are stamped with the view they were read from, a cursor stored under one role cannot be compared against a cursor read under another — the arc poisons with `cross-view-comparison` rather than counting turns from two different projections. Keep a cursor's stores and comparisons inside nodes that share a worker role.
+A stored cursor can be compared only within its original view. Comparing across roles poisons the Arc with `cross-view-comparison`.
 
 ### Managed Context Isolation
 
@@ -264,7 +266,7 @@ It can also be declared at the top level of a bundle's `arcade.json`. Both locat
 | absent or `"role"` | `"node"`           | `"node"`            |
 | `"node"`           | any valid value    | `"node"`            |
 
-With role isolation, action tasks for the same run and worker role share one context owner and a sessionful backend may continue that owner's provider session. With node isolation, each `{run, role, source node}` owns a separate context. The first task for a node owner starts a fresh provider context even when a same-role sibling node already has one; returning to that node may resume its own context.
+Within one run and reactivation, role isolation shares a provider context across tasks for the same role. Node isolation gives each pair of role and source node a separate context. Changing role switches contexts even when both roles use the same backend. Returning to a prior owner can resume its provider session.
 
 Isolation does not create node-specific dialog history. Arcade still projects history by worker role, and a new node-owned provider context is primed from the current role-projected dialog.
 
@@ -327,7 +329,7 @@ reviewer + supervisor + question
 writer + approver + question
 ```
 
-The role is stamped by the worker hub from the Arc instruction role. Workers cannot choose a different role by writing it into their output.
+The worker hub stamps the role from the task. Workers cannot choose a different role by writing it into their output.
 
 The audience is symbolic. If omitted, Arcade treats it as `originator`. Arcade gives predefined semantics to `originator` and `permissionApprover`; other audience names are conventions between the Arc author and deployment delivery policy.
 
@@ -336,7 +338,7 @@ The cause describes why the message is being sent. Common causes are:
 - `reply`: ordinary user-visible output.
 - `question`: a request that expects an answer.
 
-Connectors return answers as inbound messages carrying the outbound's hub-generated `askId` and `arcRunId`. The worker hub accepts only an exact live pair. It delivers a question answer to the waiting worker and appends it to role-private run history using the audience and asking role captured by the ask: originator answers project as user turns for the asker, and answers from other audiences project as role-visible context for that same role. Permission verdicts resolve the waiting ask and are emitted as structured logs with their decision; they stay out of dialog history. If two authorized client sessions answer, synchronous removal of the live ask lets only the first valid answer settle it.
+Connectors return answers as inbound messages carrying the outbound's hub-generated `askId` and `arcRunId`. The worker hub accepts only an exact live pair. It asks the arc host to record a question answer for the audience and role captured by the ask, then delivers the answer to the waiting worker. Originator answers project as user turns for the asker, and answers from other audiences project as role-visible context for that same role. Permission verdicts resolve the waiting ask and are emitted as structured logs with their decision; they stay out of dialog history. If two authorized client sessions answer, synchronous removal of the live ask lets only the first valid answer settle it.
 
 Outbound content is either a natural-language string or a structured record. Connectors that understand a structured record may render it natively; connectors that do not understand it should preserve and forward the record to the client rather than rewriting it into prose.
 
@@ -398,13 +400,15 @@ The hub advances each run sequentially and serializes preparation, invocation, a
 
 Suspensions retain the selected worker and underlying continuation; the caller sees the hub-internal task result as queued while the run remains parked for continuation. Cancellation ends the affected routine without retaining a continuation. The hub rejects further effects and feedback from superseded work even if the worker cannot stop immediately and eventually returns another report category.
 
-The worker hub refreshes action frontiers before dispatch, after supersession cleanup, and before resuming a suspended worker. Its first refresh after activation replaces the held-inbound projector once the inbound is recorded in history. Later runtime transitions request the current role's dialog through this capability.
+Arcade binds a projector when it starts a trigger probe or action. A live action session keeps the committed conversation in memory. Each refresh captures the store’s current end cursor and reads only the entries added since the previous refresh. Releasing the session discards this copy. A resumed run reconstructs it from the history store.
+
+The arc host creates each task with its role’s projection of the history snapshot used for that runtime call. Trigger tasks use the probe conversation. The worker hub dispatches each task unchanged. Messages recorded after task creation become visible on the next advance.
 
 The arc host owns live action execution; the worker hub owns each run's current tasks, effects, asks, and continuations. Completion, supersession, and driver failure retire the affected work while preserving committed run state for later reconstruction. The hub disposes routines after their invocations settle; backends may retain reusable resources in bounded idle caches.
 
 The [failure handling policy](#failure-handling-policy) defines how reports and exceptions affect routines, trigger probes, runs, and submissions. The backend translates recognized provider conditions into reports; the worker hub applies the corresponding handling at the owning boundary.
 
-Trigger-stage semantic frontiers (`judge` / `observe`) use `workers.fastTrigger` when configured. Action-stage semantic and instruction work remain on the explicit role, in-process, or default route. The built-in `claude-sdk-tst` and `openai-sdk-tst` backends support only the fast-trigger slot and resolve each frontier with one bounded provider query, without general instruction work or session resume.
+Trigger-stage semantic frontiers (`judge` / `observe`) use `workers.fastTrigger` when configured, preserving each task’s role and dialog. Action-stage semantic and instruction work remain on the explicit role, in-process, or default route. The built-in `claude-sdk-tst` and `openai-sdk-tst` backends support only the fast-trigger slot and resolve each frontier with one bounded provider query, without general instruction work or session resume.
 
 Stock semantic backends compile the current requests into one report schema keyed by brief id. Each key declares its exact result shape and complete nested value types. Claude and OpenAI general workers and PI semantic workers submit through a `report` tool; the SDK trigger workers use structured responses. The model-facing envelope is `{ report: ... }`, and the backend unwraps it to the flat routine report after validation. Prompts explain the evidence and interpretation rules; the schema determines response structure. Claude general sessions refresh the report tool before an assignment with a different schema, and prepared trigger starts are reused only for the same cwd and output schema.
 

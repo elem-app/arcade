@@ -81,7 +81,10 @@ export function requireReplayTarget(
 }
 
 /** Validate output/report closure and the provenance of retained module outcomes. */
-export function validateReplayPrefix(prefix: RegeneratedReplay): void {
+export function validateReplayPrefix(
+  prefix: RegeneratedReplay,
+  historyLength: number,
+): void {
   const final = handoffCheckpoint(prefix);
   if (
     !Number.isSafeInteger(final.position.reactivationCount) ||
@@ -126,6 +129,7 @@ export function validateReplayPrefix(prefix: RegeneratedReplay): void {
     effects.push(effect);
     admitted.set(effect.hostCallId, effects);
   };
+  let previousEnd = 0;
   let checkpointCount = 0;
   let actionCount = 0;
   let triggerCount = 0;
@@ -140,6 +144,23 @@ export function validateReplayPrefix(prefix: RegeneratedReplay): void {
       start.position.stage !== "trigger"
     )
       throw new Error("Missing or invalid replay trigger start.");
+    const base = start.historyRange?.start;
+    if (!Number.isSafeInteger(base) || base < previousEnd)
+      throw new RangeError("Trigger history is unavailable.");
+    let probeEnd = base;
+    for (const input of triggers) {
+      if (input.kind === "trigger-brief") continue;
+      const range = input.historyRange;
+      if (
+        range?.start !== base ||
+        !Number.isSafeInteger(range.end) ||
+        range.end <= base ||
+        range.end < probeEnd ||
+        range.end > historyLength
+      )
+        throw new RangeError("Trigger history is unavailable.");
+      probeEnd = range.end;
+    }
     const briefs = triggers.filter((step) => step.kind === "trigger-brief");
     if (!briefs.length) throw new Error("Missing replay trigger episode.");
     for (let index = 1; index <= briefs.length; index++) {
@@ -180,6 +201,14 @@ export function validateReplayPrefix(prefix: RegeneratedReplay): void {
       const cp = checkpoints[index]!;
       if (cp.position.index !== index || cp.position.stage !== "action")
         throw new Error("Invalid replay checkpoint sequence.");
+      if (
+        !Number.isSafeInteger(cp.historyLength) ||
+        cp.historyLength < previousEnd ||
+        cp.historyLength > historyLength ||
+        cp.historyLength < probeEnd
+      )
+        throw new RangeError("Checkpoint history is unavailable.");
+      previousEnd = cp.historyLength;
       checkState(cp.hostModules, true);
       if (!index) continue;
       const output = outputs[index - 1]!;

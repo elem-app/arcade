@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { userMessage } from "./work-event-fixtures.js";
 
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
@@ -643,9 +644,7 @@ describe("run removal", () => {
             ),
           ),
         ).toEqual(new Set([target, retained, active]));
-        expect(
-          await arcHost.begin({ arcRunId: target, projectDialog: vi.fn() }),
-        ).toEqual([]);
+        expect(await arcHost.begin({ arcRunId: target })).toEqual([]);
         await expect(
           arcHost.rewind(target, checkpoint!.position),
         ).rejects.toThrow("Unknown Arc run");
@@ -694,11 +693,10 @@ describe("run removal", () => {
     const store = new InMemoryArcHostStore();
     const host = await createTestArcHost({ store });
     await host.registerArc("watch", parse(WATCH_SOURCE));
-    const projectDialog = async () => ({
-      cursor: { user: 0, self: 0 },
-      lastTurns: [],
+    const [first] = await host.begin({
+      principal: ALICE_OWNER,
+      message: userMessage("start"),
     });
-    const [first] = await host.begin({ principal: ALICE_OWNER, projectDialog });
     if (first?.kind !== "action") throw new Error("Expected an action step");
     const id = first.arcRunId;
     const inherited = await host.getRunView(id);
@@ -720,7 +718,7 @@ describe("run removal", () => {
       expect(first.signal.aborted).toBe(true);
       expect(await host.getRunView(id)).not.toHaveProperty("generation");
 
-      const [next] = await host.begin({ arcRunId: id, projectDialog });
+      const [next] = await host.begin({ arcRunId: id });
       if (next?.kind !== "action")
         throw new Error("Expected a replacement step");
       const live = await host.getRunView(id);
@@ -748,7 +746,9 @@ describe("run removal", () => {
           }),
         ),
       ).toEqual([]);
-      expect(await historyStore.listEntries(id)).toEqual([]);
+      expect(
+        (await historyStore.listEntries(id)).map((entry) => entry.content),
+      ).toEqual(["start"]);
       expect(await host.freezeRun(id, live)).toEqual({
         outcome: "frozen",
         arcRunId: id,
@@ -793,10 +793,10 @@ describe("run removal", () => {
       store,
       replayStore,
       executionControl: first.routineStore,
+      historyStore: first.historyStore,
     });
     const second = makeWorkerHub({
       arcHost: restored,
-      historyStore: first.historyStore,
     });
     try {
       await waitFor(
@@ -1218,13 +1218,9 @@ describe("run removal", () => {
           '"arc"; function Main(){ this.trigger=()=>true; $instruct("first"); $instruct("second"); }',
         ),
       );
-      const projectDialog = async () => ({
-        cursor: { user: 0, self: 0 },
-        lastTurns: [],
-      });
       const [step] = await host.begin({
         principal: ALICE_OWNER,
-        projectDialog,
+        message: userMessage("start"),
       });
       if (step?.kind !== "action") throw new Error("Expected an action");
       const id = step.arcRunId;
@@ -1239,7 +1235,6 @@ describe("run removal", () => {
       const progress = host.advanceAction(id, step.frontier.frontierId, {
         reports: [],
         instructionCoverage: { [taskId(step.frontier.tasks[0]!)]: "applied" },
-        projectDialog,
       });
       await writing.promise;
       const freeze = host.freezeRun(id, observed);
@@ -1263,7 +1258,6 @@ describe("run removal", () => {
       const last = await host.advanceAction(id, next.frontier.frontierId, {
         reports: [],
         instructionCoverage: { [taskId(next.frontier.tasks[0]!)]: "applied" },
-        projectDialog,
       });
       expect(last).toMatchObject({ frontier: { status: "completed" } });
     } finally {
@@ -1298,13 +1292,9 @@ describe("run removal", () => {
             '"arc"; import Gate from "host:gate"; function Main(){this.trigger=()=>true; Gate.$wait();}',
           ),
         );
-        const projectDialog = async () => ({
-          cursor: { user: 0, self: 0 },
-          lastTurns: [],
-        });
         const activation = host.begin({
           principal: ALICE_OWNER,
-          projectDialog,
+          message: userMessage("start"),
         });
         const { arcRunId: id, signal } = await submitted.promise;
         const view = await host.getRunView(id);
@@ -1320,7 +1310,7 @@ describe("run removal", () => {
             await put(key, state);
           },
         );
-        const queued = host.begin({ arcRunId: id, projectDialog });
+        const queued = host.begin({ arcRunId: id });
         const freeze = host.freezeRun(id, view);
         await freezing.promise;
         acknowledge.resolve();
@@ -1523,6 +1513,7 @@ describe("run removal", () => {
       createWorker: () => ({
         run: async (input) => {
           inputs.push(input.routine.arcRunId);
+          await released.promise;
           return { outcome: "completed" };
         },
         disposeRoutine: async () => {},
@@ -1532,14 +1523,7 @@ describe("run removal", () => {
     try {
       await arcade.arcHost.registerArc("first", parse(WATCH_SOURCE));
       await arcade.arcHost.registerArc("second", parse(WATCH_SOURCE));
-      const append = opts.historyStore.appendEntry.bind(opts.historyStore);
-      let writes = 0;
-      vi.spyOn(opts.historyStore, "appendEntry").mockImplementation(
-        async (id, entry) => {
-          if (++writes === 2) await released.promise;
-          return append(id, entry);
-        },
-      );
+      // Hold worker completion so the first run is live after both activations commit.
       const reader = lifecycleReader(
         arcade.workerHub.submitInbound({
           content: "start",

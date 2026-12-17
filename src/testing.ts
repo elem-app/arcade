@@ -16,6 +16,11 @@ export type {
   PendingHandshake,
   RunChoiceCandidate,
 } from "./types/handshake.js";
+export type {
+  HistoryEntry,
+  HistoryMessage,
+  HistoryParty,
+} from "./types/history.js";
 export type { HostModule } from "./types/host-module.js";
 export type {
   AdvanceActionInput,
@@ -27,7 +32,6 @@ export type {
   ArcRunState,
   ArcRunView,
   BeginInput,
-  DialogProjector,
   InstructionCoverage,
   ResolvedDocumentSnapshot,
   ResolveHandshakeResult,
@@ -42,8 +46,6 @@ export type {
 export { asJsonObject } from "./types/json.js";
 export type { ArcManifest } from "./types/manifest.js";
 export type {
-  HistoryEntry,
-  HistoryParty,
   InboundAudience,
   InboundLifecycleEvent,
   InboundMessage,
@@ -61,6 +63,7 @@ export {
   type ActionReportStep,
   type CompatibleReplay,
   type FailedReplay,
+  type HistoryRange,
   type JumpedReplay,
   type RegeneratedReplay,
   type ReplayCheckpoint,

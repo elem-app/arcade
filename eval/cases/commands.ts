@@ -81,6 +81,7 @@ async function setup(target: Target, label: string) {
   const routineStore = new InMemoryWorkerHubStore();
   const workEvents = new WorkEventService(new InMemoryWorkEventStore(), logger);
   const host = new ArcHostService({
+    historyStore: new InMemoryHistoryStore(),
     store: new InMemoryArcHostStore(),
     executionControl: routineStore,
     workEvents,
@@ -93,7 +94,6 @@ async function setup(target: Target, label: string) {
     routineStore,
     workEvents,
     logger,
-    historyStore: new InMemoryHistoryStore(),
     routineDiagnosticsStore: new FileRoutineDiagnosticsStore(
       join(root, "routine-diagnostics"),
     ),

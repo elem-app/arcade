@@ -1,4 +1,4 @@
-import type { ArcRef, Runtime } from "@elem-app/arc/runtime";
+import type { ArcRef } from "@elem-app/arc/runtime";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -11,7 +11,11 @@ import {
   type SimulatorServiceOptions,
 } from "../types/simulation.js";
 import { SimulationDriver } from "./simulation-driver.js";
-import { readPath, type Prefix } from "./simulation-trace.js";
+import {
+  readPath,
+  type Prefix,
+  type SimulationExecution,
+} from "./simulation-trace.js";
 
 const defaults: SimulationLimits = {
   maxPaths: 1000,
@@ -25,7 +29,7 @@ const defaults: SimulationLimits = {
 };
 
 type RetainedSimulation = {
-  runtime: Runtime;
+  execution: SimulationExecution;
   id: SimulationId;
   arcRef: ArcRef;
   prefixes: ReadonlyMap<SimulationPathId, Prefix>;
@@ -94,7 +98,7 @@ export class SimulatorService {
     this.#controller.signal.throwIfAborted();
     this.#runs.set(id, {
       id,
-      runtime: run.runtime,
+      execution: run.execution,
       prefixes: run.prefixes,
       arcRef: options.arcRef,
     });
@@ -105,7 +109,7 @@ export class SimulatorService {
     const run = this.#runs.get(id.split("/")[0] as SimulationId);
     const prefix = run?.prefixes.get(id);
     if (!run || !prefix) throw new Error("Unknown simulation path.");
-    return readPath(run.runtime, run.id, run.arcRef, prefix);
+    return readPath(run.execution, run.id, run.arcRef, prefix);
   }
   /** Release all records and identifiers belonging to this simulation. */
   async release(id: SimulationId) {
