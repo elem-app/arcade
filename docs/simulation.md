@@ -2,6 +2,8 @@
 
 Use `arcade.simulator` to explore a registered Arc from its trigger. The simulator models external answers, assumes instructions are applied, and supplies host return values without dispatching workers or executing host operations. For an unregistered draft, construct `new SimulatorService({ captureSnapshot })`. The callback returns the parsed documents for the requested roots and their imports in `documents`, with the host module declarations in `hostModules`.
 
+For a `batch(...)` the simulator reports applications together with direct observations and open checks from earlier applications. It defers each instruction’s checks until application. A brief can list a host call before it becomes eligible. The simulator records the invocation in checkpoints and reports only when it becomes eligible. Module resolutions take separate steps. The trace represents one host schedule.
+
 ## `simulator.simulate(options)`
 
 ```ts

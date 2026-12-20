@@ -1,10 +1,10 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-import { createTestArcHost } from "./work-event-fixtures.js";
 
 import {
   InMemoryArcHostStore,
   arcRunKey,
+  probeRetention,
   type ClaudeSdkQueryFn,
   type ClaudeSdkTstQueryFn,
   type OpenAiSdkRunFn,
@@ -17,13 +17,15 @@ import {
   collectAsync,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, trackCalls, untilOwnership } from "./signals.js";
+import { createTestArcHost } from "./work-event-fixtures.js";
 import {
   attachToActiveRun,
   claudeSemanticMessages,
   claudeStreamingQuery,
   claudeThrowingQuery,
+  observeCommits,
   recordAdvanceInputs,
   semanticRequestIds,
   submitActivation,
@@ -56,13 +58,14 @@ describe("Recoverable parks and execution control", () => {
         sessionCache: { enabled: false },
       },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "capacity-limited";
-    });
+    }, "execution control");
     const blocked = await routineStore.getExecutionControl(arcRunId);
     expect(blocked).toMatchObject({
       status: "capacity-limited",
@@ -100,10 +103,15 @@ describe("Recoverable parks and execution control", () => {
     );
     expect(advanceInputs).toHaveLength(0);
 
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     await expect(workerHub.resume(arcRunId)).resolves.toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(calls).toBe(2);
     expect(advanceInputs[0]).toMatchObject({
       instructionCoverage: {
@@ -132,13 +140,14 @@ describe("Recoverable parks and execution control", () => {
       workerSlots: { roles: { researcher: "openai-sdk" } },
       openAiSdk: { apiKey: "sk-test", run },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "capacity-limited";
-    });
+    }, "execution control");
     expect(await routineStore.getExecutionControl(arcRunId)).toMatchObject({
       status: "capacity-limited",
       capacityReason: {
@@ -158,10 +167,15 @@ describe("Recoverable parks and execution control", () => {
       }),
     );
 
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     await expect(workerHub.resume(arcRunId)).resolves.toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(run).toHaveBeenCalledTimes(2);
   });
 
@@ -203,6 +217,7 @@ function Ready() {
         query: query as unknown as ClaudeSdkTstQueryFn,
       },
     });
+    const commits = observeCommits(routineStore);
 
     // The submission parks during semantic trigger resolution — before any run
     // activates — so no lifecycle event carries its (volatile) trigger-turn id.
@@ -213,19 +228,19 @@ function Ready() {
     });
 
     let arcRunId: string | undefined;
-    await waitFor(async () => {
+    await commits.until(async () => {
       const routines = await collectAsync(routineStore.listRoutines());
       arcRunId = routines[0]?.arcRunId;
       return arcRunId !== undefined;
-    });
+    }, "routine write");
     if (arcRunId === undefined) {
       throw new Error("expected a dispatched trigger routine");
     }
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId!);
       return control?.status === "capacity-limited";
-    });
+    }, "execution control");
     expect(await routineStore.getExecutionControl(arcRunId)).toMatchObject({
       status: "capacity-limited",
       capacityReason: { reason: "api rate limit", backend: "claude-sdk-tst" },
@@ -272,7 +287,9 @@ function Ready() {
         },
       }),
     );
-    const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({ outcome: "completed" })),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: { responder: worker },
@@ -286,7 +303,7 @@ function Ready() {
     });
 
     // The settled trigger fans out and its instruction reaches the action worker.
-    await waitFor(() => worker.mock.calls.length === 1);
+    await worker.reached(1);
     // The trigger advanced through advanceTrigger (its stage), not advanceAction.
     expect(advanceSpy).toHaveBeenCalledTimes(1);
     const activationTask = worker.mock.calls[0]![0];
@@ -346,8 +363,13 @@ function Ready() {
           },
         });
       });
-      const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
-      const scheduled: { callback: () => void; delayMs: number }[] = [];
+      const worker = trackCalls(
+        vi.fn<RoleWorker>(async () => ({ outcome: "completed" })),
+      );
+      const scheduled = new CallLog<{
+        callback: () => void;
+        delayMs: number;
+      }>();
       const { workerHub, routineStore } = makeWorkerHub({
         arcHost,
         workers: { responder: worker },
@@ -362,6 +384,7 @@ function Ready() {
           },
         },
       });
+      const commits = observeCommits(routineStore);
 
       void workerHub.submitInbound({
         content: "am I ready",
@@ -369,22 +392,22 @@ function Ready() {
       });
 
       let arcRunId: string | undefined;
-      await waitFor(async () => {
+      await commits.until(async () => {
         const routines = await collectAsync(routineStore.listRoutines());
         arcRunId = routines[0]?.arcRunId;
         return arcRunId !== undefined;
-      });
+      }, "routine write");
       if (arcRunId === undefined) {
         throw new Error("expected a dispatched trigger routine");
       }
-      await waitFor(async () => {
+      await commits.until(async () => {
         const control = await routineStore.getExecutionControl(arcRunId!);
         return control?.status === park;
-      });
+      }, "execution control");
       // Parked on the trigger judgment: it has not advanced yet, and a backoff is
       // scheduled even though no run view exists for the volatile trigger-turn id.
       expect(advanceSpy).not.toHaveBeenCalled();
-      expect(scheduled).toHaveLength(1);
+      await scheduled.reached(1);
       expect(await store.getState(arcRunKey(arcRunId))).toBeUndefined();
       await expect(
         workerHub.getExecutionControlView(arcRunId),
@@ -396,8 +419,13 @@ function Ready() {
       });
 
       // Fire the backoff: the trigger re-runs, settles, and fans out to the worker.
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.continuations,
+        1,
+        "park continuation",
+      );
       scheduled[0]!.callback();
-      await waitFor(() => worker.mock.calls.length === 1);
+      await worker.reached(1);
       expect(advanceSpy).toHaveBeenCalledTimes(1);
       expect(calls).toBeGreaterThanOrEqual(2);
     },
@@ -414,8 +442,8 @@ function Ready() {
           Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
         ),
       );
-      const cancel = vi.fn();
-      const scheduled: (() => void)[] = [];
+      const cancel = trackCalls(vi.fn());
+      const scheduled = new CallLog<() => void>();
       const { workerHub, routineStore, workEventStore } = makeWorkerHub({
         arcHost,
         workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -433,7 +461,7 @@ function Ready() {
       });
       try {
         const id = await submitActivation(workerHub, "watch this");
-        await waitFor(() => scheduled.length === 1);
+        await scheduled.reached(1);
         const state = (await store.getState(arcRunKey(id)))!;
         await store.putState(arcRunKey(id), { ...state, lifecycle });
         const control = await routineStore.getExecutionControl(id);
@@ -441,7 +469,7 @@ function Ready() {
         const write = vi.spyOn(routineStore, "putExecutionControl");
         const begin = vi.spyOn(arcHost, "begin");
         scheduled[0]!();
-        await waitFor(() => cancel.mock.calls.length === 1);
+        await cancel.reached(1);
         await expect(workerHub.getExecutionControlView(id)).resolves.toEqual({
           status: "inactive",
           arcRunId: id,
@@ -453,7 +481,7 @@ function Ready() {
         expect(write).not.toHaveBeenCalled();
         expect(begin).not.toHaveBeenCalled();
         expect(query).toHaveBeenCalledTimes(1);
-        expect(scheduled).toHaveLength(1);
+        await scheduled.reached(1);
         write.mockRestore();
         begin.mockRestore();
       } finally {
@@ -479,7 +507,7 @@ function Ready() {
       }
       return claudeStreamingQuery(params);
     });
-    const scheduled: { callback: () => void; delayMs: number }[] = [];
+    const scheduled = new CallLog<{ callback: () => void; delayMs: number }>();
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -496,16 +524,17 @@ function Ready() {
         },
       },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "capacity-limited";
-    });
+    }, "execution control");
     // A transient block schedules one backoff using the exponential base (no
     // provider retry-after on this error), and nothing advanced yet.
-    expect(scheduled).toHaveLength(1);
+    await scheduled.reached(1);
     expect(scheduled[0]?.delayMs).toBe(50);
     expect(advanceInputs).toHaveLength(0);
     // The control view surfaces the pending auto-retry for the banner.
@@ -522,8 +551,13 @@ function Ready() {
     });
 
     // Fire the scheduled retry; the backend re-issues and the run advances.
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     scheduled[0]!.callback();
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(calls).toBe(2);
     const resumed = await routineStore.getExecutionControl(arcRunId);
     expect(resumed?.status).toBe("running");
@@ -541,7 +575,7 @@ function Ready() {
         }),
       ),
     );
-    const scheduled: { callback: () => void; delayMs: number }[] = [];
+    const scheduled = new CallLog<{ callback: () => void; delayMs: number }>();
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -561,7 +595,7 @@ function Ready() {
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(() => scheduled.length === 1);
+    await scheduled.reached(1);
     // The provider asked for 7s, so the backoff base is not consulted at all.
     expect(await routineStore.getExecutionControl(arcRunId)).toMatchObject({
       status: "capacity-limited",
@@ -582,7 +616,7 @@ function Ready() {
         }),
       ),
     );
-    const scheduled: { callback: () => void; delayMs: number }[] = [];
+    const scheduled = new CallLog<{ callback: () => void; delayMs: number }>();
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -603,7 +637,7 @@ function Ready() {
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(() => scheduled.length === 1);
+    await scheduled.reached(1);
     // The classified block still reports the provider's full hour, but the
     // scheduled delay is clamped to the configured ceiling.
     expect(await routineStore.getExecutionControl(arcRunId)).toMatchObject({
@@ -625,7 +659,7 @@ function Ready() {
         }),
       );
     });
-    const scheduled: { callback: () => void; delayMs: number }[] = [];
+    const scheduled = new CallLog<{ callback: () => void; delayMs: number }>();
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -643,20 +677,36 @@ function Ready() {
         },
       },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(() => scheduled.length === 1);
+    await scheduled.reached(1);
     // Each fired retry re-blocks and reschedules, with exponential backoff, until
     // the cap is hit; the third re-block exhausts the budget and schedules nothing.
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     scheduled[0]!.callback();
-    await waitFor(() => scheduled.length === 2);
+    await scheduled.reached(2);
     expect(scheduled[1]?.delayMs).toBe(20);
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     scheduled[1]!.callback();
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "capacity-limited" && calls === 3;
-    });
+    }, "execution control");
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     expect(scheduled).toHaveLength(2);
     const stuck = await routineStore.getExecutionControl(arcRunId);
     expect(stuck?.status).toBe("capacity-limited");
@@ -685,13 +735,14 @@ function Ready() {
         sessionCache: { enabled: false },
       },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "transport-lost";
-    });
+    }, "execution control");
     const parked = await routineStore.getExecutionControl(arcRunId);
     expect(parked).toMatchObject({
       status: "transport-lost",
@@ -725,10 +776,15 @@ function Ready() {
     );
     expect(advanceInputs).toHaveLength(0);
 
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     await expect(workerHub.resume(arcRunId)).resolves.toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(calls).toBe(2);
     expect(advanceInputs[0]).toMatchObject({
       instructionCoverage: {
@@ -755,13 +811,14 @@ function Ready() {
       // Auto-retry disabled so the run stays parked for inspection.
       capacityRetry: { enabled: false },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "transport-lost";
-    });
+    }, "execution control");
     expect(await routineStore.getExecutionControl(arcRunId)).toMatchObject({
       status: "transport-lost",
       transportReason: { reason: "sdk timeout", backend: "claude-sdk" },
@@ -786,13 +843,14 @@ function Ready() {
       // Auto-retry disabled so the run stays parked for inspection.
       capacityRetry: { enabled: false },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "transport-lost";
-    });
+    }, "execution control");
     expect(await routineStore.getExecutionControl(arcRunId)).toMatchObject({
       status: "transport-lost",
       transportReason: { reason: "network timeout", backend: "claude-sdk" },
@@ -812,7 +870,7 @@ function Ready() {
       }
       return claudeStreamingQuery(params);
     });
-    const scheduled: { callback: () => void; delayMs: number }[] = [];
+    const scheduled = new CallLog<{ callback: () => void; delayMs: number }>();
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -829,16 +887,17 @@ function Ready() {
         },
       },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "transport-lost";
-    });
+    }, "execution control");
     // A transport loss carries no retry-after, so backoff uses the exponential
     // base, and nothing advanced yet.
-    expect(scheduled).toHaveLength(1);
+    await scheduled.reached(1);
     expect(scheduled[0]?.delayMs).toBe(50);
     expect(advanceInputs).toHaveLength(0);
     // The control view surfaces the pending auto-retry for the banner.
@@ -855,8 +914,13 @@ function Ready() {
     });
 
     // Fire the scheduled retry; the backend re-issues and the run advances.
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     scheduled[0]!.callback();
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(calls).toBe(2);
     const resumed = await routineStore.getExecutionControl(arcRunId);
     expect(resumed?.status).toBe("running");
@@ -872,7 +936,7 @@ function Ready() {
         Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
       );
     });
-    const scheduled: { callback: () => void; delayMs: number }[] = [];
+    const scheduled = new CallLog<{ callback: () => void; delayMs: number }>();
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workerSlots: { roles: { researcher: "claude-sdk" } },
@@ -890,20 +954,36 @@ function Ready() {
         },
       },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(() => scheduled.length === 1);
+    await scheduled.reached(1);
     // Each fired retry re-parks and reschedules with exponential backoff until
     // the cap is hit; the third re-park exhausts the budget and schedules nothing.
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     scheduled[0]!.callback();
-    await waitFor(() => scheduled.length === 2);
+    await scheduled.reached(2);
     expect(scheduled[1]?.delayMs).toBe(20);
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     scheduled[1]!.callback();
-    await waitFor(async () => {
+    await commits.until(async () => {
       const control = await routineStore.getExecutionControl(arcRunId);
       return control?.status === "transport-lost" && calls === 3;
-    });
+    }, "execution control");
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
     expect(scheduled).toHaveLength(2);
     const stuck = await routineStore.getExecutionControl(arcRunId);
     expect(stuck?.status).toBe("transport-lost");

@@ -1,13 +1,11 @@
+import { Agent, Runner, type Model } from "@openai/agents";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fromJSONSchema } from "zod/v4";
-import { createContinuityPreparation } from "../src/backends/continuity.js";
-import { expectedTaskContextKey } from "./backend-helpers.js";
-
-import { Agent, Runner, type Model } from "@openai/agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { fromJSONSchema } from "zod/v4";
 
+import { createContinuityPreparation } from "../src/backends/continuity.js";
 import { createOpenAiSdkBackendForTesting } from "../src/backends/openai-sdk-backend.js";
 import type { JsonValue, RoutineInput, WorkerHost } from "../src/index.js";
 import {
@@ -22,6 +20,7 @@ import {
   type Task,
 } from "../src/testing.js";
 import {
+  expectedTaskContextKey,
   noopDiagnostics,
   outbound,
   participantObservationTask,
@@ -33,8 +32,8 @@ import {
   createCapturingLogger,
   deferred,
   firstTask,
-  waitFor,
 } from "./helpers.js";
+import { CallLog } from "./signals.js";
 
 const workspaces: string[] = [];
 
@@ -152,7 +151,7 @@ describe("OpenAiSdkWorker", () => {
   it("routes current OpenAI observation participants through waiting input tools across session reuse", async () => {
     const instruction = await firstTask();
     const recipients = ["supervisor", "reviewer"];
-    const emitted: OutboundMessage[] = [];
+    const emitted = new CallLog<OutboundMessage>();
     const gates = Array.from({ length: 4 }, () => deferred<string>());
     const exercise = async (
       call: (name: string, input: Record<string, unknown>) => Promise<unknown>,
@@ -191,7 +190,7 @@ describe("OpenAiSdkWorker", () => {
           settled = true;
         });
         const position = index * 2 + offset;
-        await waitFor(() => emitted.length === position + 1);
+        await emitted.reached(position + 1);
         expect(settled).toBe(false);
         expect(emitted[position]!.situation).toMatchObject({
           audience,
@@ -1321,6 +1320,73 @@ describe("OpenAiSdkWorker", () => {
         attempt: 1,
       }),
     );
+  });
+
+  it("checks each consolidated delivery when recovering a private OpenAI reply", async () => {
+    const task: InstructionTask = {
+      ...(await firstTask()),
+      briefIds: ["instruction:tracking", "instruction:reference"],
+      texts: [
+        [
+          { kind: "text", value: "Reply to " },
+          { kind: "entity", name: "user" },
+          { kind: "text", value: " with TR-42." },
+        ],
+        [
+          { kind: "text", value: "Notify " },
+          { kind: "hostVar", module: "audience", path: ["supervisor"] },
+          { kind: "text", value: " with RC-31." },
+        ],
+      ],
+    };
+    const delivered: OutboundMessage[] = [];
+    const run = vi.fn<OpenAiSdkRunFn>(
+      async ({ agent, prompt, previousResponseId }) => {
+        if (!previousResponseId) {
+          expect(agent.instructions).toContain(
+            "complete each one before reporting once",
+          );
+          expect(agent.instructions).toContain(
+            "separate call for each required message",
+          );
+          await callOpenAiTool(agent, "emit_outbound", {
+            audience: "supervisor",
+            content: "RC-31",
+          });
+          return { lastResponseId: "private-reply", finalOutput: "TR-42" };
+        }
+        expect(previousResponseId).toBe("private-reply");
+        expect(prompt).toContain(
+          "successful emit_outbound calls for that audience and content",
+        );
+        expect(prompt).toContain("only as assistant text, deliver it now");
+        expect(prompt).toContain("Do not repeat successful deliveries");
+        expect(delivered.map((m) => m.content)).toEqual(["RC-31"]);
+        await callOpenAiTool(agent, "emit_outbound", {
+          audience: "originator",
+          content: "TR-42",
+        });
+        await callOpenAiTool(agent, "report", { outcome: "completed" });
+        return { lastResponseId: "recovered" };
+      },
+    );
+    const worker = new OpenAiSdkWorker({ apiKey: "sk-test", run });
+    const result = await runBackend(
+      worker,
+      routine(task),
+      context(),
+      noopRoutineEffects({
+        emit: async (message) => {
+          delivered.push(outbound(message));
+        },
+      }),
+      noopDiagnostics,
+    );
+    expect(result).toMatchObject({ outcome: "completed" });
+    expect(delivered.map((m) => [m.situation.audience, m.content])).toEqual([
+      ["supervisor", "RC-31"],
+      ["originator", "TR-42"],
+    ]);
   });
 
   it("can ask a question during OpenAI missing-report recovery", async () => {

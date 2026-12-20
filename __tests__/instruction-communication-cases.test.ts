@@ -1,7 +1,5 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-import { renderInstructionTaskForPrompt } from "../src/index.js";
-import { renderInstructionTaskText } from "../src/testing.js";
 
 import "../eval/cases/index.js";
 
@@ -11,14 +9,19 @@ import {
   communicationDecisionCases,
   promptlessDiscussionEvalArc,
 } from "../eval/instruction-communication-cases.js";
-import type { InstructionTask, RoutineContext } from "../src/testing.js";
+import { renderInstructionTaskForPrompt } from "../src/index.js";
+import {
+  renderInstructionTaskText,
+  type InstructionTask,
+  type RoutineContext,
+} from "../src/testing.js";
 import {
   ALICE_OWNER,
   firstActivation,
   makeArcHost,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { trackCalls } from "./signals.js";
 
 describe("instruction communication eval cases", () => {
   it("dispatches every case through real Arc source and prompt rendering", async () => {
@@ -73,11 +76,13 @@ describe("instruction communication eval cases", () => {
       let captured:
         | { task: InstructionTask; context: RoutineContext }
         | undefined;
-      const handler = vi.fn(async (task, context) => {
-        expect(task.kind).toBe("instruction");
-        if (task.kind === "instruction") captured = { task, context };
-        return { outcome: "completed" as const };
-      });
+      const handler = trackCalls(
+        vi.fn(async (task, context) => {
+          expect(task.kind).toBe("instruction");
+          if (task.kind === "instruction") captured = { task, context };
+          return { outcome: "completed" as const };
+        }),
+      );
       const { workerHub } = makeWorkerHub({
         arcHost,
         workers: { writer: handler },
@@ -90,7 +95,7 @@ describe("instruction communication eval cases", () => {
         }),
       );
 
-      await waitFor(() => handler.mock.calls.length === 1);
+      await handler.reached(1);
       expect(captured, item.name).toBeDefined();
       if (item.name === "standing-guidance-instruction") {
         const rendered = renderInstructionTaskForPrompt(
@@ -174,11 +179,13 @@ describe("instruction communication eval cases", () => {
     let captured:
       | { task: InstructionTask; context: RoutineContext }
       | undefined;
-    const handler = vi.fn(async (task, context) => {
-      expect(task.kind).toBe("instruction");
-      if (task.kind === "instruction") captured = { task, context };
-      return { outcome: "completed" as const };
-    });
+    const handler = trackCalls(
+      vi.fn(async (task, context) => {
+        expect(task.kind).toBe("instruction");
+        if (task.kind === "instruction") captured = { task, context };
+        return { outcome: "completed" as const };
+      }),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: { writer: handler },
@@ -191,7 +198,7 @@ describe("instruction communication eval cases", () => {
       }),
     );
 
-    await waitFor(() => handler.mock.calls.length === 1);
+    await handler.reached(1);
     expect(captured).toBeDefined();
     const rendered = renderInstructionTaskText(
       captured!.task,

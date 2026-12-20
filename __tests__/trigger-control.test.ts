@@ -1,11 +1,9 @@
-import { getEventListeners } from "node:events";
-import { userMessage } from "./work-event-fixtures.js";
-
 import { parse } from "@elem-app/arc/parser";
 import { toArcRef } from "@elem-app/arc/runtime";
+import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { ModuleExecution } from "../src/service/module-execution.js";
 
+import { ModuleExecution } from "../src/service/module-execution.js";
 import {
   InMemoryArcHostStore,
   InMemoryReplayStore,
@@ -17,7 +15,7 @@ import {
 } from "../src/testing.js";
 import { expectSoleDriver, expectSoleTrigger } from "./arc-host-helpers.js";
 import { ALICE_OWNER, deferred, HOST_MODULE_DECLARATIONS } from "./helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 const dialog: Dialog = {
   cursor: { user: 1, self: 0 },

@@ -1,8 +1,5 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expectedTaskContextKey } from "./backend-helpers.js";
-import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
-
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
@@ -20,6 +17,7 @@ import {
   WorkerHubService,
   type ArcHostService,
 } from "../src/testing.js";
+import { expectedTaskContextKey } from "./backend-helpers.js";
 import {
   createCapturingLogger,
   deferred,
@@ -27,6 +25,7 @@ import {
   makeArcHostWithSource,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
 import { settleFirstRoutine, submitActivation } from "./worker-hub-helpers.js";
 
 describe("backend registry", () => {
@@ -292,10 +291,16 @@ describe("backend registry", () => {
     const stopping = deferred();
     const finishStop = deferred();
     const scanError = new Error("run listing failed");
-    vi.spyOn(host, "listRunViews").mockRejectedValueOnce(scanError);
+    const scanned = deferred();
+    const order: string[] = [];
+    vi.spyOn(host, "listRunViews").mockImplementationOnce(async () => {
+      scanned.resolve();
+      throw scanError;
+    });
     const stop = vi.fn(async () => {
       stopping.resolve();
       await finishStop.promise;
+      order.push("rollback");
       throw new Error("worker cleanup failed");
     });
     hub.addBackend(
@@ -306,15 +311,19 @@ describe("backend registry", () => {
       workers: { default: { backend: "slow-agent" } },
     });
     const rejected = vi.fn();
-    const finished = startup.catch(rejected);
+    const finished = startup.catch((error) => {
+      order.push("rejected");
+      rejected(error);
+    });
     try {
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await scanned.promise;
       expect(rejected).not.toHaveBeenCalled();
       factory.resolve({ ...completedWorker(), stop });
       await stopping.promise;
       expect(rejected).not.toHaveBeenCalled();
       finishStop.resolve();
       await finished;
+      expect(order).toEqual(["rollback", "rejected"]);
       expect(rejected).toHaveBeenCalledWith(scanError);
     } finally {
       factory.resolve({ ...completedWorker(), stop });
@@ -812,6 +821,10 @@ describe("backend registry", () => {
     });
 
     await settleFirstRoutine(workerHub, routineStore);
+    await records.until(
+      () => records.some((r) => r.event === "worker_hub.routine.finished"),
+      "finished report",
+    );
 
     expect(records).toEqual(
       expect.arrayContaining([

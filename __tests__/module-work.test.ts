@@ -1,9 +1,10 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
+
 import { timeDeclaration } from "../src/service/host-module-declarations.js";
 import { ModuleExecution } from "../src/service/module-execution.js";
 import { InMemoryArcHostStore } from "../src/storage/in-memory.js";
-import { workerContextKeyForOwner } from "../src/testing.js";
+import { probeRetention, workerContextKeyForOwner } from "../src/testing.js";
 import type { Worker } from "../src/types/backend.js";
 import type { CommandInput, CommandResult } from "../src/types/command.js";
 import type {
@@ -16,8 +17,8 @@ import {
   collectAsync,
   createCapturingLogger,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, untilOwnership } from "./signals.js";
 import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 function gate() {
@@ -49,7 +50,7 @@ async function fixture(worker: Worker) {
     workerSlots: { default: "commands" },
     fastTriggerBackend: null,
   });
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await setup.startup;
   return { host, ...setup, records };
 }
 
@@ -185,6 +186,8 @@ it("prevents module work admission when execution releases during commit", async
           hostParams: {},
         },
         context: { arcRunId: "run" },
+        runtimeCallId: "host-call:[arc:test:Main]:[node:test:Main]:body/0",
+        enterCount: 1,
         acknowledged: false,
         effects: [],
       },
@@ -233,7 +236,8 @@ describe("Host module worker commands", () => {
       command = gate(),
       last = gate();
     const order: string[] = [];
-    const inputs: RoutineInput[] = [];
+    const inputs = new CallLog<RoutineInput>();
+    const receivedEntered = gate();
     let received: CommandInput | undefined;
     const f = await fixture({
       ...inert,
@@ -246,6 +250,7 @@ describe("Host module worker commands", () => {
       },
       command: async (input) => {
         received = input;
+        receivedEntered.resolve();
         order.push("command");
         await command.promise;
         return result;
@@ -293,7 +298,7 @@ describe("Host module worker commands", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => inputs.length === 1);
+      await inputs.reached(1);
       for (const invalid of [
         { ...issued.work, role: "forged" },
         { ...issued.work, contextKey: "forged" },
@@ -320,7 +325,8 @@ describe("Host module worker commands", () => {
       );
       expect(order).toEqual(["routine:1"]);
       first.resolve();
-      await waitFor(() => received !== undefined);
+      await receivedEntered.promise;
+      expect(received).toBeDefined();
       expect(order).toEqual(["routine:1", "command"]);
       expect(received!.contextKey).toBe(inputs[0]!.routine.contextKey);
       expect(received!.role).toBe("researcher");
@@ -328,7 +334,7 @@ describe("Host module worker commands", () => {
       expect(received!.signal).not.toBe(issued.signal);
       command.resolve();
       await expect(pending).resolves.toEqual(result);
-      await waitFor(() => inputs.length === 2);
+      await inputs.reached(2);
       expect(order).toEqual(["routine:1", "command", "routine:2"]);
       expect(inputs[1]!.routine.contextKey).toBe(received!.contextKey);
     } finally {
@@ -351,11 +357,21 @@ describe("Host module worker commands", () => {
           return result;
         },
       });
+      const ready = gate();
       let emit!: () => void;
-      const advances = vi.spyOn(
-        f.host,
-        stage === "action" ? "advanceAction" : "advanceTrigger",
-      );
+      const entered = gate();
+      const action = f.host.advanceAction.bind(f.host);
+      const trigger = f.host.advanceTrigger.bind(f.host);
+      const advances =
+        stage === "action"
+          ? vi.spyOn(f.host, "advanceAction").mockImplementation((...args) => {
+              entered.resolve();
+              return action(...args);
+            })
+          : vi.spyOn(f.host, "advanceTrigger").mockImplementation((...args) => {
+              entered.resolve();
+              return trigger(...args);
+            });
       await f.host.registerHostModule("gate", {
         declaration: timeDeclaration,
         submit: async (calls, options) => {
@@ -367,6 +383,7 @@ describe("Host module worker commands", () => {
               options.signal,
             ),
           ).toEqual(result);
+          ready.resolve();
           emit = () =>
             f.workerHub.enqueueModuleEffect(
               options.arcRunId,
@@ -395,12 +412,12 @@ describe("Host module worker commands", () => {
             metadata: { principal: "owner" },
           }),
         );
-        await waitFor(() => !!emit);
+        await ready.promise;
         expect(received).toBeDefined();
         expect(advances).not.toHaveBeenCalled();
         emit();
-        await submission;
-        await waitFor(() => advances.mock.calls.length > 0);
+        await Promise.all([submission, entered.promise]);
+        expect(advances.mock.calls.length).toBeGreaterThan(0);
       } finally {
         await f.workerHub.stop();
         await f.host.stop();
@@ -410,7 +427,7 @@ describe("Host module worker commands", () => {
 
   it("holds cancelled command exclusion until backend cleanup while other contexts run", async () => {
     const cleanup = gate();
-    const entered: CommandInput[] = [];
+    const entered = new CallLog<CommandInput>();
     const f = await isolated({
       ...inert,
       command: async (input) => {
@@ -423,7 +440,7 @@ describe("Host module worker commands", () => {
     try {
       const a = f.workerHub.dispatchModuleWork("run", work, source.signal);
       const rejected = expect(a).rejects.toThrow("cancelled");
-      await waitFor(() => entered.length === 1);
+      await entered.reached(1);
       const b = f.workerHub.dispatchModuleWork(
         "run",
         work,
@@ -450,7 +467,7 @@ describe("Host module worker commands", () => {
 
   it("skips a cancelled queued command", async () => {
     const release = gate();
-    const entered: string[] = [];
+    const entered = new CallLog<string>();
     const f = await isolated({
       ...inert,
       command: async (input) => {
@@ -465,7 +482,7 @@ describe("Host module worker commands", () => {
         { ...work, executable: "first" },
         new AbortController().signal,
       );
-      await waitFor(() => entered.length === 1);
+      await entered.reached(1);
       const cancel = new AbortController();
       const b = f.workerHub.dispatchModuleWork(
         "run",
@@ -492,21 +509,27 @@ describe("Host module worker commands", () => {
 
   it("drains running commands on hub stop without releasing the caller-owned signal", async () => {
     const release = gate();
+    const signalEntered = gate();
+    const exited = vi.fn();
     let signal: AbortSignal | undefined;
     const f = await isolated({
       ...inert,
       command: async (input) => {
         signal = input.signal;
+        signalEntered.resolve();
         await release.promise;
+        exited();
         return result;
       },
     });
     const source = new AbortController();
     const pending = f.workerHub.dispatchModuleWork("run", work, source.signal);
     const rejected = expect(pending).rejects.toThrow("cancelled");
-    await waitFor(() => !!signal);
+    await signalEntered.promise;
+    expect(signal).toBeDefined();
     let stopped = false;
     const stop = f.workerHub.stop().then(() => {
+      expect(exited).toHaveBeenCalledOnce();
       stopped = true;
     });
     try {
@@ -542,7 +565,7 @@ describe("Host module worker commands", () => {
 
 it("preserves a registered context key on immediate pause resume", async () => {
   const end = gate();
-  const inputs: RoutineInput[] = [];
+  const inputs = new CallLog<RoutineInput>();
   const f = await fixture({
     ...inert,
     run: async (input) => {
@@ -592,7 +615,7 @@ it("preserves a registered context key on immediate pause resume", async () => {
         metadata: { principal: "owner" },
       }),
     );
-    await waitFor(() => inputs.length === 1);
+    await inputs.reached(1);
     expect(inputs[0]!.routine.contextKey).toBe(key);
     end.resolve();
     await resumed;
@@ -655,7 +678,7 @@ it("shares a trigger role batch key and captures the multi-root workspace before
 
 it("detaches queued work and rejects invalid output without publishing command payloads", async () => {
   const release = gate();
-  const inputs: CommandInput[] = [];
+  const inputs = new CallLog<CommandInput>();
   const f = await isolated({
     ...inert,
     command: async (input) => {
@@ -672,7 +695,7 @@ it("detaches queued work and rejects invalid output without publishing command p
       work,
       new AbortController().signal,
     );
-    await waitFor(() => inputs.length === 1);
+    await inputs.reached(1);
     const args = ["private-command-sentinel"];
     const queued = f.workerHub.dispatchModuleWork(
       "run",
@@ -794,7 +817,9 @@ it("routes module commands to the ordinary worker while a distinct fast-trigger 
   const host = await createTestArcHost({ store: new InMemoryArcHostStore() });
   const commandGate = gate(),
     semanticGate = gate();
+  const commandInputEntered = gate();
   let commandInput: CommandInput | undefined;
+  const routineInputEntered = gate();
   let routineInput: RoutineInput | undefined;
   let pending: Promise<CommandResult> | undefined;
   const { workerHub } = makeWorkerHub({
@@ -808,6 +833,7 @@ it("routes module commands to the ordinary worker while a distinct fast-trigger 
           ...inert,
           command: async (input) => {
             commandInput = input;
+            commandInputEntered.resolve();
             await commandGate.promise;
             return result;
           },
@@ -819,6 +845,7 @@ it("routes module commands to the ordinary worker while a distinct fast-trigger 
           ...inert,
           run: async (input) => {
             routineInput = input;
+            routineInputEntered.resolve();
             await semanticGate.promise;
             return { cancellation: "superseded" };
           },
@@ -855,7 +882,11 @@ it("routes module commands to the ordinary worker while a distinct fast-trigger 
     }),
   );
   try {
-    await waitFor(() => !!commandInput && !!routineInput);
+    await Promise.all([
+      commandInputEntered.promise,
+      routineInputEntered.promise,
+    ]);
+    expect(commandInput && routineInput).toBeDefined();
     expect(commandInput!.contextKey).toBe(routineInput!.routine.contextKey);
     commandGate.resolve();
     await pending;
@@ -867,3 +898,161 @@ it("routes module commands to the ordinary worker while a distinct fast-trigger 
     await host.stop();
   }
 });
+
+it("defers each instruction's host calls until its own application across restart", async () => {
+  const store = new InMemoryArcHostStore();
+  const submitted: string[] = [];
+  const open = async () => {
+    const host = await createTestArcHost({ store });
+    await host.registerHostModule("gate", {
+      declaration: timeDeclaration,
+      submit: async (calls) =>
+        calls.map(({ call, worker }) => {
+          submitted.push(worker.role);
+          return { hostCallId: call.hostCallId };
+        }),
+    });
+    return host;
+  };
+  const first = await open();
+  const start = async () => {
+    await first.registerArc(
+      "checks",
+      parse(`"arc"; import Gate from "host:gate";
+        function Main() {
+          this.trigger = () => true;
+          batch(
+            $instruct("Write", { hostParams: { workerRole: "writer" }, deflectWhen: () => Gate.nowMillis() > 0 }),
+            $instructLoop("Review", { hostParams: { workerRole: "reviewer" }, resolveWhen: () => Gate.nowMillis() > 0 }),
+          );
+        }`),
+    );
+    const [step] = await first.begin({
+      principal: "owner",
+      message: userMessage("start"),
+    });
+    if (step?.kind !== "action") throw Error();
+    expect(submitted).toEqual([]);
+    return step.arcRunId;
+  };
+  const arcRunId = await start().finally(() => first.stop());
+  const host = await open();
+  try {
+    const [step] = await host.begin({ arcRunId });
+    if (step?.kind !== "action") throw Error();
+    const [write, review] = step.frontier.briefs.instructions;
+    expect(write?.postcheck?.hostCallIds).toHaveLength(1);
+    expect(review?.postcheck?.hostCallIds).toHaveLength(1);
+    expect(submitted).toEqual([]);
+    const mixed = await host.advanceAction(arcRunId, step.frontier.frontierId, {
+      reports: [],
+      instructionCoverage: { [review!.id]: "applied" },
+    });
+    if (mixed.kind !== "action") throw Error();
+    expect(submitted).toEqual(["reviewer"]);
+    await host.advanceAction(arcRunId, mixed.frontier.frontierId, {
+      reports: [],
+      instructionCoverage: { [write!.id]: "applied" },
+    });
+    expect(submitted).toEqual(["reviewer", "writer"]);
+  } finally {
+    await host.stop();
+  }
+});
+
+it.each([false, true])(
+  "drains a batch module resolution after worker dispatch with unavailable=%s",
+  async (unavailable) => {
+    const postcheck = gate();
+    const starts = new CallLog<string>();
+    const checking = gate();
+    const postcheckReturned = vi.fn();
+    let attempts = 0;
+    const f = await fixture({
+      ...inert,
+      run: async ({ routine }) => {
+        const task = routine.task;
+        if (task.kind === "instruction") {
+          starts.push(task.texts.join("+"));
+          return { outcome: "completed" };
+        }
+        attempts++;
+        checking.resolve();
+        await postcheck.promise;
+        postcheckReturned();
+        if (unavailable && attempts === 1)
+          return {
+            error: "unavailable",
+            code: "busy",
+            message: "retry later",
+          };
+        return {
+          outcome: "completed",
+          semantic: {
+            judgments: Object.fromEntries(
+              task.requests.map((r) => [r.briefId, true]),
+            ),
+          },
+        };
+      },
+    });
+    let deliver!: () => void;
+    await f.host.registerHostModule("gate", {
+      declaration: timeDeclaration,
+      submit: async (calls, options) => {
+        deliver = () =>
+          f.workerHub.enqueueModuleEffect(
+            options.arcRunId,
+            {
+              hostCallId: calls[0]!.call.hostCallId,
+              hostCallOutcome: { kind: "resolution", value: 1 },
+            },
+            options.signal,
+          );
+        return calls.map(({ call }) => ({ hostCallId: call.hostCallId }));
+      },
+    });
+    await f.host.registerArc(
+      "batch",
+      parse(`"arc";import Gate from "host:gate";function Main(){this.trigger=()=>true;
+ batch($instructLoop("Check",{hostParams:{workerRole:"researcher"},resolveWhen:()=>Gate.nowMillis()>0}),$instructLoop("Write",{hostParams:{workerRole:"writer"},resolveWhen:"Done?"}));$instruct("Publish");}`),
+    );
+    const advance = vi.spyOn(f.host, "advanceAction");
+    try {
+      await collectAsync(
+        f.workerHub.submitInbound({
+          content: "go",
+          metadata: { principal: "owner" },
+        }),
+      );
+      await checking.promise;
+      expect(attempts).toBe(1);
+      deliver();
+      await untilOwnership(
+        () => probeRetention(f.workerHub).transient.runDrains,
+        0,
+        "module delivery processed",
+      );
+      expect(advance).toHaveBeenCalledTimes(1);
+      postcheck.resolve();
+      await starts.until(() => starts.includes("Publish"), "starts");
+      expect(
+        advance.mock.calls
+          .slice(0, 3)
+          .map(([, , input]) => ("hostCallId" in input ? "module" : "workers")),
+      ).toEqual(
+        unavailable
+          ? ["workers", "module", "workers"]
+          : ["workers", "workers", "module"],
+      );
+      expect(postcheckReturned.mock.invocationCallOrder[0]).toBeLessThan(
+        advance.mock.invocationCallOrder[1]!,
+      );
+      expect(starts.filter((s) => s === "Check")).toHaveLength(1);
+    } finally {
+      postcheck.resolve();
+      await f.workerHub.stop();
+      await f.host.stop();
+    }
+  },
+);

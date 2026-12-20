@@ -86,6 +86,8 @@ import type {
 import {
   assertHostModuleState,
   assertModuleEffect,
+  isAbandonedCall,
+  isSettledCall,
 } from "../types/host-module.js";
 import type {
   ActivationPolicy,
@@ -124,7 +126,6 @@ import type { RoutineContext, RoutineReport } from "../types/routine.js";
 import type {
   ContextIsolation,
   InstructionIssue,
-  InstructionTask,
   SemanticRequest,
   SemanticTask,
   TaskDisposition,
@@ -148,6 +149,7 @@ import {
   nodeInfo,
   type NodeInfo,
 } from "./document-runtime.js";
+import { eligibleWork } from "./eligible-work.js";
 import { HandshakeStore } from "./handshake.js";
 import { audienceDeclaration } from "./host-module-declarations.js";
 import {
@@ -1506,6 +1508,15 @@ export class ArcHostService {
       : preparation;
   }
 
+  /** Check an effect before the hub supersedes workers. Advancement rechecks under the action lock. */
+  actionEffectDecision(
+    arcRunId: ArcRunId,
+    effect: HostModuleEffect,
+  ): "admit" | "defer" | "discard" {
+    const live = this.#liveAction(arcRunId);
+    return live ? decideActionEffect(live, effect).kind : "defer";
+  }
+
   /** Validate a module's issued route and return its pinned execution environment. */
   getModuleWorkContext(
     arcRunId: ArcRunId,
@@ -1529,9 +1540,9 @@ export class ArcHostService {
     arcRunId: ArcRunId,
     execution: ModuleExecution,
     state: ArcRunRuntimeState,
+    runtime: Runtime,
   ): Promise<(call: HostCall) => Promise<ModuleWorkContext>> {
     const environment = await this.#actionWorkspaceContext(state);
-    const runtime = await this.#runtimeForSnapshot(state.snapshotId);
     this.#assertModuleExecution(arcRunId, execution);
     return async (call) => {
       const role = roleFromHostParams(call.hostParams);
@@ -3376,63 +3387,11 @@ export class ArcHostService {
     let effect: HostModuleEffect | undefined;
     if ("hostCallId" in input) {
       assertModuleEffect(input);
-      const record = state.hostModules.calls.find(
-        (item) => item.call.hostCallId === input.hostCallId,
-      );
-      if (!record) throw new Error("Unknown host call occurrence.");
-      const outcome = input.hostCallOutcome;
-      const pending = brief.hostCalls.find(
-        (call) => call.id === record.runtimeCallId,
-      );
-      if (!(await this.#canAdvance(arcRunId))) return execution.frontier!;
-      if (outcome.kind === "interruption") {
-        if (
-          !brief.allowedMoves.includes("interrupt") ||
-          record.effects.some(
-            (item) =>
-              item.hostCallOutcome.kind === "interruption" &&
-              structurallyEqual(item.hostCallOutcome, outcome),
-          )
-        )
-          return execution.frontier!;
-        report = { move: "interrupt", interruption: outcome.interruption };
-      } else if (outcome.kind === "failure") {
-        if (
-          !brief.allowedMoves.includes("poison") ||
-          record.effects.some(
-            (item) => item.hostCallOutcome.kind === "failure",
-          ) ||
-          (!pending &&
-            !record.effects.some(
-              (item) => item.hostCallOutcome.kind === "resolution",
-            ))
-        )
-          return execution.frontier!;
-        report = {
-          move: "poison",
-          poisonReason: {
-            reasonCode: "host-call-failed",
-            reason: `Host call ${[record.call.module, ...record.call.target, record.call.operation].join(".")} failed: ${outcome.reason}`,
-          },
-        };
-      } else {
-        if (
-          !pending ||
-          record.effects.some(
-            (item) =>
-              item.hostCallOutcome.kind === "resolution" ||
-              item.hostCallOutcome.kind === "failure",
-          )
-        )
-          return execution.frontier!;
-        report = {
-          move: "proceed",
-          hostCalls: {
-            [pending.id]: { status: "resolved", value: outcome.value },
-          },
-        };
-      }
-      effect = { hostCallId: input.hostCallId, hostCallOutcome: outcome };
+      const decision = decideActionEffect(live, input);
+      if (decision.kind !== "admit" || !(await this.#canAdvance(arcRunId)))
+        return execution.frontier!;
+      report = decision.report;
+      effect = input;
     } else {
       const built = this.#buildReport(
         brief,
@@ -4570,6 +4529,12 @@ export class ArcHostService {
       return snapshot;
     };
     const transitions: RunTransition[] = [];
+    const plan = (action: ActionBrief) =>
+      this.#actionWork(runtime, arcRunId, state, action, snapshot, transitions);
+    const handback = (terminal: TerminalBrief) => ({
+      ...this.#frontierFromHandback(arcRunId, state, terminal, transitions),
+      instructionIssues,
+    });
     let steps = 0;
     let transitionCount = 0;
     while (steps < MAX_SETTLE_STEPS) {
@@ -4580,16 +4545,7 @@ export class ArcHostService {
 
       if (!brief.canProgress) {
         await publishState(state);
-        return {
-          frontier: this.#frontierFromHandback(
-            arcRunId,
-            state,
-            brief,
-            transitions,
-          ),
-          brief,
-          state,
-        };
+        return { frontier: handback(brief), brief, state };
       }
       state = {
         ...state,
@@ -4600,17 +4556,7 @@ export class ArcHostService {
       if (!(await this.#canAdvance(arcRunId))) {
         if (execution?.phase.kind === "live")
           execution.phase.settlement = "pending";
-        return {
-          frontier: await this.#frontierFromBrief(
-            arcRunId,
-            state,
-            brief,
-            snapshot,
-            transitions,
-          ),
-          brief,
-          state,
-        };
+        return { frontier: plan(brief).frontier, brief, state };
       }
 
       // Transition briefs are exclusive (runtime-asserted empty frontier), so
@@ -4663,15 +4609,31 @@ export class ArcHostService {
             );
         continue;
       }
+      const { frontier, hostCalls } = plan(brief);
+      const issue = frontier.instructionIssues[0];
+      if (issue && brief.allowedMoves.includes("poison")) {
+        instructionIssues.push(...frontier.instructionIssues);
+        brief = await recorder.progress(
+          brief,
+          {
+            move: "poison",
+            poisonReason: { reasonCode: issue.code, reason: issue.message },
+          },
+          await refresh(),
+          "host-poison",
+        );
+        continue;
+      }
       const moduleExecution = this.#moduleExecutions.get(arcRunId)!;
       const prepareWork = await this.#prepareActionModuleWork(
         arcRunId,
         moduleExecution,
         state,
+        runtime,
       );
       const failure = await moduleExecution.submit(
         state.hostModules,
-        brief.hostCalls,
+        hostCalls,
         { arcRunId, arcRef: state.arcRef },
         brief.traversals,
         async (publications = []) => {
@@ -4717,105 +4679,24 @@ export class ArcHostService {
         );
         continue;
       }
-      if (brief.hostCalls.length > 0) {
-        return {
-          frontier: await this.#frontierFromBrief(
-            arcRunId,
-            state,
-            brief,
-            snapshot,
-            transitions,
-          ),
-          brief,
-          state,
-        };
-      }
-
-      if (!hasReturnableFrontier(brief)) {
-        // A brief with nothing dispatchable and no legal proceed rests here;
-        // auto-proceeding would be an illegal move and spin on re-briefs.
-        if (!brief.allowedMoves.includes("proceed")) {
-          return {
-            frontier: await this.#frontierFromBrief(
-              arcRunId,
-              state,
-              brief,
-              snapshot,
-              transitions,
-            ),
-            brief,
-            state,
-          };
-        }
-        brief = await recorder.progress(
-          brief,
-          { move: "proceed" },
-          await refresh(),
-          "host-proceed",
-        );
-        continue;
-      }
-
-      const frontier = await this.#frontierFromBrief(
-        arcRunId,
-        state,
-        brief,
-        snapshot,
-        transitions,
-      );
       if (
-        frontier.instructionIssues.length === 0 ||
-        !brief.allowedMoves.includes("poison")
-      ) {
-        return { frontier: frontier, brief, state };
-      }
-      instructionIssues.push(...frontier.instructionIssues);
-      const issue = frontier.instructionIssues[0]!;
+        hostCalls.length ||
+        frontier.status === "ready" ||
+        !brief.allowedMoves.includes("proceed")
+      )
+        return { frontier, brief, state };
+
       brief = await recorder.progress(
         brief,
-        {
-          move: "poison",
-          poisonReason: { reasonCode: issue.code, reason: issue.message },
-        },
+        { move: "proceed" },
         await refresh(),
-        "host-poison",
+        "host-proceed",
       );
-      state = {
-        ...state,
-        traversals: brief.traversals,
-      };
-      if (brief.canProgress) {
-        state = {
-          ...state,
-          artifactPaths: unionArtifactPaths(state.artifactPaths, brief),
-        };
-      }
-      await publishState(state);
-      return {
-        frontier: {
-          ...(await this.#frontierFromOutput(
-            arcRunId,
-            state,
-            brief,
-            snapshot,
-            transitions,
-          )),
-          instructionIssues,
-        },
-        brief,
-        state,
-      };
     }
     state = { ...state, traversals: brief.traversals };
     await publishState(state);
     return {
-      frontier: await this.#frontierFromOutput(
-        arcRunId,
-        state,
-        brief,
-        snapshot,
-        transitions,
-      ),
+      frontier: brief.canProgress ? plan(brief).frontier : handback(brief),
       brief,
       state,
     };
@@ -4859,18 +4740,6 @@ export class ArcHostService {
       : { kind: "ended" };
   }
 
-  async #frontierFromOutput(
-    arcRunId: ArcRunId,
-    state: ArcRunRuntimeState,
-    brief: ActionBrief | TerminalBrief,
-    snapshot: DialogSnapshot,
-    transitions: readonly RunTransition[] = [],
-  ): Promise<RunFrontier> {
-    return brief.canProgress
-      ? this.#frontierFromBrief(arcRunId, state, brief, snapshot, transitions)
-      : this.#frontierFromHandback(arcRunId, state, brief, transitions);
-  }
-
   #frontierFromHandback(
     arcRunId: ArcRunId,
     state: ArcRunRuntimeState,
@@ -4908,51 +4777,63 @@ export class ArcHostService {
     };
   }
 
-  async #frontierFromBrief(
+  /** Plan worker and module dispatch together, keeping the original brief for reports. */
+  #actionWork(
+    runtime: Runtime,
     arcRunId: ArcRunId,
     state: ArcRunRuntimeState,
     brief: ActionBrief,
     snapshot: DialogSnapshot,
-    transitions: readonly RunTransition[] = [],
-  ): Promise<RunFrontier> {
-    const runtime = await this.#runtimeForSnapshot(state.snapshotId);
+    transitions: readonly RunTransition[],
+  ): { frontier: RunFrontier; hostCalls: ActionBrief["hostCalls"] } {
+    const work = eligibleWork(brief);
     const allowedDispositions = allowedDispositionsFromMoves(
       brief.allowedMoves,
     );
-    const { instruction, instructionIssues, postcheckingInstructions } =
-      this.#agentInstructionFromActionBrief(
+    const instructionIssues: InstructionIssue[] = [];
+    const applications = new Map<string, ParsedInstructionItem[]>();
+    const postchecks = new Map<InstructionBrief, ParsedInstructionItem>();
+    for (const item of brief.instructions) {
+      const result = readWorkerInstruction(item);
+      if (!result.ok) {
+        instructionIssues.push(...result.issues);
+        continue;
+      }
+      const { instruction } = result;
+      const parsed = { brief: item, instruction };
+      if (item.phase === "postcheck") {
+        postchecks.set(item, parsed);
+        continue;
+      }
+      // One delegation grants one ordered tool list in one worker context.
+      const key = JSON.stringify([
+        item.sourceRef,
+        instruction.role,
+        instruction.tools,
+      ]);
+      const group = applications.get(key);
+      if (group) group.push(parsed);
+      else applications.set(key, [parsed]);
+    }
+    const instructionTask = (items: ParsedInstructionItem[]) =>
+      buildInstructionTaskFromBriefs({
+        items,
+        traversals: brief.traversals,
+        active: brief.active,
         arcRunId,
-        state,
-        runtime,
-        brief,
-        snapshot,
+        dialog: snapshot.forRole(items[0]!.instruction.role),
+        contextIsolation: this.#effectiveContextIsolation(
+          state,
+          runtime,
+          instructionTaskSourceRef(items),
+        ),
         allowedDispositions,
-      );
-    // Arcade waits for instruction application before dispatching these checks,
-    // so they use the updated dialog, including any awaited reply.
-    // This is Arcade's scheduling policy; Arc also accepts check evidence before
-    // or alongside application. This policy ensures that $instructLoop would not
-    // prematurely start a new lap to deliver the same instruction while the
-    // previous one is still being applied.
-    const deferredPostcheckIds = new Set(
-      brief.instructions
-        .filter((item) => item.phase === "apply")
-        .flatMap((item) => [
-          ...(item.postcheck?.judgmentIds ?? []),
-          ...(item.postcheck?.observationIds ?? []),
-        ]),
-    );
-    const requests = semanticRequestsFromBrief({
-      judgments: brief.judgments.filter(
-        (item) => !deferredPostcheckIds.has(item.id),
-      ),
-      observations: brief.observations.filter(
-        (item) => !deferredPostcheckIds.has(item.id),
-      ),
-    });
+      });
+
     const byRole = new Map<string, SemanticTaskGroup[]>();
-    for (const request of requests) {
-      const activeInstruction = postcheckingInstructions.get(request.briefId);
+    for (const request of semanticRequestsFromBrief(work)) {
+      const owner = work.owners.get(request.briefId);
+      const activeInstruction = owner && postchecks.get(owner);
       const groups = byRole.get(request.role) ?? [];
       const current = groups.find(
         (group) => group.activeInstruction === activeInstruction,
@@ -4976,15 +4857,15 @@ export class ArcHostService {
           group.requests.map((request) => request.briefId),
         );
         const sourceRef = semanticTaskSourceRef({
-          ...group,
+          requests: group.requests,
           stage: "action",
           batchId,
         });
         return {
           role: group.role,
           requests: group.requests,
-          ...(group.activeInstruction?.role === group.role
-            ? { activeInstruction: group.activeInstruction }
+          ...(group.activeInstruction?.instruction.role === group.role
+            ? { activeInstruction: instructionTask([group.activeInstruction]) }
             : {}),
           kind: "semantic",
           stage: "action",
@@ -5000,8 +4881,11 @@ export class ArcHostService {
         };
       });
     const status = statusFromBrief(state.arcRef, brief);
-    const tasks = instruction ? [...semanticTasks, instruction] : semanticTasks;
-    return {
+    const tasks = [
+      ...semanticTasks,
+      ...Array.from(applications.values(), instructionTask),
+    ];
+    const frontier: RunFrontier = {
       status,
       frontierId: this.#frontierId(brief, arcRunId),
       arcRunId,
@@ -5034,6 +4918,7 @@ export class ArcHostService {
       ),
       transitions: [...transitions],
     };
+    return { frontier, hostCalls: work.hostCalls };
   }
 
   async #frontierFromTriggerBrief(
@@ -5096,66 +4981,6 @@ export class ArcHostService {
       state.contextIsolation,
       readNodeContextIsolation(node.hostParams),
     );
-  }
-
-  #agentInstructionFromActionBrief(
-    arcRunId: ArcRunId,
-    state: ArcRunRuntimeState,
-    runtime: Runtime,
-    actionBrief: ActionBrief,
-    snapshot: DialogSnapshot,
-    allowedDispositions: readonly TaskDisposition[],
-  ): {
-    instruction?: InstructionTask;
-    postcheckingInstructions: Map<BriefId, InstructionTask>;
-    instructionIssues: InstructionIssue[];
-  } {
-    const parsedItems: ParsedInstructionItem[] = [];
-    const instructionIssues: InstructionIssue[] = [];
-    for (const item of actionBrief.instructions) {
-      const result = readWorkerInstruction(item);
-      if (!result.ok) {
-        instructionIssues.push(...result.issues);
-        continue;
-      }
-      parsedItems.push({ brief: item, instruction: result.instruction });
-    }
-    // Only `apply` instructions are dispatched as work. A `postcheck`
-    // instruction is still pending, but the brief is focused on resolving its
-    // follow-up checks, so re-presenting it would re-run the instruction once
-    // per check cycle. It reaches the worker as context on the semantic task
-    // instead, via `postcheckingInstructions`.
-    const dispatchItems = parsedItems.filter(
-      (item) => item.brief.phase === "apply",
-    );
-    let instruction: InstructionTask | undefined;
-    if (dispatchItems.length > 0) {
-      const sourceRef = instructionTaskSourceRef(dispatchItems);
-      instruction = buildInstructionTaskFromBriefs({
-        items: dispatchItems,
-        traversals: actionBrief.traversals,
-        active: actionBrief.active,
-        arcRunId,
-        dialog: snapshot.forRole(dispatchItems[0]!.instruction.role),
-        contextIsolation: this.#effectiveContextIsolation(
-          state,
-          runtime,
-          sourceRef,
-        ),
-        allowedDispositions,
-      });
-    }
-    const postcheckingInstructions = buildPostcheckingInstructions({
-      items: parsedItems,
-      traversals: actionBrief.traversals,
-      active: actionBrief.active,
-      arcRunId,
-      snapshot,
-      contextIsolationForSourceRef: (sourceRef) =>
-        this.#effectiveContextIsolation(state, runtime, sourceRef),
-      allowedDispositions,
-    });
-    return { instruction, postcheckingInstructions, instructionIssues };
   }
 
   /**
@@ -5781,6 +5606,61 @@ function idleFrontier(arcRunId: ArcRunId): RunFrontier {
   };
 }
 
+/** Classify against the current brief and the original module invocation. */
+function decideActionEffect(
+  { state, brief }: LiveAction,
+  { hostCallId, hostCallOutcome: outcome }: HostModuleEffect,
+): { kind: "defer" | "discard" } | { kind: "admit"; report: ActionReport } {
+  const record = state.hostModules.calls.find(
+    (item) => item.call.hostCallId === hostCallId,
+  );
+  if (!record) throw new Error("Unknown host call occurrence.");
+  if (isAbandonedCall(record)) return { kind: "discard" };
+
+  // A resolved registration can still deliver a distinct timer interruption or failure.
+  const id = record.runtimeCallId;
+  let report: ActionReport;
+  switch (outcome.kind) {
+    case "resolution":
+      if (id === undefined || isSettledCall(record)) return { kind: "discard" };
+      report = {
+        move: "proceed",
+        hostCalls: { [id]: { status: "resolved", value: outcome.value } },
+      };
+      break;
+    case "interruption":
+      if (
+        record.effects.some((item) =>
+          structurallyEqual(item.hostCallOutcome, outcome),
+        )
+      )
+        return { kind: "discard" };
+      report = { move: "interrupt", interruption: outcome.interruption };
+      break;
+    case "failure": {
+      if (
+        record.effects.some((item) => item.hostCallOutcome.kind === "failure")
+      )
+        return { kind: "discard" };
+      const { module, target, operation } = record.call;
+      report = {
+        move: "poison",
+        poisonReason: {
+          reasonCode: "host-call-failed",
+          reason: `Host call ${[module, ...target, operation].join(".")} failed: ${outcome.reason}`,
+        },
+      };
+      break;
+    }
+  }
+  if (
+    (id !== undefined && !brief.hostCalls.some((call) => call.id === id)) ||
+    !brief.allowedMoves.includes(report.move)
+  )
+    return { kind: "defer" };
+  return { kind: "admit", report };
+}
+
 type FailedRoutineReport = Extract<RoutineReport, { error: "failed" }>;
 
 type ParsedInstructionItem = {
@@ -5795,40 +5675,6 @@ function allowedDispositionsFromMoves(
   return (
     ["deflect", "interrupt"] as const satisfies readonly TaskDisposition[]
   ).filter((disposition) => moves.includes(disposition));
-}
-
-function buildPostcheckingInstructions(args: {
-  items: readonly ParsedInstructionItem[];
-  traversals: ArcTraversalSet;
-  active: NodeRef;
-  arcRunId: ArcRunId;
-  snapshot: DialogSnapshot;
-  contextIsolationForSourceRef: (sourceRef: NodeRef) => ContextIsolation;
-  allowedDispositions: readonly TaskDisposition[];
-}): Map<BriefId, InstructionTask> {
-  const postcheckingInstructions = new Map<BriefId, InstructionTask>();
-  for (const item of args.items) {
-    const postcheck = item.brief.postcheck;
-    if (!postcheck) continue;
-    const sourceRef = instructionTaskSourceRef([item]);
-    const instruction = buildInstructionTaskFromBriefs({
-      items: [item],
-      traversals: args.traversals,
-      active: args.active,
-      arcRunId: args.arcRunId,
-      dialog: args.snapshot.forRole(item.instruction.role),
-      contextIsolation: args.contextIsolationForSourceRef(sourceRef),
-      allowedDispositions: args.allowedDispositions,
-    });
-    for (const briefId of [
-      ...postcheck.judgmentIds,
-      ...postcheck.observationIds,
-      ...postcheck.hostCallIds,
-    ]) {
-      postcheckingInstructions.set(briefId, instruction);
-    }
-  }
-  return postcheckingInstructions;
 }
 
 /** Build semantic request payloads and tool schemas in brief order. */
@@ -5928,7 +5774,7 @@ function semanticRequestsFromBrief(brief: {
 
 type SemanticTaskGroup = {
   role: string;
-  activeInstruction?: InstructionTask;
+  activeInstruction?: ParsedInstructionItem;
   requests: SemanticRequest[];
 };
 
@@ -6220,6 +6066,9 @@ function visitWorkerParams(
         case "if":
           walk(node, statement.consequent);
           walk(node, statement.alternate);
+          break;
+        case "batch":
+          walk(node, statement.members);
           break;
         case "invoke":
         case "map":

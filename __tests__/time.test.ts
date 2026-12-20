@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
 import type { RoutineInput } from "../src/index.js";
 import {
   formatMillis,
@@ -31,17 +32,21 @@ import {
   expectSoleHandshake,
 } from "./arc-host-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
-import { collectAsync, makeWorkerHub, waitFor } from "./helpers.js";
+import { collectAsync, makeWorkerHub, observeHubProgress } from "./helpers.js";
 import { replayStores } from "./replay-helpers.js";
+import { CallLog, recorder, untilOwnership } from "./signals.js";
 import {
   beforeNextHistoryRead,
   createTestArcHost,
   executionControlFor,
   moduleHubFor,
+  observeRuns,
   takeModuleEffects,
+  uponPublication,
   userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
+import { observeCommits } from "./worker-hub-helpers.js";
 
 const ms = (s: string) => Date.parse(s);
 const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
@@ -254,6 +259,7 @@ describe("host:time module submission", () => {
       const failed = await env.submit(
         [
           { call: timeCall("sleep", "sleep", [100], 1100) },
+          { call: timeCall("sleep", "forever", []) },
           { call: timeCall("addTimeout", "timeout", [100, "timeout"], 1100) },
           { call: timeCall("removeTimeout", "remove", ["timeout"]) },
         ].map(({ call }) => ({
@@ -402,6 +408,22 @@ describe("host:time module submission", () => {
         acknowledgments.every((ack) => ack.publishedData === undefined),
       ).toBe(true);
       expect(env.effects).toEqual([]);
+      expect(env.clock.pendingCount).toBe(0);
+    } finally {
+      env.controller.abort();
+    }
+  });
+
+  it("time.module resolves only the zero-duration sleep when batched with an indefinite sleep", async () => {
+    const env = timeModuleFixture();
+    try {
+      const [forever, zero] = await env.submit([
+        { call: timeCall("sleep", "forever", []) },
+        { call: timeCall("sleep", "zero", [0]) },
+      ]);
+      expect(forever?.publishedData).toBeNull();
+      expect(zero?.publishedData).toEqual({ deadlineMillis: 1000 });
+      expect(env.effects).toEqual([resolution("zero")]);
       expect(env.clock.pendingCount).toBe(0);
     } finally {
       env.controller.abort();
@@ -580,6 +602,9 @@ describe("host:time module submission", () => {
     const env = timeModuleFixture();
     try {
       await expect(
+        env.submit([{ call: timeCall("sleep", "forever", [], 1100) }]),
+      ).rejects.toThrow("Indefinite sleep cannot have a deadline");
+      await expect(
         env.submit([
           {
             call: {
@@ -607,13 +632,15 @@ describe("host:time module submission", () => {
         },
       ]);
       env.effects.length = 0;
-      for (const operation of ["sleep", "addTimeout", "removeTimeout"])
+      for (const call of [
+        timeCall("sleep", "timer", []),
+        timeCall("sleep", "timer", [10]),
+        timeCall("addTimeout", "timer", [10]),
+        timeCall("removeTimeout", "timer", ["id"]),
+      ])
         await expect(
           env.submit(
-            [
-              { call: timeCall("nowMillis", "clock", []) },
-              { call: timeCall(operation, "timer", [10]) },
-            ],
+            [{ call: timeCall("nowMillis", "clock", []) }, { call }],
             false,
           ),
         ).rejects.toThrow("action-stage");
@@ -629,10 +656,11 @@ describe("host:time module submission", () => {
     { operation: "startOf", args: [0, "invalid"] },
     { operation: "format", args: [0, "invalid"] },
     { operation: "addTimeout", args: [10, 42] },
+    { operation: "addTimeout", args: [] },
     { operation: "removeTimeout", args: [42] },
     { operation: "unknown", args: [] },
   ])(
-    "time.module rejects invalid $operation input before publishing its batch",
+    "time.module rejects invalid $operation input $args before publishing its batch",
     async ({ operation, args }) => {
       const env = timeModuleFixture();
       try {
@@ -1337,28 +1365,66 @@ describe("host:time caller-driven advancement", () => {
     },
   );
 
-  it.each(["memory", "json"] as const)(
-    "time.reconstruction restores an unfinished sleep from %s storage without resetting its deadline",
-    async (kind) => {
+  it("time.host allows a timeout to interrupt an indefinite sleep", async () => {
+    const env = await hostFixture(
+      'Time.$addTimeout(100, "deadline"); Time.$sleep(); $instruct("unreachable");',
+    );
+    try {
+      const driver = await beginActivatedDriver(env.host, dialog);
+      expect(driver.frontier).toMatchObject({ status: "blocked", tasks: [] });
+      env.clock.advanceTo(1100);
+      env.clock.fireDue();
+      const next = (await driver.deliverEffects()).driver;
+      expect(next.frontier.traversals[0]?.state).toBe("interrupted");
+      const state = await env.store.getState(arcRunKey(driver.arcRunId));
+      expect(state?.hostModules.calls[1]).toMatchObject({
+        call: { operation: "sleep", arguments: [] },
+        acknowledged: true,
+        effects: [],
+      });
+    } finally {
+      await env.host.stop();
+    }
+  });
+
+  it.each([
+    { kind: "memory", duration: "200" },
+    { kind: "json", duration: "200" },
+    { kind: "memory", duration: "" },
+    { kind: "json", duration: "" },
+  ])(
+    "time.reconstruction restores Time.$sleep($duration) from $kind storage",
+    async ({ kind, duration }) => {
       const dir = await mkdtemp(join(tmpdir(), "arcade-time-"));
       const clock = makeControlledTime();
       const store =
         kind === "memory"
           ? new InMemoryArcHostStore()
           : new JsonFileArcHostStore({ dir: join(dir, "host") });
-      const replayStore =
-        kind === "memory"
+      const replayStore = !duration
+        ? undefined
+        : kind === "memory"
           ? new InMemoryReplayStore()
           : new JsonFileReplayStore({ dir: join(dir, "replay") });
       let host = await createTestArcHost({ store, replayStore, ...clock });
       try {
         await host.registerArc(
           "time",
-          parse(source('Time.$sleep(200); $instruct("awake");')),
+          parse(source(`Time.$sleep(${duration}); $instruct("awake");`)),
         );
         const first = await beginActivatedDriver(host, dialog);
         const original = (await store.getState(arcRunKey(first.arcRunId)))!
           .hostModules.calls[0]!;
+        expect(first.frontier).toMatchObject({
+          status: "blocked",
+          tasks: [],
+          canProgress: true,
+        });
+        expect(original.acknowledged).toBe(true);
+        expect(original.call.moduleData).toEqual(
+          duration ? { deadlineMillis: 1200 } : undefined,
+        );
+        expect(clock.pendingCount).toBe(duration ? 1 : 0);
         await host.releaseAction(first.arcRunId, first.frontier.frontierId);
         expect(clock.pendingCount).toBe(0);
         await host.stop();
@@ -1373,13 +1439,20 @@ describe("host:time caller-driven advancement", () => {
         ).toEqual([
           expect.objectContaining({
             hostCallId: original.call.hostCallId,
-            publishedData: { deadlineMillis: 1200 },
+            publishedData: duration ? { deadlineMillis: 1200 } : null,
           }),
         ]);
         expect(
           (await store.getState(arcRunKey(first.arcRunId)))?.hostModules
             .calls[0]?.call,
         ).toEqual(original.call);
+        if (!duration) {
+          expect(clock.pendingCount).toBe(0);
+          clock.advanceTo(8_640_000_000_000_000);
+          clock.fireDue();
+          expect(takeModuleEffects(host)).toEqual([]);
+          return;
+        }
         clock.advanceTo(1200);
         clock.fireDue();
         const awakened = (await resumed.deliverEffects()).driver;
@@ -1404,9 +1477,10 @@ describe("host:time hub delivery", () => {
         'Time.$addTimeout(100, "deadline"); Time.$sleep(200); $instruct("awake");',
         "this.catchInterruption = () => judge(`catch deadline`);",
       );
+      const runWrites = observeRuns(env.store);
       const judgmentGate = deferred();
       const finish = deferred();
-      const inputs: RoutineInput[] = [];
+      const inputs = new CallLog<RoutineInput>();
       const { workerHub, routineStore } = makeWorkerHub({
         arcHost: env.host,
         backends: {
@@ -1437,8 +1511,16 @@ describe("host:time hub delivery", () => {
         },
         workerSlots: { default: "controlled" },
       });
+      const commits = observeCommits(routineStore);
       const advances = vi.spyOn(env.host, "advanceAction");
-      const deliveries = vi.spyOn(workerHub, "enqueueModuleEffect");
+      const delivered = recorder<string>();
+      const enqueue = workerHub.enqueueModuleEffect.bind(workerHub);
+      const deliveries = vi
+        .spyOn(workerHub, "enqueueModuleEffect")
+        .mockImplementation((...args) => {
+          enqueue(...args);
+          delivered.record(args[1].hostCallId);
+        });
       try {
         await collectAsync(
           workerHub.submitInbound({
@@ -1446,12 +1528,14 @@ describe("host:time hub delivery", () => {
             metadata: { principal: "owner" },
           }),
         );
-        await waitFor(async () =>
-          (await collectAsync(env.store.listStates())).some(([, state]) =>
-            state.hostModules.calls.some(
-              (record) => record.call.operation === "sleep",
+        await runWrites.until(
+          async () =>
+            (await collectAsync(env.store.listStates())).some(([, state]) =>
+              state.hostModules.calls.some(
+                (record) => record.call.operation === "sleep",
+              ),
             ),
-          ),
+          "run state",
         );
         const [, state] = (await collectAsync(env.store.listStates()))[0]!;
         const sleepId = state!.hostModules.calls.find(
@@ -1460,7 +1544,7 @@ describe("host:time hub delivery", () => {
         expect(inputs).toEqual([]);
         env.clock.advanceTo(1100);
         env.clock.fireDue();
-        await waitFor(() => inputs.length === 1);
+        await inputs.reached(1);
         const catchRoutine = inputs[0]!;
         const catchFrontier = advances.mock.results.at(-1)!;
         const step = (await catchFrontier.value) as ArcHostStep;
@@ -1469,24 +1553,16 @@ describe("host:time hub delivery", () => {
         const registrationResolution = deliveries.mock.calls.find(
           ([, effect]) => effect.hostCallOutcome.kind === "resolution",
         )!;
+        const interruption = deliveries.mock.calls.find(
+          ([, effect]) => effect.hostCallOutcome.kind === "interruption",
+        )!;
+        // A duplicate control effect must not supersede the running catch.
+        workerHub.enqueueModuleEffect(...interruption);
         workerHub.enqueueModuleEffect(...registrationResolution);
-        await waitFor(() => advances.mock.calls.length > beforeDuplicate);
-        const duplicateStep = (await advances.mock.results.at(-1)!
-          .value) as ArcHostStep;
-        expect(
-          duplicateStep.kind === "action" && duplicateStep.frontier.frontierId,
-        ).toBe(step.frontier.frontierId);
-        expect(inputs).toHaveLength(1);
-        expect(await catchRoutine.effects.checkSignal()).toBeUndefined();
-        const callsBefore = advances.mock.calls.length;
         env.clock.advanceTo(1200);
         env.clock.fireDue();
-        await waitFor(() => advances.mock.calls.length > callsBefore);
-        const deferredStep = (await advances.mock.results.at(-1)!
-          .value) as ArcHostStep;
-        expect(
-          deferredStep.kind === "action" && deferredStep.frontier.frontierId,
-        ).toBe(step.frontier.frontierId);
+        await delivered.after(0, (id) => id === sleepId, "sleep delivery");
+        expect(advances.mock.calls).toHaveLength(beforeDuplicate);
         expect(await catchRoutine.effects.checkSignal()).toBeUndefined();
         expect(inputs).toHaveLength(1);
         expect(
@@ -1497,24 +1573,28 @@ describe("host:time hub delivery", () => {
           ),
         ).toEqual([]);
         judgmentGate.resolve();
-        await waitFor(
+        await commits.until(
           async () =>
             (await routineStore.getRoutine(catchRoutine.routine.id))?.status ===
             "finished",
+          "routine write",
         );
-        await waitFor(async () =>
-          caught
-            ? inputs.length === 2
-            : (await workEventsFor(env.host).list(state!.arcRunId)).some(
-                (event) => event.kind === "control:parked",
-              ),
-        );
+        if (caught) await inputs.reached(2);
+        else
+          await uponPublication(workEventsFor(env.host), async () =>
+            (await workEventsFor(env.host).list(state!.arcRunId)).some(
+              (e) => e.kind === "control:parked",
+            ),
+          );
         expect(
           (await workEventsFor(env.host).list(state!.arcRunId)).filter(
             (event) => event.kind === "control:parked",
           ),
         ).toHaveLength(caught ? 0 : 1);
         const final = (await env.store.getState(arcRunKey(state!.arcRunId)))!;
+        expect(
+          inputs.filter((input) => input.routine.task.kind === "semantic"),
+        ).toHaveLength(1);
         expect(
           final.hostModules.calls.filter((r) => r.call.operation === "sleep"),
         ).toHaveLength(1);
@@ -2301,7 +2381,14 @@ describe("host:time operation failure and execution control", () => {
       arcHost: env.host,
       workers: { "$default-worker": worker },
     });
-    const release = vi.spyOn(env.host, "releaseAction");
+    const releasing = deferred();
+    const releaseAction = env.host.releaseAction.bind(env.host);
+    const release = vi
+      .spyOn(env.host, "releaseAction")
+      .mockImplementation((...args) => {
+        releasing.resolve();
+        return releaseAction(...args);
+      });
     try {
       await collectAsync(
         workerHub.submitInbound({
@@ -2309,7 +2396,7 @@ describe("host:time operation failure and execution control", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => release.mock.calls.length > 0);
+      await releasing.promise;
       await release.mock.results[0]!.value;
       const states = await collectAsync(env.store.listStates());
       expect(states).toHaveLength(1);
@@ -2685,6 +2772,7 @@ describe("host:time recording boundaries", () => {
       const env = await hostFixture(
         'Time.$addTimeout(100, "parked"); $instruct("work");',
       );
+      const runWrites = observeRuns(env.store);
       let calls = 0;
       const { workerHub, routineStore } = makeWorkerHub({
         arcHost: env.host,
@@ -2707,6 +2795,7 @@ describe("host:time recording boundaries", () => {
           },
         },
       });
+      const commits = observeCommits(routineStore);
       try {
         await collectAsync(
           workerHub.submitInbound({
@@ -2715,11 +2804,18 @@ describe("host:time recording boundaries", () => {
           }),
         );
         const [, state] = (await collectAsync(env.store.listStates()))[0]!;
-        await waitFor(
+        await commits.until(
           async () =>
             (await routineStore.getExecutionControl(state.arcRunId))?.status ===
             park,
+          "execution control",
         );
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.continuations,
+          1,
+          "park continuation",
+        );
+
         env.clock.advanceTo(1100);
         env.clock.fireDue();
         expect(
@@ -2729,10 +2825,11 @@ describe("host:time recording boundaries", () => {
         expect(await workerHub.resume(state.arcRunId)).toMatchObject({
           outcome: "resumed",
         });
-        await waitFor(
+        await runWrites.until(
           async () =>
             (await env.store.getState(arcRunKey(state.arcRunId)))?.traversals[0]
               ?.state === "interrupted",
+          "run state",
         );
         expect(calls).toBe(1);
       } finally {
@@ -2746,14 +2843,20 @@ it("time.hub retains an interruption when pause wins during its dialog projectio
   const env = await hostFixture(
     'Time.$addTimeout(100, "race"); $instruct("work");',
   );
+  const runWrites = observeRuns(env.store);
   const finish = deferred();
   let calls = 0;
+  const projected = deferred();
+  const firstCall = deferred();
   let paused = false;
+  const progress = observeHubProgress();
   const { workerHub } = makeWorkerHub({
+    logger: progress.logger,
     arcHost: env.host,
     workers: {
       "$default-worker": async () => {
         calls++;
+        firstCall.resolve();
         await finish.promise;
         return { outcome: "completed" };
       },
@@ -2772,9 +2875,9 @@ it("time.hub retains an interruption when pause wins during its dialog projectio
         await workerHub.requestPause(runId);
         paused = true;
       });
-      return advance(runId, frontierId, {
-        ...input,
-      });
+      const result = await advance(runId, frontierId, input);
+      projected.resolve();
+      return result;
     },
   );
   try {
@@ -2784,28 +2887,41 @@ it("time.hub retains an interruption when pause wins during its dialog projectio
         metadata: { principal: "owner" },
       }),
     );
-    await waitFor(() => calls === 1);
+    await firstCall.promise;
+    expect(calls).toBe(1);
     const [, state] = (await collectAsync(env.store.listStates()))[0]!;
     env.clock.advanceTo(1100);
     env.clock.fireDue();
-    await waitFor(() => paused);
+    await projected.promise;
+    expect(paused).toBe(true);
     finish.resolve();
-    await waitFor(
+    await progress.records.until(
       async () =>
         (await workerHub.getExecutionControlView(state.arcRunId)).status ===
         "paused",
+      "execution control view",
     );
     expect(
       (await env.store.getState(arcRunKey(state.arcRunId)))?.hostModules
         .calls[0]?.effects,
     ).toHaveLength(1);
+    await progress.records.until(
+      () =>
+        progress.records.some(
+          (record) =>
+            record.event === "worker_hub.lap.finished" &&
+            record.arcRunId === state.arcRunId,
+        ),
+      "paused lap",
+    );
     expect(await workerHub.resume(state.arcRunId)).toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(
+    await runWrites.until(
       async () =>
         (await env.store.getState(arcRunKey(state.arcRunId)))?.traversals[0]
           ?.state === "interrupted",
+      "run state",
     );
     expect(calls).toBe(1);
     expect(

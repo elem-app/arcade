@@ -1,3 +1,5 @@
+import { hmd } from "@elem-app/arc/host-utils";
+import { parse } from "@elem-app/arc/parser";
 import {
   mkdir,
   mkdtemp,
@@ -9,10 +11,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { userMessage } from "./work-event-fixtures.js";
-
-import { hmd } from "@elem-app/arc/host-utils";
-import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
 
 import { parseArcadeConfig } from "../src/config.js";
@@ -37,6 +35,7 @@ import {
   JsonFileReplayStore,
   JsonFileWorkerHubStore,
   JsonFileWorkEventStore,
+  probeRetention,
   RoutinePausedError,
   taskId,
   type RoutineState,
@@ -49,13 +48,18 @@ import {
   firstTaskWithArcHost,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { CallLog, recorder, trackCalls, untilOwnership } from "./signals.js";
+import {
+  createTestArcHost,
+  observeRuns,
+  userMessage,
+} from "./work-event-fixtures.js";
 import {
   drainLifecycle,
   lifecycleReader,
+  observeCommits,
   submitActivation,
 } from "./worker-hub-helpers.js";
 
@@ -124,15 +128,17 @@ describe("run removal", () => {
   it("removes a file-backed run with unreadable routine payloads and preserves its sibling bytes", async () => {
     const root = await mkdtemp(join(tmpdir(), "arcade-removal-corrupt-"));
     const opts = options(root, true);
+    const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
     try {
       await arcade.arcHost.registerArc("watch", parse(WATCH_SOURCE));
       const activate = async (owner: string) => {
         const id = await submitActivation(arcade.workerHub, "start", owner);
-        await waitFor(
+        await runWrites.until(
           async () =>
             (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
             "completed",
+          "run state",
         );
         return id;
       };
@@ -192,14 +198,16 @@ describe("run removal", () => {
     await writeFile(sibling, "{malformed sibling registry");
 
     const opts = options(root, true);
+    const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
     try {
       await arcade.arcHost.registerArc("watch", parse(WATCH_SOURCE));
       const id = await submitActivation(arcade.workerHub, "start", ALICE_OWNER);
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
           "completed",
+        "run state",
       );
       const routines = await collectAsync(opts.workerHubStore.listRoutines(id));
       expect(routines).toContainEqual(
@@ -314,7 +322,8 @@ describe("run removal", () => {
       const root = await mkdtemp(join(tmpdir(), "arcade-removal-"));
       const finish = deferred();
       const allowWrite = deferred();
-      const disposed = vi.fn();
+      const disposal = recorder<string>();
+      const disposed = vi.fn((id: string) => disposal.record(id));
       const inputs = new Map<string, RoutineInput>();
       let workerHost!: WorkerHost;
       const opts = options(root, storage === "file", {
@@ -344,18 +353,26 @@ describe("run removal", () => {
           };
         },
       });
+      const runWrites = observeRuns(opts.arcHostStore);
       const arcade = await startArcade(opts);
       const { workerHub: hub, arcHost } = arcade;
       const situation = { role: "*", audience: "*", cause: "*" };
+      const questions = recorder<string>();
+      const commits = observeCommits(opts.workerHubStore);
+      hub.registerOutboundHandler(situation, (message) => {
+        questions.record(message.arcRunId);
+      });
       try {
         await arcHost.registerArc("watch", parse(WATCH_SOURCE));
         const id = await submitActivation(hub, "start", ALICE_OWNER);
         const sibling = await submitActivation(hub, "sibling", BOB_OWNER);
-        await waitFor(
-          () =>
-            hub.listAsks(id, situation).length > 0 &&
-            hub.listAsks(sibling, situation).length > 0,
+        await Promise.all(
+          [id, sibling].map((run) =>
+            questions.after(0, (x) => x === run, "worker question"),
+          ),
         );
+        for (const run of [id, sibling])
+          expect(hub.listAsks(run, situation).length).toBeGreaterThan(0);
         const askId = hub.listAsks(id, situation)[0]!.metadata!.askId;
         const input = inputs.get(id)!;
         const path = join(input.context.workspacePath, "result.txt");
@@ -395,10 +412,13 @@ describe("run removal", () => {
           ),
         ).toMatchObject([{ kind: "continued" }]);
         finish.resolve();
-        await waitFor(
-          async () =>
-            (await hub.getExecutionControlView(id)).status === "paused",
+        await commits.after(
+          0,
+          (e) =>
+            e.arcRunId === id && e.kind === "control" && e.status === "paused",
+          "paused run",
         );
+        expect((await hub.getExecutionControlView(id)).status).toBe("paused");
         const { position } = (await opts.replayStore.listCheckpoints(id))[0]!;
         const fork = (await arcHost.rewind(id, position)).arcRunId;
         const removeAs = async (principal: string) => {
@@ -415,7 +435,10 @@ describe("run removal", () => {
           finished = true;
           return results;
         });
-        await waitFor(async () => (await arcHost.getRunView(id)) === undefined);
+        await runWrites.until(
+          async () => (await arcHost.getRunView(id)) === undefined,
+          "run state",
+        );
         expect(finished).toBe(false);
         expect(await arcHost.getRunView(id)).toBeUndefined();
         expect(await hub.getRunOwnerPrincipal(id)).toBeUndefined();
@@ -453,7 +476,7 @@ describe("run removal", () => {
         await input.diagnostics.writeText("late", "discard");
         await workerHost.state.put(id, "session", "late");
         finish.resolve();
-        await waitFor(() => disposed.mock.calls.some(([run]) => run === id));
+        await disposal.after(0, (run) => run === id, "removed run disposal");
         expect(
           await collectAsync(opts.workerHubStore.listRoutines(id)),
         ).toEqual([]);
@@ -494,15 +517,17 @@ describe("run removal", () => {
     async (storage) => {
       const root = await mkdtemp(join(tmpdir(), "arcade-removal-retry-"));
       const opts = options(root, storage === "file");
+      const runWrites = observeRuns(opts.arcHostStore);
       const arcade = await startArcade(opts);
       const { workerHub: hub } = arcade;
       try {
         await arcade.arcHost.registerArc("watch", parse(WATCH_SOURCE));
         const id = await submitActivation(hub, "start", ALICE_OWNER);
-        await waitFor(
+        await runWrites.until(
           async () =>
             (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
             "completed",
+          "run state",
         );
         const fault = new Error("replay offline");
         const entered = deferred();
@@ -550,14 +575,16 @@ describe("run removal", () => {
   it("finishes committed file cleanup after the connector leaves", async () => {
     const root = await mkdtemp(join(tmpdir(), "arcade-removal-background-"));
     const opts = options(root, true);
+    const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
     try {
       await arcade.arcHost.registerArc("watch", parse(WATCH_SOURCE));
       const id = await submitActivation(arcade.workerHub, "start");
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
           "completed",
+        "run state",
       );
       const fault = new Error("temporary replay failure");
       const purge = vi
@@ -566,9 +593,9 @@ describe("run removal", () => {
       await expect(arcade.workerHub.removeRun(id)).rejects.toBe(fault);
       expect(await isFrozen(opts.arcHostStore, id)).toBe(true);
       expect(await arcade.workerHub.getRunOwnerPrincipal(id)).toBeUndefined();
-      await vi.waitFor(
-        async () => expect(await isFrozen(opts.arcHostStore, id)).toBe(false),
-        { timeout: 5000 },
+      await runWrites.until(
+        async () => !(await isFrozen(opts.arcHostStore, id)),
+        "purge retry",
       );
       expect(purge).toHaveBeenCalledTimes(2);
       expect(await opts.replayStore.listCheckpoints(id)).toEqual([]);
@@ -583,6 +610,7 @@ describe("run removal", () => {
     async (storage) => {
       const root = await mkdtemp(join(tmpdir(), "arcade-reconcile-"));
       const opts = options(root, storage === "file");
+      const runWrites = observeRuns(opts.arcHostStore);
       const arcade = await startArcade(opts);
       const { arcHost, workerHub } = arcade;
       try {
@@ -590,10 +618,11 @@ describe("run removal", () => {
         const target = await submitActivation(workerHub, "remove", ALICE_OWNER);
         const retained = await submitActivation(workerHub, "retain", BOB_OWNER);
         for (const id of [target, retained])
-          await waitFor(
+          await runWrites.until(
             async () =>
               (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
               "completed",
+            "run state",
           );
         const [checkpoint] = await opts.replayStore.listCheckpoints(target);
         const active = (await arcHost.rewind(target, checkpoint!.position))
@@ -766,6 +795,7 @@ describe("run removal", () => {
 
   it("recovers a committed removal when the worker hub starts directly", async () => {
     const store = new InMemoryArcHostStore();
+    const runWrites = observeRuns(store);
     const replayStore = new InMemoryReplayStore();
     const host = await createTestArcHost({ store, replayStore });
     await host.registerArc("watch", parse(WATCH_SOURCE));
@@ -776,9 +806,10 @@ describe("run removal", () => {
     let id: string;
     try {
       id = await submitActivation(first.workerHub, "start");
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await store.getState(arcRunKey(id)))?.lifecycle === "completed",
+        "run state",
       );
       expect(await host.freezeRun(id)).toEqual({
         outcome: "frozen",
@@ -799,8 +830,9 @@ describe("run removal", () => {
       arcHost: restored,
     });
     try {
-      await waitFor(
+      await runWrites.until(
         async () => (await store.getState(arcRunKey(id))) === undefined,
+        "run state",
       );
       expect(await replayStore.listSteps(id)).toEqual([]);
       expect(await first.historyStore.listEntries(id)).toEqual([]);
@@ -813,6 +845,7 @@ describe("run removal", () => {
   it("recovers a partially reclaimed run on restart and preserves its independent rewind", async () => {
     const root = await mkdtemp(join(tmpdir(), "arcade-removal-retry-"));
     const opts = options(root, true);
+    const runWrites = observeRuns(opts.arcHostStore);
     const first = await startArcade(opts);
     let id: string;
     let fork: string;
@@ -820,10 +853,11 @@ describe("run removal", () => {
     try {
       await first.arcHost.registerArc("watch", parse(WATCH_SOURCE));
       id = await submitActivation(first.workerHub, "start");
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
           "completed",
+        "run state",
       );
       const { position } = (await opts.replayStore.listCheckpoints(id))[0]!;
       fork = (await first.arcHost.rewind(id, position)).arcRunId;
@@ -832,10 +866,11 @@ describe("run removal", () => {
         "another run",
         BOB_OWNER,
       );
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await opts.arcHostStore.getState(arcRunKey(retryId)))?.lifecycle ===
           "completed",
+        "run state",
       );
       const cause = new Error("replay offline");
       vi.spyOn(opts.replayStore, "deleteRunData").mockRejectedValue(cause);
@@ -1038,6 +1073,7 @@ describe("run removal", () => {
     async (status) => {
       const host = await makeArcHostWithSource("watch", WATCH_SOURCE);
       const cancel = vi.fn();
+      const scheduled = deferred();
       let retry: (() => void) | undefined;
       let calls = 0;
       const { workerHub: hub, routineStore } = makeWorkerHub({
@@ -1065,17 +1101,20 @@ describe("run removal", () => {
           enabled: true,
           schedule: (callback) => {
             retry = callback;
+            scheduled.resolve();
             return cancel;
           },
         },
       });
       try {
         const id = await submitActivation(hub, "start");
-        await waitFor(
-          async () =>
-            (await hub.getExecutionControlView(id)).status === status &&
-            (status === "paused" || !!retry),
+        if (status !== "paused") await scheduled.promise;
+        await untilOwnership(
+          () => probeRetention(hub).transient.continuations,
+          1,
+          "park continuation",
         );
+        expect((await hub.getExecutionControlView(id)).status).toBe(status);
         expect(await hub.removeRun(id)).toEqual({
           outcome: "removed",
           arcRunId: id,
@@ -1088,10 +1127,7 @@ describe("run removal", () => {
           outcome: "missing",
           arcRunId: id,
         });
-        await waitFor(
-          async () =>
-            !(await collectAsync(routineStore.listRoutines(id))).length,
-        );
+        expect(await collectAsync(routineStore.listRoutines(id))).toEqual([]);
         expect(calls).toBe(1);
       } finally {
         await hub.stop();
@@ -1109,18 +1145,23 @@ describe("run removal", () => {
     "orders a $source resume against removal when $winner wins",
     async ({ source, winner }) => {
       const store = new InMemoryArcHostStore();
+      const runWrites = observeRuns(store);
       const host = await createTestArcHost({ store });
       await host.registerArc("watch", parse(WATCH_SOURCE));
       const entered = deferred();
       const release = deferred();
       const finish = deferred();
+      const scheduled = deferred();
       let retry: (() => void) | undefined;
+      const resumed = deferred();
       let calls = 0;
       const { workerHub: hub, routineStore } = makeWorkerHub({
         arcHost: host,
         workers: {
           researcher: async () => {
-            if (++calls === 1)
+            calls++;
+            if (calls === 2) resumed.resolve();
+            if (calls === 1)
               return {
                 suspension: "capacity-limited",
                 reason: {
@@ -1137,13 +1178,20 @@ describe("run removal", () => {
           enabled: true,
           schedule: (callback) => {
             retry = callback;
+            scheduled.resolve();
             return () => {};
           },
         },
       });
       try {
         const id = await submitActivation(hub, "start");
-        await waitFor(() => !!retry);
+        await scheduled.promise;
+        await untilOwnership(
+          () => probeRetention(hub).transient.continuations,
+          1,
+          "park continuation",
+        );
+
         const resume = () =>
           source === "automatic" ? retry!() : hub.resume(id);
         if (winner === "removal") {
@@ -1187,12 +1235,14 @@ describe("run removal", () => {
           const removal = hub.removeRun(id);
           release.resolve();
           expect(await removal).toEqual({ outcome: "in-use", arcRunId: id });
-          await waitFor(() => calls === 2);
+          await resumed.promise;
+          expect(calls).toBe(2);
           finish.resolve();
           await resuming;
-          await waitFor(
+          await runWrites.until(
             async () =>
               (await store.getState(arcRunKey(id)))?.lifecycle === "completed",
+            "run state",
           );
         }
       } finally {
@@ -1226,19 +1276,23 @@ describe("run removal", () => {
       const id = step.arcRunId;
       const observed = await host.getRunView(id);
       if (observed?.stage !== "actioning") throw new Error("Expected a run");
+      const persisted = vi.fn();
       const put = store.putState.bind(store);
       vi.spyOn(store, "putState").mockImplementationOnce(async (key, state) => {
         writing.resolve();
         await finish.promise;
         await put(key, state);
+        persisted();
       });
       const progress = host.advanceAction(id, step.frontier.frontierId, {
         reports: [],
         instructionCoverage: { [taskId(step.frontier.tasks[0]!)]: "applied" },
       });
       await writing.promise;
-      const freeze = host.freezeRun(id, observed);
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      const freeze = host
+        .freezeRun(id, observed)
+        .finally(() => expect(persisted).toHaveBeenCalled());
+
       finish.resolve();
       const [next, result] = await Promise.all([progress, freeze]);
       expect(result).toEqual({ outcome: "changed", arcRunId: id });
@@ -1273,6 +1327,9 @@ describe("run removal", () => {
       const store = new InMemoryArcHostStore();
       const host = await createTestArcHost({ store });
       const submitted = deferred<{ arcRunId: string; signal: AbortSignal }>();
+      const returned = deferred();
+      const acknowledged = vi.fn();
+      const persisted = vi.fn();
       const acknowledge = deferred();
       const freezing = deferred();
       const finish = deferred();
@@ -1283,6 +1340,7 @@ describe("run removal", () => {
           submit: async (calls, context) => {
             submitted.resolve(context);
             await acknowledge.promise;
+            returned.resolve();
             return calls.map(({ call }) => ({ hostCallId: call.hostCallId }));
           },
         });
@@ -1297,6 +1355,9 @@ describe("run removal", () => {
           message: userMessage("start"),
         });
         const { arcRunId: id, signal } = await submitted.promise;
+        signal.addEventListener("abort", () =>
+          acknowledged(persisted.mock.calls.length),
+        );
         const view = await host.getRunView(id);
         if (view?.stage !== "actioning")
           throw new Error("Expected durable submission");
@@ -1308,13 +1369,14 @@ describe("run removal", () => {
             await finish.promise;
             if (outcome === "fails") throw fault;
             await put(key, state);
+            persisted();
           },
         );
         const queued = host.begin({ arcRunId: id });
         const freeze = host.freezeRun(id, view);
         await freezing.promise;
         acknowledge.resolve();
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await returned.promise;
         expect(signal.aborted).toBe(false);
         expect(
           (await store.getState(arcRunKey(id)))?.hostModules.calls[0]
@@ -1333,6 +1395,7 @@ describe("run removal", () => {
             value: { outcome: "frozen", arcRunId: id },
           });
           expect(signal.aborted).toBe(true);
+          expect(acknowledged).toHaveBeenCalledWith(1);
           expect(begun).toMatchObject({
             status: "rejected",
             reason: { name: "AbortError" },
@@ -1368,7 +1431,7 @@ describe("run removal", () => {
     const opts = options(root, false);
     const arcade = await startArcade(opts);
     const entered = deferred<AbortSignal>();
-    const release = vi.fn(async () => {});
+    const release = trackCalls(vi.fn(async () => {}));
     try {
       await arcade.arcHost.registerHostModule("gate", {
         declaration: hmd.define({ wait: () => hmd.Bool() }),
@@ -1403,7 +1466,7 @@ describe("run removal", () => {
         arcRunId: id,
       });
       expect(signal.aborted).toBe(true);
-      await waitFor(() => release.mock.calls.length > 0);
+      await release.reached(1);
       expect(await arcade.arcHost.getRunView(id)).toBeUndefined();
       expect(await isFrozen(opts.arcHostStore, id)).toBe(false);
       expect(await opts.replayStore.listSteps(id)).toEqual([]);
@@ -1456,6 +1519,7 @@ describe("run removal", () => {
   it("reclaims a completed run only after its final progress write commits", async () => {
     const root = await mkdtemp(join(tmpdir(), "arcade-removal-progress-"));
     const opts = options(root, false);
+    const runWrites = observeRuns(opts.arcHostStore);
     const written = deferred();
     const finish = deferred();
     const put = opts.arcHostStore.putState.bind(opts.arcHostStore);
@@ -1478,10 +1542,11 @@ describe("run removal", () => {
         arcRunId: id,
       });
       finish.resolve();
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await opts.arcHostStore.getState(arcRunKey(id)))?.lifecycle ===
           "completed",
+        "run state",
       );
       await opts.workerHubStore.putExecutionControl({
         arcRunId: id,
@@ -1507,7 +1572,7 @@ describe("run removal", () => {
   it("keeps queued action work and its sibling when a running activation is in use", async () => {
     const root = await mkdtemp(join(tmpdir(), "arcade-removal-fanout-"));
     const released = deferred();
-    const inputs: string[] = [];
+    const inputs = new CallLog<string>();
     const opts = options(root, false, {
       supportedSlotKinds: new Set(["role"]),
       createWorker: () => ({
@@ -1519,6 +1584,7 @@ describe("run removal", () => {
         disposeRoutine: async () => {},
       }),
     });
+    const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
     try {
       await arcade.arcHost.registerArc("first", parse(WATCH_SOURCE));
@@ -1541,11 +1607,13 @@ describe("run removal", () => {
       const second = await reader.next();
       if (second.kind !== "activated")
         throw new Error("Expected sibling activation");
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await opts.arcHostStore.getState(arcRunKey(second.arcRunId)))
             ?.lifecycle === "completed",
+        "run state",
       );
+      await inputs.reached(2);
       expect(new Set(inputs)).toEqual(
         new Set([first.arcRunId, second.arcRunId]),
       );
@@ -1558,6 +1626,7 @@ describe("run removal", () => {
   it("recognizes a fresh activation as in use before its first hub dispatch", async () => {
     const root = await mkdtemp(join(tmpdir(), "arcade-removal-dispatch-"));
     const opts = options(root, false);
+    const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
     try {
       await arcade.arcHost.registerArc("watch", parse(WATCH_SOURCE));
@@ -1582,10 +1651,12 @@ describe("run removal", () => {
           }),
         ),
       ).toMatchObject([{ kind: "activated" }]);
-      await waitFor(async () =>
-        (await arcade.arcHost.listRunViews()).some(
-          (run) => run.stage === "actioning" && run.lifecycle === "completed",
-        ),
+      await runWrites.until(
+        async () =>
+          (await arcade.arcHost.listRunViews()).some(
+            (run) => run.stage === "actioning" && run.lifecycle === "completed",
+          ),
+        "run state",
       );
     } finally {
       await arcade.stop();

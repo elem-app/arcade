@@ -99,6 +99,20 @@ export type HostCallRecord = {
 /** Required durable host module recording at a traversal boundary. */
 export type HostModuleState = { calls: HostCallRecord[] };
 
+/** A settled call can still own resources, such as a timer that may interrupt later. */
+export function isSettledCall(record: HostCallRecord): boolean {
+  return record.effects.some(
+    ({ hostCallOutcome }) =>
+      hostCallOutcome.kind === "resolution" ||
+      hostCallOutcome.kind === "failure",
+  );
+}
+
+/** An unanswered call whose runtime invocation has been discarded. */
+export function isAbandonedCall(record: HostCallRecord): boolean {
+  return record.runtimeCallId === undefined && !isSettledCall(record);
+}
+
 /** Locate the source entry without interpreting opaque runtime brief ids. */
 export function hostCallTraversal(
   traversals: ArcTraversalSet,

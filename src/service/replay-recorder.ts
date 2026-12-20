@@ -37,6 +37,7 @@ import {
 import {
   advanceHostModuleState,
   matchingReplayCheckpoint,
+  type HostModuleProjection,
 } from "./replay-state.js";
 
 /**
@@ -262,7 +263,7 @@ export class RecordingRuntime {
   ): Promise<ActionBrief | TerminalBrief> {
     this.#snapshot = snapshot;
     const brief = this.#runtime.start(traversals, this.#projectDialog);
-    this.#advanceHostModules(brief, undefined, true);
+    this.#advanceHostModules(brief, undefined, { reconstruct: true });
     if (!this.#replayStore) return brief;
 
     const matched = await this.#findCheckpointPosition(traversals);
@@ -342,6 +343,9 @@ export class RecordingRuntime {
     const admitted = this.#advanceHostModules(
       next,
       validation.rejected ? undefined : opts.moduleEffect,
+      !validation.rejected && report.move === "deflect"
+        ? { deflectedNode: brief.active }
+        : undefined,
     );
     opts.progressed?.(next, admitted);
     if (position) {
@@ -364,13 +368,13 @@ export class RecordingRuntime {
   #advanceHostModules(
     output: ActionBrief | TerminalBrief | TriggerBrief,
     effect?: HostModuleEffect,
-    reconstruct = false,
+    projection?: HostModuleProjection,
   ): boolean {
     const projected = advanceHostModuleState(
       this.#hostModules,
       output,
       effect,
-      reconstruct,
+      projection,
     );
     this.#hostModules.calls = projected.hostModules.calls;
     return projected.effectAdmitted;

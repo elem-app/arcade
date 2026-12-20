@@ -82,11 +82,15 @@ type HostModule = {
 };
 ```
 
+Arcade submits a host call in an instruction’s `deflectWhen` or `resolveWhen` only after Arc accepts that instruction’s application. Other calls in the same brief can proceed independently.
+
 The host validates concrete arguments before submission. Operation names are unsigiled. `submit` acknowledges setup with one entry per call in input order. Optional serializable `moduleData` is retained opaquely for reconstruction. Successful operation completion reaches the hub through an effect, including completion during setup. Validation and immediate execution may throw from `submit`. The host handles that rejection within the current `begin` or advancement call: it records a poison transition for an action run, persists its terminal state, and returns the ordinary terminal frontier. The frontier remains stable until the driver calls `releaseAction`, which retires the execution. A trigger submission rejection ends its probe before activation.
 
 `options.arcRunId` identifies the current execution for effect delivery: an action run or a volatile trigger probe. `options.signal` identifies its process-local lifetime. Each effect uses that identity and signal together with its call's `hostCallId`. `context` describes the authored interaction: trigger calls have neither an action-run ID nor a selected Arc, while action calls carry both. A trigger probe's delivery identity does not imply that an action run exists.
 
-The host validates occurrence identity when admitting an outcome. Duplicate or temporarily inapplicable resolutions preserve the frontier and add no input. The hub retains deferred effects while allowing other work to advance; an abandoned occurrence cannot resolve a subsequent call.
+The arc host decides whether to admit, defer or discard each action module effect. The worker hub checks that decision before interrupting running workers. It keeps temporarily inapplicable effects queued, including outcomes for calls hidden by an interruption. It discards duplicates and late outcomes from calls retired by deflection. Completed registrations such as timers can still deliver their scheduled interruptions.
+
+The arc host rechecks admission against the current frontier when advancing the run. Only accepted effects enter the recorded history. Reconstruction omits calls retired by deflection.
 
 ## Worker-supported host calls
 

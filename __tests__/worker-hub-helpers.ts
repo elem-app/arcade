@@ -1,9 +1,3 @@
-import type {
-  ObservationMeta,
-  ObservedValue,
-  ScalarObservationMeta,
-  StructObservationMeta,
-} from "@elem-app/arc/runtime";
 /**
  * Shared harness for the hub suites: SDK query doubles, semantic task
  * fixtures, advance-input recording, and the submission drivers the area files
@@ -12,9 +6,15 @@ import type {
  * Extracted from the former `worker-hub-service.test.ts` when it was split by
  * behavior area; the helpers are unchanged.
  */
+
+import type {
+  ObservationMeta,
+  ObservedValue,
+  ScalarObservationMeta,
+  StructObservationMeta,
+} from "@elem-app/arc/runtime";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import { expect, vi } from "vitest";
 
 import {
@@ -29,7 +29,9 @@ import {
   type WorkerHubService,
   type WorkerHubStore,
 } from "../src/testing.js";
-import { ALICE_OWNER, ARC_RUN_ID, collectAsync, waitFor } from "./helpers.js";
+import type { ExecutionControlState } from "../src/types/execution-control.js";
+import { ALICE_OWNER, ARC_RUN_ID, collectAsync } from "./helpers.js";
+import { CallLog, recorder } from "./signals.js";
 
 export async function callClaudeSdkTool(
   params: Parameters<ClaudeSdkQueryFn>[0],
@@ -223,8 +225,8 @@ export function routineContext(
   };
 }
 
-export function recordAdvanceInputs(arcHost: ArcHostService): unknown[] {
-  const inputs: unknown[] = [];
+export function recordAdvanceInputs(arcHost: ArcHostService) {
+  const inputs = new CallLog<unknown>();
   const realAction = arcHost.advanceAction.bind(arcHost);
   const realTrigger = arcHost.advanceTrigger.bind(arcHost);
   vi.spyOn(arcHost, "advanceAction").mockImplementation(
@@ -240,6 +242,47 @@ export function recordAdvanceInputs(arcHost: ArcHostService): unknown[] {
     },
   );
   return inputs;
+}
+
+type Commit =
+  | {
+      kind: "routine";
+      arcRunId: ArcRunId;
+      id: string;
+      status: RoutineState["status"];
+    }
+  | {
+      kind: "control";
+      arcRunId: ArcRunId;
+      status: ExecutionControlState["status"];
+    };
+
+const commitObservers = new WeakMap<
+  WorkerHubStore,
+  ReturnType<typeof recorder<Commit>>
+>();
+/** Observe successful writes on the exact shared store, including writes spanning activation. */
+export function observeCommits(store: WorkerHubStore) {
+  const existing = commitObservers.get(store);
+  if (existing) return existing;
+  const { putRoutine, putExecutionControl } = store;
+  const commits = recorder<Commit>(() => {
+    commitObservers.delete(store);
+    store.putRoutine = putRoutine;
+    store.putExecutionControl = putExecutionControl;
+  });
+  store.putRoutine = async (routine) => {
+    const { arcRunId, id, status } = routine;
+    await putRoutine.call(store, routine);
+    commits.record({ kind: "routine", arcRunId, id, status });
+  };
+  store.putExecutionControl = async (control) => {
+    const { arcRunId, status } = control;
+    await putExecutionControl.call(store, control);
+    commits.record({ kind: "control", arcRunId, status });
+  };
+  commitObservers.set(store, commits);
+  return commits;
 }
 
 export async function drainLifecycle(
@@ -279,13 +322,34 @@ export async function settleFirstRoutine(
   content = "start",
   principal = ALICE_OWNER,
 ): Promise<{ arcRunId: ArcRunId; routine: RoutineState }> {
+  const writes = observeCommits(routineStore);
+  const mark = writes.mark();
   const arcRunId = await submitActivation(workerHub, content, principal);
-  let routine: RoutineState | undefined;
-  await waitFor(async () => {
+  let [routine] = await collectAsync(routineStore.listRoutines(arcRunId));
+  if (!routine) {
+    await writes.after(
+      mark,
+      (entry) => entry.kind === "routine" && entry.arcRunId === arcRunId,
+      "first routine",
+    );
     [routine] = await collectAsync(routineStore.listRoutines(arcRunId));
-    return routine !== undefined && routine.status !== "running";
-  });
-  if (!routine) throw new Error("expected a settled routine");
+  }
+  if (!routine) throw new Error("Expected first routine");
+  const id = routine.id;
+  if (routine.status === "running") {
+    await writes.after(
+      mark,
+      (entry) =>
+        entry.kind === "routine" &&
+        entry.arcRunId === arcRunId &&
+        entry.id === id &&
+        entry.status !== "running",
+      "settled routine " + id,
+    );
+    routine = await routineStore.getRoutine(id);
+  }
+  if (!routine || routine.status === "running")
+    throw new Error("Expected settled routine " + id);
   return { arcRunId, routine };
 }
 

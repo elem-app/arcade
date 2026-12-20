@@ -8,8 +8,6 @@ import {
 } from "@elem-app/arc/runtime";
 import type { Document } from "@elem-app/arc/types";
 import { join } from "node:path";
-import { drainModuleEffects } from "./arc-host-helpers.js";
-import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 import {
   ArcHostService,
@@ -31,6 +29,8 @@ import {
   type PrimitiveValue,
   type RoleWorker,
 } from "../src/testing.js";
+import { drainModuleEffects } from "./arc-host-helpers.js";
+import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 type RegisterPolicy = Parameters<ArcHostService["registerArc"]>[2];
 

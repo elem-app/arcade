@@ -6,31 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { expectedTaskContextKey } from "./backend-helpers.js";
-import {
-  beforeNextHistoryRead,
-  createTestArcHost,
-  userMessage,
-} from "./work-event-fixtures.js";
-
 import { describe, expect, it, vi } from "vitest";
 
 import type { ResumeResult } from "../src/index.js";
-import type {
-  ArcadeLogger,
-  ArcRunId,
-  ClaudeSdkQueryFn,
-  InstructionTask,
-  OpenAiRunState,
-  OpenAiSdkRunFn,
-  OutboundMessage,
-  RoleWorker,
-  RoutineContext,
-  RoutineState,
-  Task,
-  WorkerHubStore,
-  WorkEvent,
-} from "../src/testing.js";
 import {
   ArcHostService,
   arcRunKey,
@@ -52,8 +30,21 @@ import {
   taskId,
   WorkerHubService,
   WorkEventService,
+  type ArcadeLogger,
+  type ArcRunId,
+  type ClaudeSdkQueryFn,
+  type InstructionTask,
+  type OpenAiRunState,
+  type OpenAiSdkRunFn,
+  type OutboundMessage,
+  type RoleWorker,
+  type RoutineContext,
+  type RoutineState,
+  type Task,
+  type WorkerHubStore,
+  type WorkEvent,
 } from "../src/testing.js";
-import { callOpenAiTool } from "./backend-helpers.js";
+import { callOpenAiTool, expectedTaskContextKey } from "./backend-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {
   ALICE_OWNER,
@@ -61,12 +52,21 @@ import {
   deferred,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
+  observeHubProgress,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { CallLog, trackCalls, untilOwnership } from "./signals.js";
+import {
+  beforeNextHistoryRead,
+  createTestArcHost,
+  observeRuns,
+  uponPublication,
+  userMessage,
+} from "./work-event-fixtures.js";
 import {
   attachToActiveRun,
   claudeStreamingQuery,
+  observeCommits,
   settleFirstRoutine,
   submitActivation,
 } from "./worker-hub-helpers.js";
@@ -79,7 +79,9 @@ describe("WorkerHubService execution control", () => {
         "independent-retry",
         '"arc"; function Main() { this.trigger = () => true; $instruct("work"); }',
       );
+      const runWrites = observeRuns(host);
       const release = deferred();
+      const scheduled = deferred();
       let retry: (() => void) | undefined;
       let calls = 0;
       const { workerHub, workEventStore } = makeWorkerHub({
@@ -106,6 +108,7 @@ describe("WorkerHubService execution control", () => {
           enabled: true,
           schedule: (callback) => {
             retry = callback;
+            scheduled.resolve();
             return () => {};
           },
         },
@@ -116,21 +119,24 @@ describe("WorkerHubService execution control", () => {
       });
       try {
         const runId = await submitActivation(workerHub, "start");
-        await waitFor(
-          () =>
-            retry !== undefined &&
-            probeRetention(workerHub).transient.continuations === 1,
+        await scheduled.promise;
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.continuations,
+          1,
+          "park continuation",
         );
         expect(await workerHub.getExecutionControlView(runId)).toMatchObject({
           status,
           autoRetry: { pending: true },
         });
         retry!();
-        await waitFor(async () =>
-          (await host.listRunViews()).some(
-            (view) =>
-              view.stage === "actioning" && view.lifecycle === "completed",
-          ),
+        await runWrites.until(
+          async () =>
+            (await host.listRunViews()).some(
+              (view) =>
+                view.stage === "actioning" && view.lifecycle === "completed",
+            ),
+          "run state",
         );
         expect(calls).toBe(2);
         expect(await host.getRunView(runId)).toMatchObject({
@@ -156,11 +162,15 @@ describe("WorkerHubService execution control", () => {
         "independent-control",
         '"arc"; function Main() { this.trigger = () => true; $instruct("work"); }',
       );
+      const runWrites = observeRuns(host);
       const release = deferred();
       let invocations = 0;
       let answer: unknown;
+      const delivered = deferred();
       let outbound: OutboundMessage | undefined;
+      const progress = observeHubProgress();
       const { workerHub, workEventStore } = makeWorkerHub({
+        logger: progress.logger,
         arcHost: host,
         workers: {
           "$default-worker": async (_task, _context, effects) => {
@@ -201,11 +211,13 @@ describe("WorkerHubService execution control", () => {
         { role: "*", audience: "*", cause: "*" },
         (message) => {
           outbound = message;
+          delivered.resolve();
         },
       );
       try {
         const runId = await submitActivation(workerHub, "start");
-        await waitFor(() => outbound !== undefined);
+        await delivered.promise;
+        expect(outbound).toBeDefined();
         const askId = outbound!.metadata!.askId!;
         expect(
           workerHub.listAsks(runId, { role: "*", audience: "*", cause: "*" }),
@@ -232,10 +244,11 @@ describe("WorkerHubService execution control", () => {
             }),
           ),
         ).toEqual([{ kind: "continued", arcRunId: runId }]);
-        await waitFor(
+        await progress.records.until(
           async () =>
             (await workerHub.getExecutionControlView(runId)).status ===
             "paused",
+          "execution control view",
         );
         if (ask === "permission")
           expect(answer).toMatchObject({ decision: "allow" });
@@ -250,11 +263,13 @@ describe("WorkerHubService execution control", () => {
         await expect(workerHub.resume(runId)).resolves.toMatchObject({
           outcome: "resumed",
         });
-        await waitFor(async () =>
-          (await host.listRunViews()).some(
-            (view) =>
-              view.stage === "actioning" && view.lifecycle === "completed",
-          ),
+        await runWrites.until(
+          async () =>
+            (await host.listRunViews()).some(
+              (view) =>
+                view.stage === "actioning" && view.lifecycle === "completed",
+            ),
+          "run state",
         );
         expect(await host.getRunView(runId)).toMatchObject({
           lifecycle: "completed",
@@ -280,6 +295,7 @@ describe("WorkerHubService execution control", () => {
         replayStore,
         ...makeControlledTime(),
       });
+      const runWrites = observeRuns(arcHost);
       await arcHost.registerArc(
         "completed-pause",
         parse(`
@@ -297,7 +313,7 @@ function Main() {
       const released = new Promise<void>((resolve) => {
         release = resolve;
       });
-      let feedbackReturned = false;
+      const feedbackReturned = deferred();
       const advance = arcHost.advanceAction.bind(arcHost);
       const advanceSpy = vi
         .spyOn(arcHost, "advanceAction")
@@ -311,10 +327,10 @@ function Main() {
           const next = await advance(arcRunId, frontierId, {
             ...input,
           });
-          feedbackReturned = true;
+          feedbackReturned.resolve();
           return next;
         });
-      const calls: string[] = [];
+      const calls = new CallLog<string>();
       let runId = "";
       const { workerHub } = makeWorkerHub({
         arcHost,
@@ -336,10 +352,10 @@ function Main() {
             metadata: { principal: ALICE_OWNER },
           }),
         );
-        await waitFor(() => calls.length === 1);
+        await calls.reached(1);
         if (pauseAt === "before feedback") await workerHub.requestPause(runId);
         release();
-        await waitFor(() => feedbackReturned);
+        await feedbackReturned.promise;
         expect(await workerHub.getExecutionControlView(runId)).toMatchObject({
           status: "paused",
         });
@@ -355,10 +371,10 @@ function Main() {
         await expect(workerHub.resume(runId)).resolves.toMatchObject({
           outcome: "resumed",
         });
-        await waitFor(async () => {
+        await runWrites.until(async () => {
           const view = await arcHost.getRunView(runId);
           return view?.stage === "actioning" && view.lifecycle === "completed";
-        });
+        }, "run state");
         expect(calls).toEqual(["first", "second"]);
         const reports = (await replayStore.listSteps(runId)).filter(
           (step) => step.kind === "action-report" && step.origin === "worker",
@@ -380,6 +396,7 @@ function Main() {
     "exec.control-inactive preserves final feedback when paused %s",
     async (pauseAt) => {
       const store = new InMemoryArcHostStore();
+      const runWrites = observeRuns(store);
       const replayStore = new InMemoryReplayStore();
       const arcHost = await createTestArcHost({
         store,
@@ -400,10 +417,12 @@ function Main() {
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const worker = vi.fn(async () => {
-        await gate;
-        return { outcome: "completed" as const };
-      });
+      const worker = trackCalls(
+        vi.fn(async () => {
+          await gate;
+          return { outcome: "completed" as const };
+        }),
+      );
       const { workerHub, routineStore, workEventStore } = makeWorkerHub({
         arcHost,
         workers: { "$default-worker": worker },
@@ -425,14 +444,15 @@ function Main() {
             metadata: { principal: ALICE_OWNER },
           }),
         );
-        await waitFor(() => worker.mock.calls.length === 1);
+        await worker.reached(1);
         const [run] = await arcHost.listRunViews();
         const runId = run!.arcRunId;
         if (pauseAt === "before feedback") await workerHub.requestPause(runId);
         release();
-        await waitFor(
+        await runWrites.until(
           async () =>
             (await store.getState(arcRunKey(runId)))?.lifecycle === "completed",
+          "run state",
         );
         await expect(workerHub.getExecutionControlView(runId)).resolves.toEqual(
           { status: "inactive", arcRunId: runId },
@@ -599,21 +619,24 @@ function Main() {
     const advanceGate = new Promise<void>((resolve) => {
       releaseAdvance = resolve;
     });
-    let atAdvance = false;
-    const worker = vi.fn(async () => {
-      await workerGate;
-      return { outcome: "completed" as const };
-    });
+    const atAdvance = deferred();
+    const worker = trackCalls(
+      vi.fn(async () => {
+        await workerGate;
+        return { outcome: "completed" as const };
+      }),
+    );
     const { workerHub, routineStore, workEventStore } = makeWorkerHub({
       arcHost,
       workers: { "$default-worker": worker },
     });
+    const commits = observeCommits(routineStore);
     const advance = arcHost.advanceAction.bind(arcHost);
     const advanceSpy = vi
       .spyOn(arcHost, "advanceAction")
       .mockImplementation(async (...args) => {
         if ("instructionCoverage" in args[2]) {
-          atAdvance = true;
+          atAdvance.resolve();
           await advanceGate;
         }
         return advance(...args);
@@ -626,16 +649,17 @@ function Main() {
           metadata: { principal: ALICE_OWNER },
         }),
       );
-      await waitFor(() => worker.mock.calls.length === 1);
+      await worker.reached(1);
       const [run] = await arcHost.listRunViews();
       const id = run!.arcRunId;
       await workerHub.requestPause(id);
       releaseWorker();
-      await waitFor(() => atAdvance);
+      await atAdvance.promise;
       const resumed = workerHub.resume(id);
-      await waitFor(
+      await commits.until(
         async () =>
           (await routineStore.getExecutionControl(id))?.status === "running",
+        "execution control",
       );
       expect((await store.getState(arcRunKey(id)))?.lifecycle).toBe("active");
       expect(beginSpy.mock.calls.some(([input]) => input.arcRunId === id)).toBe(
@@ -694,7 +718,7 @@ function Main() {
         `"arc"; import Time from "host:time"; function Main() { this.trigger = () => true; Time.$addTimeout(25); $instruct("work"); }`,
       ),
     );
-    const dispatched: Task[] = [];
+    const dispatched = new CallLog<Task>();
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -704,21 +728,24 @@ function Main() {
       if (dispatched.length === 1) await firstGate;
       return { outcome: "completed" };
     });
+    const progress = observeHubProgress();
     const { workerHub } = makeWorkerHub({
+      logger: progress.logger,
       arcHost: host,
       workers: { "$default-worker": worker },
     });
     const begin = vi.spyOn(host, "begin");
     try {
       const arcRunId = await submitActivation(workerHub, "start");
-      await waitFor(() => dispatched.length === 1);
+      await dispatched.reached(1);
       const before = (await store.getState(arcRunKey(arcRunId)))!;
       time.advanceTo(1025);
       time.fireDue();
-      await waitFor(
+      await progress.records.until(
         async () =>
           (await workerHub.getExecutionControlView(arcRunId)).status ===
           "uncaught-interruption",
+        "execution control view",
       );
       expect((await store.getState(arcRunKey(arcRunId)))?.lifecycle).toBe(
         "active",
@@ -730,9 +757,11 @@ function Main() {
         control: { status: "running" },
       });
       expect(begin).toHaveBeenCalledWith(expect.objectContaining({ arcRunId }));
-      await waitFor(() => dispatched.length === 2);
-      await waitFor(
-        () => probeRetention(workerHub).transient.retiringRoutines === 0,
+      await dispatched.reached(2);
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.retiringRoutines,
+        0,
+        "workerHub.retiringRoutines",
       );
       expect(taskId(dispatched[1]!)).toBe(taskId(dispatched[0]!));
       expect(
@@ -824,7 +853,8 @@ function Main() {
       workers: { researcher: handler },
       logger,
     });
-    const observedControls: { kind: string; status: string }[] = [];
+    const commits = observeCommits(routineStore);
+    const observedControls = new CallLog<{ kind: string; status: string }>();
     workerHub.registerWorkEventHandler(async (event) => {
       if (event.kind.startsWith("control:"))
         observedControls.push({
@@ -853,9 +883,16 @@ function Main() {
       status: "pauseRequested",
     });
     releaseFirst();
-    await waitFor(
+    await commits.until(
       async () =>
         (await routineStore.getRoutine(routine.id))?.status === "paused",
+      "routine write",
+    );
+    await observedControls.reached(2);
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
     );
     expect(info).toHaveBeenCalledWith("worker_hub.pause.paused", {
       arcRunId,
@@ -877,13 +914,14 @@ function Main() {
       outcome: "resumed",
       control: { arcRunId, status: "running" },
     });
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await collectAsync(workEventStore.listEvents(arcRunId))).some(
         (event) => event.kind === "run:completed",
       ),
     );
 
     const events = await collectAsync(workEventStore.listEvents(arcRunId));
+    await observedControls.reached(3);
     expect(observedControls).toEqual([
       { kind: "control:pause-requested", status: "pauseRequested" },
       { kind: "control:paused", status: "paused" },
@@ -938,6 +976,7 @@ function Main() {
 
   it("exec.resume rebuilds a paused routine whose worker is gone", async () => {
     const { arcHost, routineStore, workEvents, task } = await persistedRun();
+    const commits = observeCommits(routineStore);
     const runContext = await arcHost.getRunWorkspaceContext(task.arcRunId);
     const timestamp = "2026-07-31T00:00:00.000Z";
     const routineId = "routine:persisted-paused-claude";
@@ -982,10 +1021,13 @@ function Main() {
       outcome: "resumed",
       control: { status: "running" },
     });
-    await waitFor(async () =>
-      (await collectAsync(routineStore.listRoutines(task.arcRunId))).some(
-        (routine) => routine.id !== routineId && routine.status === "finished",
-      ),
+    await commits.until(
+      async () =>
+        (await collectAsync(routineStore.listRoutines(task.arcRunId))).some(
+          (routine) =>
+            routine.id !== routineId && routine.status === "finished",
+        ),
+      "routine write",
     );
     await expect(routineStore.getRoutine(routineId)).resolves.toMatchObject({
       status: "skipped",
@@ -1015,22 +1057,24 @@ function Main() {
     const pauseRequested = new Promise<void>((resolve) => {
       releasePause = resolve;
     });
-    const run = vi.fn<OpenAiSdkRunFn>(async (input) => {
-      if (run.mock.calls.length === 1) {
-        await pauseRequested;
-        expect(await input.checkSignal()).toEqual({ kind: "pause" });
-        input.abortController.abort();
-        return {
-          signal: { kind: "pause" },
-          cancelled: true,
-          state: parkedState,
-        };
-      }
-      expect(input.resumeState).toBe(parkedState);
-      expect(input.prompt).toBeUndefined();
-      await callOpenAiTool(input.agent, "report", { outcome: "completed" });
-      return { lastResponseId: "resp-resumed", state: parkedState };
-    });
+    const run = trackCalls(
+      vi.fn<OpenAiSdkRunFn>(async (input) => {
+        if (run.mock.calls.length === 1) {
+          await pauseRequested;
+          expect(await input.checkSignal()).toEqual({ kind: "pause" });
+          input.abortController.abort();
+          return {
+            signal: { kind: "pause" },
+            cancelled: true,
+            state: parkedState,
+          };
+        }
+        expect(input.resumeState).toBe(parkedState);
+        expect(input.prompt).toBeUndefined();
+        await callOpenAiTool(input.agent, "report", { outcome: "completed" });
+        return { lastResponseId: "resp-resumed", state: parkedState };
+      }),
+    );
     const info = vi.fn();
     const logger: ArcadeLogger = {
       level: "debug",
@@ -1044,20 +1088,22 @@ function Main() {
       openAiSdk: { apiKey: "sk-test", run },
       logger,
     });
+    const commits = observeCommits(routineStore);
 
     const { arcRunId, routine } = await startFirstRoutine(
       workerHub,
       routineStore,
     );
-    await waitFor(() => run.mock.calls.length === 1);
+    await run.reached(1);
     await expect(workerHub.requestPause(arcRunId)).resolves.toMatchObject({
       outcome: "requested",
       control: { arcRunId, status: "pauseRequested" },
     });
     releasePause();
-    await waitFor(
+    await commits.until(
       async () =>
         (await routineStore.getRoutine(routine.id))?.status === "paused",
+      "routine write",
     );
     await expect(
       routineStore.getExecutionControl(arcRunId),
@@ -1073,19 +1119,7 @@ function Main() {
     await expect(routineStore.getRoutine(routine.id)).resolves.toMatchObject({
       status: "running",
     });
-    await waitFor(() => {
-      if (run.mock.calls.length === 2) return true;
-      if (
-        info.mock.calls.filter(
-          ([event]) => event === "worker_hub.routine.selected",
-        ).length >= 2
-      ) {
-        return true;
-      }
-      return info.mock.calls.some(
-        ([event]) => event === "worker_hub.routine.resume.failed",
-      );
-    });
+    await run.reached(2);
     expect(
       info.mock.calls.filter(
         ([event]) => event === "worker_hub.routine.selected",
@@ -1095,10 +1129,10 @@ function Main() {
       "worker_hub.routine.resume.failed",
       expect.anything(),
     );
-    await waitFor(async () => {
+    await commits.until(async () => {
       const updated = await routineStore.getRoutine(routine.id);
       return updated?.status === "finished";
-    });
+    }, "routine write");
     await expect(routineStore.getRoutine(routine.id)).resolves.toMatchObject({
       error: undefined,
     });
@@ -1157,35 +1191,55 @@ function Main() {
       });
       const { workerHub, routineStore } = makeWorkerHub({
         arcHost,
+        capacityRetry: { enabled: true, schedule: () => () => {} },
         workerSlots: { roles: { researcher: "openai-sdk" } },
         openAiSdk: { apiKey: "sk-test", run },
       });
-      // Resume as the park is announced, before its results are routed.
-      let early: Promise<ResumeResult> | undefined;
-      workerHub.registerWorkEventHandler((event) => {
-        if (event.kind === `routine:${status}`)
-          early ??= workerHub.resume(event.arcRunId);
-      });
-
-      const { arcRunId } = await settleFirstRoutine(workerHub, routineStore);
-      await waitFor(() => early !== undefined);
-      await expect(early).resolves.toMatchObject({
+      const commits = observeCommits(routineStore);
+      // Capture the continuation while the single-task park is still being written.
+      // Resume queues its own mutation, so only await it outside the store.
+      const early = deferred<ResumeResult>();
+      const put = routineStore.putExecutionControl.bind(routineStore);
+      vi.spyOn(routineStore, "putExecutionControl").mockImplementation(
+        async (control) => {
+          await put(control);
+          if (control.status === status) {
+            void workerHub
+              .resume(control.arcRunId)
+              .then(early.resolve, early.reject);
+          }
+        },
+      );
+      const { arcRunId, routine } = await settleFirstRoutine(
+        workerHub,
+        routineStore,
+      );
+      await expect(early.promise).resolves.toMatchObject({
         outcome: "not-ready",
         control: { status },
       });
       expect(run).toHaveBeenCalledTimes(1);
 
-      await waitFor(
-        () => probeRetention(workerHub).transient.continuations === 1,
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.continuations,
+        1,
+        "workerHub.continuations",
       );
       await expect(workerHub.resume(arcRunId)).resolves.toMatchObject({
         outcome: "resumed",
       });
-      await waitFor(
-        async () =>
-          (await collectAsync(routineStore.listRoutines(arcRunId)))[0]
-            ?.status === "finished",
+      await commits.after(
+        0,
+        (entry) =>
+          entry.kind === "routine" &&
+          entry.id === routine.id &&
+          entry.status === "finished",
+        "resumed routine " + routine.id,
       );
+      expect(await routineStore.getRoutine(routine.id)).toMatchObject({
+        arcRunId,
+        status: "finished",
+      });
       expect(run).toHaveBeenCalledTimes(2);
     },
   );
@@ -1399,6 +1453,7 @@ process.stdout.write(JSON.stringify(result), () => process.exit(0));
 
         // Every store and service is new; only the files cross this boundary.
         const restarted = await openProcess(successfulRun);
+        const runWrites = observeRuns(restarted.store);
         await expect(
           restarted.routineStore.getExecutionControl(arcRunId),
         ).resolves.toEqual(parked);
@@ -1427,12 +1482,13 @@ process.stdout.write(JSON.stringify(result), () => process.exit(0));
           outcome: "resumed",
           control: { status: "running" },
         });
-        await waitFor(
+        await runWrites.until(
           async () =>
             (await restarted.arcHost.getRunView(arcRunId))?.stage ===
               "actioning" &&
             (await restarted.store.getState(arcRunKey(arcRunId)))?.lifecycle ===
               "completed",
+          "run state",
         );
         await expect(
           restarted.routineStore.getRoutine(routine!.id),
@@ -1561,6 +1617,7 @@ process.stdout.write(JSON.stringify(result), () => process.exit(0));
       arcHost,
       workers: { researcher: handler },
     });
+    const commits = observeCommits(routineStore);
 
     const { arcRunId, routine } = await startFirstRoutine(
       workerHub,
@@ -1584,17 +1641,24 @@ process.stdout.write(JSON.stringify(result), () => process.exit(0));
     );
 
     releaseFirst();
-    await waitFor(
+    await commits.until(
       async () =>
         (await routineStore.getRoutine(routine.id))?.status === "paused",
+      "routine write",
     );
   });
 
   it("pauses a quiescent run with no routine id and resumes it back to draining", async () => {
     const time = makeControlledTime();
+    const sleeping = deferred();
     const arcHost = await createTestArcHost({
       store: new InMemoryArcHostStore(),
       ...time,
+      scheduleTimeout(callback, delay) {
+        const cancel = time.scheduleTimeout(callback, delay);
+        if (delay === 50) sleeping.resolve();
+        return cancel;
+      },
     });
     // The run rests on a sleep between its two routines.
     await arcHost.registerArc(
@@ -1614,14 +1678,16 @@ function Watch() {
       arcHost,
       workers: { researcher: handler },
     });
+    const commits = observeCommits(routineStore);
 
     const { arcRunId } = await settleFirstRoutine(workerHub, routineStore);
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await collectAsync(workEventStore.listEvents(arcRunId))).some(
         (event) => event.kind === "routine:finished",
       ),
     );
 
+    await sleeping.promise;
     await expect(workerHub.requestPause(arcRunId)).resolves.toMatchObject({
       outcome: "requested",
       control: { arcRunId, status: "paused" },
@@ -1634,6 +1700,11 @@ function Watch() {
       pausedAt: expect.any(String),
       updatedAt: expect.any(String),
     });
+    await uponPublication(workerHub, async () =>
+      (await collectAsync(workEventStore.listEvents(arcRunId))).some(
+        (e) => e.kind === "control:paused",
+      ),
+    );
     const pausedEvents = (
       await collectAsync(workEventStore.listEvents(arcRunId))
     ).filter((event) => event.kind === "control:paused");
@@ -1656,13 +1727,13 @@ function Watch() {
       outcome: "resumed",
       control: { arcRunId, status: "running" },
     });
-    await waitFor(async () => {
+    await commits.until(async () => {
       const routines = await collectAsync(routineStore.listRoutines(arcRunId));
       return (
         routines.length === 2 &&
         routines.every((routine) => routine.status === "finished")
       );
-    });
+    }, "routine write");
     expect(handler).toHaveBeenCalledTimes(2);
   });
 
@@ -1690,22 +1761,26 @@ function Watch() {
     const firstBoundary = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
-    const handler = vi.fn<RoleWorker>(async () => {
-      if (handler.mock.calls.length === 1) await firstBoundary;
-      return { outcome: "completed" };
-    });
+    const handler = trackCalls(
+      vi.fn<RoleWorker>(async () => {
+        if (handler.mock.calls.length === 1) await firstBoundary;
+        return { outcome: "completed" };
+      }),
+    );
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workers: { researcher: handler },
     });
+    const commits = observeCommits(routineStore);
 
     const { arcRunId } = await startFirstRoutine(workerHub, routineStore);
-    await waitFor(() => handler.mock.calls.length === 1);
+    await handler.reached(1);
     time.advanceTo(1025);
     time.fireDue();
-    await waitFor(
+    await commits.until(
       async () =>
         (await collectAsync(routineStore.listRoutines(arcRunId))).length === 2,
+      "routine write",
     );
     await expect(workerHub.requestPause(arcRunId)).resolves.toMatchObject({
       outcome: "requested",
@@ -1716,11 +1791,16 @@ function Watch() {
     // Acquiring the context, the waiting routine checks the pause first and
     // parks at its start boundary instead of entering the worker.
     let waiting: RoutineState | undefined;
-    await waitFor(async () => {
+    await commits.until(async () => {
       waiting = (await collectAsync(routineStore.listRoutines(arcRunId)))[1];
       return waiting?.status === "paused";
-    });
+    }, "routine write");
     expect(handler).toHaveBeenCalledTimes(1);
+    expect((await workerHub.resume(arcRunId)).outcome).toBe("resumed");
+    await handler.reached(2);
+    expect(handler.mock.calls[1]![1].routineResume).toEqual({
+      delivery: "fresh-start",
+    });
   });
 });
 
@@ -1787,12 +1867,15 @@ describe("Host and hub parks and rebuilds", () => {
 
   it("exec.view reads uncaught-interruption in process and hub-restarted after a restart", async () => {
     const durable = durableStores();
+    const commits = observeCommits(durable.routineStore);
     const arcHost = await hostOver(durable, INTERRUPTED_SOURCE);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const progress = observeHubProgress();
     const { workerHub } = makeWorkerHub({
+      logger: progress.logger,
       arcHost,
       workers: {
         "$default-worker": async () => {
@@ -1803,17 +1886,19 @@ describe("Host and hub parks and rebuilds", () => {
     });
     try {
       const arcRunId = await submitActivation(workerHub, "start");
-      await waitFor(
+      await commits.until(
         async () =>
           (await collectAsync(durable.routineStore.listRoutines(arcRunId)))
             .length === 1,
+        "routine write",
       );
       durable.time.advanceTo(1025);
       durable.time.fireDue();
-      await waitFor(
+      await progress.records.until(
         async () =>
           (await workerHub.getExecutionControlView(arcRunId)).status ===
           "uncaught-interruption",
+        "execution control view",
       );
       const view = await workerHub.getExecutionControlView(arcRunId);
       expect(view).toEqual({
@@ -1850,7 +1935,9 @@ describe("Host and hub parks and rebuilds", () => {
   it("exec.view reads internal-error after a failed lap and hub-restarted after a restart", async () => {
     const durable = durableStores();
     const arcHost = await hostOver(durable, WATCH_SOURCE);
+    const progress = observeHubProgress();
     const { workerHub } = makeWorkerHub({
+      logger: progress.logger,
       arcHost,
       workers: { researcher: async () => ({ outcome: "completed" }) },
     });
@@ -1859,10 +1946,17 @@ describe("Host and hub parks and rebuilds", () => {
     );
 
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(
-      async () =>
-        (await workerHub.getExecutionControlView(arcRunId)).status ===
-        "internal-error",
+    await progress.records.until(
+      () =>
+        progress.records.some(
+          (entry) =>
+            entry.event === "worker_hub.lap.failed" &&
+            entry.arcRunId === arcRunId,
+        ),
+      "failed lap " + arcRunId,
+    );
+    expect((await workerHub.getExecutionControlView(arcRunId)).status).toBe(
+      "internal-error",
     );
     const view = await workerHub.getExecutionControlView(arcRunId);
     expect(view).toEqual({
@@ -1892,6 +1986,7 @@ describe("Host and hub parks and rebuilds", () => {
 
   it("exec.resume rebuilds a run left running at a restart and skips its stale routine", async () => {
     const { arcHost, routineStore, task } = await persistedRun(RESTING_SOURCE);
+    const commits = observeCommits(routineStore);
     const staleId = "routine:running-before-restart";
     await routineStore.putRoutine({
       id: staleId,
@@ -1902,7 +1997,9 @@ describe("Host and hub parks and rebuilds", () => {
       task,
       updatedAt: "2026-07-31T00:00:00.000Z",
     });
-    const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({ outcome: "completed" })),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       routineStore,
@@ -1921,15 +2018,17 @@ describe("Host and hub parks and rebuilds", () => {
     await expect(workerHub.resume(task.arcRunId)).resolves.toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(() => worker.mock.calls.length === 1);
+    await worker.reached(1);
     await expect(routineStore.getRoutine(staleId)).resolves.toMatchObject({
       status: "skipped",
       error: { code: "execution-lost" },
     });
-    await waitFor(async () =>
-      (await collectAsync(routineStore.listRoutines(task.arcRunId))).every(
-        (routine) => routine.status !== "running",
-      ),
+    await commits.until(
+      async () =>
+        (await collectAsync(routineStore.listRoutines(task.arcRunId))).every(
+          (routine) => routine.status !== "running",
+        ),
+      "routine write",
     );
 
     // Resting on its sleep with no stale running records, the run pauses
@@ -1948,7 +2047,9 @@ describe("Host and hub parks and rebuilds", () => {
       requestedAt: "2026-07-31T00:00:00.000Z",
       updatedAt: "2026-07-31T00:00:00.000Z",
     });
-    const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({ outcome: "completed" })),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       routineStore,
@@ -1962,13 +2063,17 @@ describe("Host and hub parks and rebuilds", () => {
       outcome: "resumed",
       control: { status: "running" },
     });
-    await waitFor(() => worker.mock.calls.length === 1);
+    await worker.reached(1);
   });
 
   it("exec.resume clears internal-error and rebuilds the failed run", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({ outcome: "completed" })),
+    );
+    const progress = observeHubProgress();
     const { workerHub, routineStore } = makeWorkerHub({
+      logger: progress.logger,
       arcHost,
       workers: { researcher: worker },
     });
@@ -1976,13 +2081,24 @@ describe("Host and hub parks and rebuilds", () => {
       new Error("routine store unavailable"),
     );
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(
-      async () =>
-        (await workerHub.getExecutionControlView(arcRunId)).status ===
-        "internal-error",
+    await progress.records.until(
+      () =>
+        progress.records.some(
+          (entry) =>
+            entry.event === "worker_hub.lap.failed" &&
+            entry.arcRunId === arcRunId,
+        ),
+      "failed lap " + arcRunId,
+    );
+    expect((await workerHub.getExecutionControlView(arcRunId)).status).toBe(
+      "internal-error",
     );
 
-    await waitFor(() => probeRetention(workerHub).transient.scopes === 0);
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.scopes,
+      0,
+      "workerHub.scopes",
+    );
     expect(probeRetention(workerHub).transient).toMatchObject({
       laps: 0,
       lapFailures: 1,
@@ -2005,11 +2121,12 @@ describe("Host and hub parks and rebuilds", () => {
     await expect(workerHub.resume(arcRunId)).resolves.toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(() => worker.mock.calls.length === 1);
-    await waitFor(
+    await worker.reached(1);
+    await progress.records.until(
       async () =>
         (await workerHub.getExecutionControlView(arcRunId)).status ===
         "inactive",
+      "execution control view",
     );
     expect(probeRetention(workerHub).transient).toMatchObject({
       laps: 0,
@@ -2019,6 +2136,8 @@ describe("Host and hub parks and rebuilds", () => {
 
   it("exec.resume dispatches once for concurrent resumes of a park without live work", async () => {
     const { arcHost, routineStore, task } = await persistedRun();
+    const commits = observeCommits(routineStore);
+    const writes = observeRuns(arcHost);
     const worker = vi.fn<RoleWorker>(async () => ({ outcome: "completed" }));
     const { workerHub } = makeWorkerHub({
       arcHost,
@@ -2031,12 +2150,36 @@ describe("Host and hub parks and rebuilds", () => {
       workerHub.resume(task.arcRunId),
     ]);
     expect(results.map((result) => result.outcome)).toContain("resumed");
-    await waitFor(async () =>
-      (await collectAsync(routineStore.listRoutines(task.arcRunId))).some(
-        (routine) => routine.status === "finished",
-      ),
+    const { value: finished } = await commits.after(
+      0,
+      (entry) =>
+        entry.kind === "routine" &&
+        entry.arcRunId === task.arcRunId &&
+        entry.status === "finished",
+      "restored routine " + task.arcRunId,
     );
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (finished.kind !== "routine")
+      throw new Error("Expected a routine commit");
+    expect(await routineStore.getRoutine(finished.id)).toMatchObject({
+      arcRunId: task.arcRunId,
+      status: "finished",
+    });
+    await writes.until(async () => {
+      const view = await arcHost.getRunView(task.arcRunId);
+      return view?.stage === "actioning" && view.lifecycle === "completed";
+    }, "restored report " + task.arcRunId);
+    await untilOwnership(
+      () => {
+        const { taskInvocations, runDrains } =
+          probeRetention(workerHub).transient;
+        return taskInvocations + runDrains;
+      },
+      0,
+      "resume processing",
+    );
+    expect(
+      (await workerHub.getExecutionControlView(task.arcRunId)).status,
+    ).toBe("inactive");
     expect(worker).toHaveBeenCalledTimes(1);
   });
 });
@@ -2095,12 +2238,13 @@ async function startFirstRoutine(
   workerHub: WorkerHubService,
   routineStore: WorkerHubStore,
 ): Promise<{ arcRunId: ArcRunId; routine: RoutineState }> {
+  const writes = observeCommits(routineStore);
   const arcRunId = await submitActivation(workerHub, "start");
   let routine: RoutineState | undefined;
-  await waitFor(async () => {
+  await writes.until(async () => {
     [routine] = await collectAsync(routineStore.listRoutines(arcRunId));
     return routine !== undefined;
-  });
+  }, "first routine");
   return { arcRunId, routine: routine! };
 }
 
@@ -2133,3 +2277,104 @@ async function instructionTaskFromRun(): Promise<{
   }
   return { arcHost, task };
 }
+
+it.each([false, true])(
+  "exec.resume uses the persisted batch frontier after application saved=%s",
+  async (saved) => {
+    const dir = await mkdtemp(join(tmpdir(), "arc-batch-restart-"));
+    const open = async () => {
+      const routineStore = new JsonFileWorkerHubStore({
+        dir: join(dir, "hub"),
+      });
+      const host = await createTestArcHost({
+        store: new JsonFileArcHostStore({ dir: join(dir, "host") }),
+        historyStore: new JsonFileHistoryStore({ dir: join(dir, "history") }),
+        executionControl: routineStore,
+        workEvents: new WorkEventService(
+          new JsonFileWorkEventStore({ dir: join(dir, "events") }),
+          createArcadeLogger(),
+        ),
+      });
+      await host.registerArc(
+        "batch",
+        parse(`"arc";function Main(){this.trigger=()=>true;batch(
+     $instructLoop("Write",{hostParams:{workerRole:"writer"},resolveWhen:"Written?"}),
+     $instructLoop("Check",{hostParams:{workerRole:"researcher"},resolveWhen:"Checked?"}));}`),
+      );
+      return { host, routineStore };
+    };
+    try {
+      const old = await open();
+      const [step] = await old.host.begin({
+        principal: ALICE_OWNER,
+        message: userMessage("go"),
+      });
+      if (step?.kind !== "action") throw Error();
+      const { arcRunId, frontier } = step;
+      for (const task of frontier.tasks)
+        await old.routineStore.putRoutine({
+          id: "old-" + task.role,
+          role: task.role,
+          backend: "in-process",
+          arcRunId,
+          status: saved || task.role === "writer" ? "finished" : "running",
+          task,
+          updatedAt: new Date().toISOString(),
+        });
+      if (saved)
+        await old.host.advanceAction(arcRunId, frontier.frontierId, {
+          reports: [],
+          instructionCoverage: Object.fromEntries(
+            frontier.briefs.instructions.map((i) => [i.id, "applied"]),
+          ),
+        });
+      await old.host.stop();
+      const { host, routineStore } = await open();
+      const calls = new CallLog<string>();
+      const worker: RoleWorker = async (task) => {
+        calls.push(task.kind + "-" + task.role);
+        return task.kind === "semantic"
+          ? {
+              outcome: "completed",
+              semantic: {
+                judgments: Object.fromEntries(
+                  task.requests.map((r) => [r.briefId, true]),
+                ),
+              },
+            }
+          : { outcome: "completed" };
+      };
+      const { workerHub, startup } = makeWorkerHub({
+        arcHost: host,
+        routineStore,
+        workers: { writer: worker, researcher: worker },
+      });
+      try {
+        await startup;
+        expect((await workerHub.getExecutionControlView(arcRunId)).status).toBe(
+          "hub-restarted",
+        );
+        expect(calls).toEqual([]);
+        expect((await workerHub.resume(arcRunId)).outcome).toBe("resumed");
+        await calls.until(
+          () => calls.filter((s) => s.startsWith("semantic")).length === 2,
+          "calls",
+        );
+        expect(calls.sort()).toEqual([
+          ...(saved ? [] : ["instruction-researcher", "instruction-writer"]),
+          "semantic-researcher",
+          "semantic-writer",
+        ]);
+        if (!saved)
+          expect(
+            (await routineStore.getRoutine("old-researcher"))?.status,
+          ).toBe("skipped");
+      } finally {
+        await workerHub.stop();
+        await host.stop();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

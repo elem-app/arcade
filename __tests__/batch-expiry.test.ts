@@ -1,6 +1,5 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-import { userMessage } from "./work-event-fixtures.js";
 
 import {
   DEFAULT_WORKER_ROLE,
@@ -17,10 +16,12 @@ import {
   deferred,
   makeWorkerHub,
 } from "./helpers.js";
-import { createTestArcHost, workEventsFor } from "./work-event-fixtures.js";
-
-const waitFor = (predicate: () => boolean | Promise<boolean>) =>
-  vi.waitFor(async () => expect(await predicate()).toBe(true));
+import { untilOwnership } from "./signals.js";
+import {
+  createTestArcHost,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 async function fixture(gated = false) {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
@@ -144,12 +145,14 @@ describe("Hub trigger deadline ownership", () => {
       const advancing = deferred();
       const allowAdvance = deferred();
       const finish = deferred();
+      const invoked = deferred();
       let calls = 0;
       const { workerHub, routineStore } = makeWorkerHub({
         arcHost: host,
         workers: {
           [DEFAULT_WORKER_ROLE]: async (task) => {
             calls++;
+            if (calls === (entry === "initial" ? 1 : 2)) invoked.resolve();
             if (entry !== "initial" && calls === 1)
               return entry === "capacity-limited"
                 ? {
@@ -208,8 +211,10 @@ describe("Hub trigger deadline ownership", () => {
         });
         let resuming: Promise<unknown> | undefined;
         if (entry !== "initial") {
-          await waitFor(
-            () => probeRetention(workerHub).transient.continuations === 1,
+          await untilOwnership(
+            () => probeRetention(workerHub).transient.continuations,
+            1,
+            "workerHub.continuations",
           );
           const getRoutine = routineStore.getRoutine.bind(routineStore);
           vi.spyOn(routineStore, "getRoutine").mockImplementationOnce(
@@ -229,7 +234,8 @@ describe("Hub trigger deadline ownership", () => {
         allowPreparation.resolve();
         await resuming;
         // The duplicate is still advancing, but the unexpired work remains owned.
-        await waitFor(() => calls === (entry === "initial" ? 1 : 2));
+        await invoked.promise;
+        expect(calls).toBe(entry === "initial" ? 1 : 2);
         allowAdvance.resolve();
         const duplicate = expectSoleTrigger(
           await advances.mock.results[1]!.value,
@@ -361,6 +367,7 @@ describe("Hub trigger deadline ownership", () => {
       );
       const release = deferred();
       const firstInvocation = deferred<number>();
+      const invoked = deferred();
       let calls = 0;
       let runId = "";
       const { workerHub } = makeWorkerHub({
@@ -370,6 +377,7 @@ describe("Hub trigger deadline ownership", () => {
           [DEFAULT_WORKER_ROLE]: async (task) => {
             runId = task.arcRunId;
             calls++;
+            if (calls === 2) invoked.resolve();
             if (calls === 1) {
               firstInvocation.resolve(Date.now());
               if (park === "capacity-limited")
@@ -398,8 +406,10 @@ describe("Hub trigger deadline ownership", () => {
           metadata: { principal: ALICE_OWNER },
         });
         const startedAt = await firstInvocation.promise;
-        await waitFor(
-          () => probeRetention(workerHub).transient.continuations === 1,
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.continuations,
+          1,
+          "workerHub.continuations",
         );
         await vi.advanceTimersByTimeAsync(
           43_200_000 - (Date.now() - startedAt),
@@ -407,7 +417,8 @@ describe("Hub trigger deadline ownership", () => {
         await expect(workerHub.resume(runId)).resolves.toMatchObject({
           outcome: "resumed",
         });
-        await waitFor(() => calls === 2);
+        await invoked.promise;
+        expect(calls).toBe(2);
         await vi.advanceTimersByTimeAsync(
           86_399_999 - (Date.now() - startedAt),
         );
@@ -497,8 +508,10 @@ describe("Hub trigger deadline ownership", () => {
           content: "start",
           metadata: { principal: ALICE_OWNER },
         });
-        await waitFor(
-          () => probeRetention(workerHub).transient.continuations === 1,
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.continuations,
+          1,
+          "workerHub.continuations",
         );
         if (timing === "during resume preparation") {
           const nodeInfo = host.nodeInfoForRef.bind(host);
@@ -651,8 +664,10 @@ describe("Hub trigger deadline ownership", () => {
         expect(await answer).toBeInstanceOf(Error);
         expect(await initial).toEqual([]);
         expect(resumed).toBe(false);
-        await waitFor(
-          () => probeRetention(workerHub).transient.runDrains === 0,
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.runDrains,
+          0,
+          "workerHub.runDrains",
         );
         expect(probeRetention(workerHub).transient).toMatchObject({
           submissions: 0,
@@ -842,7 +857,11 @@ describe("Hub trigger deadline ownership", () => {
       expect(calls.mock.calls[1]![1]).toMatchObject({
         skip: { frontierId: "successor-frontier" },
       });
-      await waitFor(() => probeRetention(f.host).transient.triggering === 0);
+      await untilOwnership(
+        () => probeRetention(f.host).transient.triggering,
+        0,
+        "f.host.triggering",
+      );
       finishPreparation.resolve();
       f.release.resolve();
       expect(await collectAsync(events)).toEqual([
@@ -885,8 +904,10 @@ describe("Hub trigger deadline ownership", () => {
         );
         expired = true;
         f.expire();
-        await waitFor(
-          () => probeRetention(f.workerHub).transient.finalizations === 0,
+        await untilOwnership(
+          () => probeRetention(f.workerHub).transient.finalizations,
+          0,
+          "f.workerHub.finalizations",
         );
         expect(done).toBe(false);
         f.release.resolve();
@@ -904,8 +925,10 @@ describe("Hub trigger deadline ownership", () => {
           lapFailures: 0,
           triggerProbes: 0,
         });
-        await waitFor(
-          () => probeRetention(f.host).transient.batchOperations === 0,
+        await untilOwnership(
+          () => probeRetention(f.host).transient.batchOperations,
+          0,
+          "f.host.batchOperations",
         );
       } finally {
         await f.stop();
@@ -976,7 +999,11 @@ describe("Hub trigger deadline ownership", () => {
         expect(done).toBe(false);
         f.release.resolve();
         expect((await terminal).done).toBe(true);
-        await waitFor(() => probeRetention(f.workerHub).transient.scopes === 0);
+        await untilOwnership(
+          () => probeRetention(f.workerHub).transient.scopes,
+          0,
+          "f.workerHub.scopes",
+        );
         expect(probeRetention(f.workerHub).transient).toMatchObject({
           submissions: 0,
           triggerProbes: 0,
@@ -984,8 +1011,10 @@ describe("Hub trigger deadline ownership", () => {
           laps: 0,
           lapFailures: 0,
         });
-        await waitFor(
-          () => probeRetention(f.host).transient.batchOperations === 0,
+        await untilOwnership(
+          () => probeRetention(f.host).transient.batchOperations,
+          0,
+          "f.host.batchOperations",
         );
       } finally {
         resume.resolve();
@@ -1007,8 +1036,10 @@ describe("Hub trigger deadline ownership", () => {
       const gate = (await iterator.next()).value;
       expect(gate).toMatchObject({ kind: "handshake-required" });
       f.release.resolve();
-      await waitFor(
-        () => probeRetention(f.workerHub).transient.finalizations === 0,
+      await untilOwnership(
+        () => probeRetention(f.workerHub).transient.finalizations,
+        0,
+        "f.workerHub.finalizations",
       );
       expect(probeRetention(f.workerHub).transient).toMatchObject({
         submissions: 1,
@@ -1035,6 +1066,7 @@ describe("Hub trigger deadline ownership", () => {
     const f = await fixture();
     const held = deferred();
     const resume = deferred();
+    const order: string[] = [];
     let expired = false;
     const list = f.store.listStates.bind(f.store);
     vi.spyOn(f.store, "listStates").mockImplementation(async function* () {
@@ -1042,7 +1074,11 @@ describe("Hub trigger deadline ownership", () => {
         held.resolve();
         await resume.promise;
       }
-      yield* list();
+      try {
+        yield* list();
+      } finally {
+        if (expired) order.push("scanned");
+      }
     });
     try {
       const submissionAbort = new AbortController();
@@ -1053,17 +1089,16 @@ describe("Hub trigger deadline ownership", () => {
       expired = true;
       f.expire();
       await held.promise;
-      let done = false;
+
       submissionAbort.abort();
       const cancelled = collectAsync(submission).then((result) => {
-        done = true;
+        order.push("settled");
         return result;
       });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(done).toBe(false);
       resume.resolve();
       f.release.resolve();
       expect(await cancelled).toEqual([]);
+      expect(order.slice(0, 2)).toEqual(["scanned", "settled"]);
       expect(
         (await f.host.listRunViews()).filter(
           (view) => view.stage === "actioning",

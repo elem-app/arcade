@@ -5,7 +5,7 @@ import type { HostModuleSpec } from "@elem-app/arc/types";
 export const timeDeclaration = hmd.define({
   addTimeout: (milliseconds = hmd.Num(), id = hmd.Omittable(hmd.Str())) => {},
   removeTimeout: (id = hmd.Str()) => {},
-  sleep: (milliseconds = hmd.Num()) => {},
+  sleep: (milliseconds = hmd.Omittable(hmd.Num())) => {},
   nowMillis: () => hmd.Num(),
   offset: (
     ts = hmd.Num(),

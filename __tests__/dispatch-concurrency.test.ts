@@ -3,8 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { RoutineInput, RoutineReport, Worker } from "../src/index.js";
 
+import type { RoutineInput, RoutineReport, Worker } from "../src/index.js";
 import {
   createArcadeLogger,
   InMemoryArcHostStore,
@@ -26,8 +26,9 @@ import {
   makeWorkerHub,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { recorder, untilOwnership } from "./signals.js";
 import { createTestArcHost } from "./work-event-fixtures.js";
-import { submitActivation } from "./worker-hub-helpers.js";
+import { observeCommits, submitActivation } from "./worker-hub-helpers.js";
 
 describe("Concurrent production dispatch", () => {
   it("resumes concurrent paused capacity and transport routines once without replaying effects", async () => {
@@ -39,6 +40,7 @@ describe("Concurrent production dispatch", () => {
     const park = deferred();
     const finish = deferred();
     const inputs: RoutineInput[] = [];
+    const resumed = deferred();
     const calls = new Map<string, number>();
     const notices: OutboundMessage[] = [];
     const suspensions: RoutineReport[] = [
@@ -61,6 +63,8 @@ describe("Concurrent production dispatch", () => {
       run: async (input) => {
         const previous = calls.get(input.routine.id) ?? 0;
         calls.set(input.routine.id, previous + 1);
+        if (calls.size === 6 && [...calls.values()].every((n) => n >= 2))
+          resumed.resolve();
         if (previous > 0) {
           expect(input.context.routineResume).toBeDefined();
           await finish.promise;
@@ -87,6 +91,7 @@ describe("Concurrent production dispatch", () => {
       },
       workerSlots: { default: "controlled" },
     });
+    const writes = observeCommits(routineStore);
     workerHub.registerOutboundHandler(
       { role: "*", audience: "*", cause: "notice" },
       (message) => {
@@ -101,17 +106,20 @@ describe("Concurrent production dispatch", () => {
       );
       await entered.promise;
       park.resolve();
-      await expect
-        .poll(
-          async () =>
-            (await collectAsync(routineStore.listRoutines())).filter(
-              (routine) =>
-                ["paused", "capacity-limited", "transport-lost"].includes(
-                  routine.status,
-                ),
-            ).length,
-        )
-        .toBe(6);
+      await writes.until(
+        async () =>
+          (await collectAsync(routineStore.listRoutines())).filter((routine) =>
+            ["paused", "capacity-limited", "transport-lost"].includes(
+              routine.status,
+            ),
+          ).length === 6,
+        "routine batch",
+      );
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.continuations,
+        6,
+        "six continuations",
+      );
       for (const run of runs) {
         const results = await Promise.all([
           workerHub.resume(run),
@@ -124,16 +132,16 @@ describe("Concurrent production dispatch", () => {
           results.filter((result) => result.outcome === "not-paused"),
         ).toHaveLength(1);
       }
-      await expect.poll(() => [...calls.values()]).toEqual([2, 2, 2, 2, 2, 2]);
+      await resumed.promise;
+      expect([...calls.values()]).toEqual([2, 2, 2, 2, 2, 2]);
       finish.resolve();
-      await expect
-        .poll(
-          async () =>
-            (await collectAsync(routineStore.listRoutines())).filter(
-              (routine) => routine.status === "finished",
-            ).length,
-        )
-        .toBe(6);
+      await writes.until(
+        async () =>
+          (await collectAsync(routineStore.listRoutines())).filter(
+            (routine) => routine.status === "finished",
+          ).length === 6,
+        "routine batch",
+      );
       expect(notices).toHaveLength(6);
       expect(new Set(notices.map((notice) => notice.content))).toEqual(
         new Set(inputs.map((input) => input.routine.id)),
@@ -251,6 +259,7 @@ describe("Concurrent production dispatch", () => {
       const routineStore = fileBacked
         ? new JsonFileWorkerHubStore(storePaths.routines)
         : new InMemoryWorkerHubStore();
+      const writes = observeCommits(routineStore);
       const eventStore = fileBacked
         ? new JsonFileWorkEventStore(storePaths.events)
         : new InMemoryWorkEventStore();
@@ -331,23 +340,20 @@ describe("Concurrent production dispatch", () => {
             results.filter((result) => result.kind === "rejected"),
           ).toHaveLength(1);
         }
-        await expect
-          .poll(
-            async () =>
-              (await collectAsync(routineStore.listRoutines())).filter(
-                (routine) => routine.status === "finished",
-              ).length,
-            { timeout: 10000 },
-          )
-          .toBe(count);
+        await writes.until(
+          async () =>
+            (await collectAsync(routineStore.listRoutines())).filter(
+              (routine) => routine.status === "finished",
+            ).length === count,
+          "routine batch",
+        );
         expect(answers.size).toBe(count);
         for (const run of runs) expect(answers.get(run)).toBe(`answer:${run}`);
-        await expect
-          .poll(() => probeRetention(workerHub).transient.routines, {
-            timeout: 10000,
-          })
-          .toBe(0);
-
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.routines,
+          0,
+          "all worker routines released",
+        );
         // Reopen the file stores so cache contents cannot conceal a lost append.
         const historyReader = fileBacked
           ? new JsonFileHistoryStore(storePaths.history)
@@ -401,6 +407,7 @@ describe("Concurrent production dispatch", () => {
     });
     await arcHost.registerArc("permissions", parse(WATCH_SOURCE));
     const requests: OutboundMessage[] = [];
+    const delivered = recorder<string>();
     const verdicts = new Map<string, unknown>();
     const allAsked = deferred();
     const { workerHub } = makeWorkerHub({
@@ -415,6 +422,7 @@ describe("Concurrent production dispatch", () => {
               input: { file_path: task.arcRunId },
             }),
           );
+          delivered.record(task.arcRunId);
           return { outcome: "completed" };
         },
       },
@@ -446,9 +454,15 @@ describe("Concurrent production dispatch", () => {
         expect(result).toEqual([
           { kind: "continued", arcRunId: request.arcRunId },
         ]);
-        await expect
-          .poll(() => verdicts.get(request.arcRunId))
-          .toMatchObject({ decision, message: `decision:${request.arcRunId}` });
+        await delivered.after(
+          0,
+          (id) => id === request.arcRunId,
+          "permission verdict",
+        );
+        expect(verdicts.get(request.arcRunId)).toMatchObject({
+          decision,
+          message: `decision:${request.arcRunId}`,
+        });
       }
       expect(verdicts.size).toBe(8);
     } finally {

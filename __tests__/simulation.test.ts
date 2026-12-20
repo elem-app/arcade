@@ -932,6 +932,28 @@ it("sim.group preserves complete atomic report alternatives", async () => {
   }
 });
 
+it("sim.host omits a deferred call when application immediately leads to deflection", async () => {
+  const { run, simulator } =
+    fixture(`"arc"; import Inventory from "host:inventory";
+    function Main() {
+      this.trigger = () => true;
+      $instructLoop("Apply", {
+        deflectWhen: () => true,
+        resolveWhen: () => Inventory.available(2),
+      });
+    }`);
+  const result = await run();
+  const path = await simulator.getPath(result.paths[0]!.id);
+  expect(path.outcome.kind).toBe("deflected");
+  const first = path.steps.find((step) => step.kind === "action-brief")!;
+  expect(first.brief.instructions[0]!.phase).toBe("apply");
+  expect(first.brief.hostCalls).toHaveLength(1);
+  expect(path.checkpoints.flatMap((c) => c.hostModules.calls)).toEqual([]);
+  expect(formatSimulationReport(result, "Checks", 4096, path)).not.toContain(
+    "inventory.available(2)",
+  );
+});
+
 it("sim.comparisons counts work that remains pending across briefs", async () => {
   const { run, simulator } = fixture(
     `"arc";import Inventory from "host:inventory";function Main(){this.trigger=()=>true; $instructLoop("Apply", {deflectWhen:()=>Inventory.available(1),resolveWhen:()=>Inventory.available(2)});if(Inventory.available(2)){} }`,
@@ -984,6 +1006,10 @@ it("sim.comparisons renders each host invocation once in a single-path report", 
   expect(result.paths).toHaveLength(1);
   const path = await simulator.getPath(result.paths[0]!.id);
   const report = formatSimulationReport(result, "Host actions", 4096, path);
+  expect(path.checkpoints[1]!.hostModules.calls).toEqual([]);
+  expect(path.checkpoints[2]!.hostModules.calls).toHaveLength(2);
+  expect(report).toContain("[action 2] inventory.available(1)");
+  expect(report).toContain("[action 2] inventory.available(2)");
   expect(report.match(/inventory\.available\([^)]*\)/g)).toEqual([
     "inventory.available(1)",
     "inventory.available(2)",
@@ -1488,4 +1514,61 @@ it("sim.lifecycle reserves capacity during capture and drains on stop", async ()
   unblock();
   await expect(first).rejects.toThrow(/stopped/i);
   await stopping;
+});
+
+it("sim.batch reports direct observations with applications and keeps checks separate", async () => {
+  const { run, simulator } = fixture(
+    `"arc";function Main(){this.trigger=()=>true;let ready=Bool();batch($instruct("Write",{deflectWhen:"stop?"}),$observeOrAsk(ready));}`,
+  );
+  const result = await run({
+    exploration: "exhaustive",
+    limits: { maxPaths: 4 },
+  });
+  expect(result.paths).toHaveLength(4);
+  for (const path of result.paths) {
+    const trace = await simulator.getPath(path.id);
+    const reports = trace.traceJsonl
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).report)
+      .filter(Boolean);
+    const applications = reports.filter((r) => r.instructions);
+    expect(applications).toHaveLength(1);
+    expect(applications[0].observations).toBeDefined();
+    expect(applications[0].judgments).toBeUndefined();
+    expect(reports.some((r) => r.judgments)).toBe(true);
+  }
+});
+
+it("sim.batch retires all unfinished checks on a local catch", async () => {
+  const { run, simulator } =
+    fixture(`"arc";import Inventory from "host:inventory";
+    function Main(){
+      this.trigger=()=>true;
+      this.catchDeflection=()=>true;
+      batch(
+        $instructLoop("A",{deflectWhen:()=>Inventory.available(1),resolveWhen:()=>Inventory.available(2)}),
+        $instructLoop("B",{resolveWhen:()=>Inventory.available(2)})
+      );
+    }`);
+  const result = await run({ limits: { maxPaths: 12, maxReportsPerPath: 8 } });
+  const paths = await Promise.all(
+    result.paths.map((p) => simulator.getPath(p.id)),
+  );
+  const checkpoint = paths
+    .flatMap((p) => p.checkpoints)
+    .find(
+      (c) =>
+        c.hostModules.calls.length === 6 &&
+        c.hostModules.calls[0]?.effects[0]?.hostCallOutcome.kind ===
+          "resolution" &&
+        c.hostModules.calls[0]?.effects[0]?.hostCallOutcome.value === true,
+    );
+  expect(checkpoint).toBeDefined();
+  const calls = checkpoint!.hostModules.calls;
+  expect(calls.slice(1, 3).map((c) => c.runtimeCallId)).toEqual([
+    undefined,
+    undefined,
+  ]);
+  expect(calls.slice(3).every((c) => c.runtimeCallId !== undefined)).toBe(true);
 });

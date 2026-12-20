@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+
 import { PermissionGrantCache } from "../src/backends/permission-grant-cache.js";
 import { probeRetention } from "../src/testing.js";
 

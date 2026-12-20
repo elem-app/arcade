@@ -229,12 +229,9 @@ export function alignTriggerReplay(args: {
       historyRange,
       ...(start.arcRefs === undefined ? {} : { arcRefs }),
     });
-    hostModules = advanceHostModuleState(
-      hostModules,
-      generated,
-      undefined,
-      true,
-    ).hostModules;
+    hostModules = advanceHostModuleState(hostModules, generated, undefined, {
+      reconstruct: true,
+    }).hostModules;
     let index = 1;
     for (const source of briefSteps) {
       position = positionAt(index);
@@ -421,12 +418,9 @@ export function alignActionReplay(args: {
   const projectDialog: ProjectDialog = (params) =>
     snapshot.projectDialog(params);
   let generated = snapshotRuntime.start(seedTraversals, projectDialog);
-  hostModules = advanceHostModuleState(
-    hostModules,
-    generated,
-    undefined,
-    true,
-  ).hostModules;
+  hostModules = advanceHostModuleState(hostModules, generated, undefined, {
+    reconstruct: true,
+  }).hostModules;
   let index = 1;
   for (;;) {
     const position = actionPosition(index);
@@ -491,12 +485,9 @@ export function alignActionReplay(args: {
         return handoff("reproduced");
       snapshot = snapshotAt(index + 1);
       generated = snapshotRuntime.start(generated.traversals, projectDialog);
-      hostModules = advanceHostModuleState(
-        hostModules,
-        generated,
-        undefined,
-        true,
-      ).hostModules;
+      hostModules = advanceHostModuleState(hostModules, generated, undefined, {
+        reconstruct: true,
+      }).hostModules;
       index += 1;
       continue;
     }
@@ -516,6 +507,9 @@ export function alignActionReplay(args: {
       hostModules,
       next,
       report.moduleEffect,
+      rewritten.move === "deflect"
+        ? { deflectedNode: generated.active }
+        : undefined,
     );
     if (report.moduleEffect && !projected.effectAdmitted)
       return handoff("diverged");

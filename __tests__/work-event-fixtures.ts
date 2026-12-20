@@ -1,5 +1,6 @@
 import type { Dialog } from "@elem-app/arc/runtime";
 import { afterEach, vi } from "vitest";
+
 import { createArcadeLogger } from "../src/logging.js";
 import {
   ArcHostService,
@@ -8,7 +9,11 @@ import {
 import { TimeModule, type ScheduleTimeout } from "../src/service/time.js";
 import { WorkEventService } from "../src/service/work-events.js";
 import type { WorkerHubService } from "../src/service/worker-hub.js";
-import type { HistoryStore, WorkerHubStore } from "../src/storage/base.js";
+import type {
+  ArcHostStore,
+  HistoryStore,
+  WorkerHubStore,
+} from "../src/storage/base.js";
 import {
   InMemoryHistoryStore,
   InMemoryWorkerHubStore,
@@ -16,6 +21,8 @@ import {
 } from "../src/storage/in-memory.js";
 import type { ArcRunId } from "../src/types/core.js";
 import type { HostModuleEffect } from "../src/types/host-module.js";
+import { recorder } from "./signals.js";
+const stores = new WeakMap<ArcHostService, ArcHostStore>();
 const services = new WeakMap<ArcHostService, WorkEventService>();
 const publishers = new Set<WorkEventService>();
 afterEach(() => {
@@ -121,6 +128,7 @@ export async function createTestArcHost(
     ).module,
   );
   moduleDeliveries.set(host, delivery);
+  stores.set(host, opts.store);
   services.set(host, workEvents);
   histories.set(host, historyStore);
   executionControls.set(host, executionControl);
@@ -176,4 +184,39 @@ export function retainModuleEffects(
   moduleDeliveries
     .get(host)
     ?.pending.unshift(...effects.filter((effect) => !effect.signal.aborted));
+}
+
+/** A subscriber wakes a fresh history read. The history itself proves publication. */
+export async function uponPublication(
+  source: Pick<WorkEventService, "registerWorkEventHandler">,
+  check: () => Promise<boolean>,
+) {
+  const updates = recorder<void>();
+  const off = source.registerWorkEventHandler(() => updates.record());
+  try {
+    await updates.until(check, "WorkEvent publication");
+  } finally {
+    off();
+    updates.close();
+  }
+}
+
+/** Watch durable run changes before the action, including a committed removal. */
+export function observeRuns(target: ArcHostService | ArcHostStore) {
+  const store = target instanceof ArcHostService ? stores.get(target) : target;
+  if (!store) throw new Error("Expected test arc host");
+  const { putState, deleteState } = store;
+  const changes = recorder<void>(() => {
+    store.putState = putState;
+    store.deleteState = deleteState;
+  });
+  store.putState = async (...args) => {
+    await putState.apply(store, args);
+    changes.record();
+  };
+  store.deleteState = async (...args) => {
+    await deleteState.apply(store, args);
+    changes.record();
+  };
+  return changes;
 }

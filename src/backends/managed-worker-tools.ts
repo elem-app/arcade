@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, normalize, resolve } from "node:path";
-
 import * as z from "zod/v4";
 
 import type { ArcadeLogger } from "../logging.js";
@@ -33,6 +32,7 @@ export const WORKER_INTERACTION_SYSTEM_PROMPT = [
   "The current user message separates task content from execution guidance:",
   "",
   "- Treat <instruction>, when present, as the complete authority for what work the assignment requires.",
+  "- When <instruction> contains numbered instructions, complete each one before reporting once for the whole assignment.",
   "- Treat <semantic-requests>, when present, as the values the assignment must resolve.",
   "- Treat <active-instruction> as reference context for <semantic-requests>, not an assignment to execute. In postcheck, its instruction has already been applied; evaluate the requested values without repeating its work or audience interactions.",
   "- Apply standing guidance in <guidance> or a guidance field when interpreting and carrying out its associated instruction or semantic request, including audience interaction. Guidance applies only to its associated work in the current assignment.",
@@ -47,7 +47,7 @@ export const WORKER_INTERACTION_SYSTEM_PROMPT = [
   "  - No audience input is required: use emit_outbound for one-way delivery.",
   "  - Input must be captured and validated structurally: use ask_audience or the provider-native structured audience tool identified in <rules>.",
   "  - Input is required without structural constraints: use discuss.",
-  "- Use emit_outbound only when <instruction> requires delivering content to an audience.",
+  "- Use emit_outbound only when <instruction> requires delivering content to an audience. Make a separate call for each required message, including replies to the user.",
   "- Delivery and input collection are separate obligations. When <instruction> requires both, perform both.",
   "- Audience-input tools return the audience's answer as their tool result. An input obligation is satisfied when that result is received.",
   "",
@@ -67,6 +67,7 @@ export function buildMissingReportRecoveryPrompt(
     "",
     "Continue the same assigned work:",
     "",
+    "- Check each delivery required by <instruction> against successful emit_outbound calls for that audience and content. If you wrote a requested reply only as assistant text, deliver it now. Do not repeat successful deliveries.",
     `- If every obligation is complete, call ${reportToolName}. Use the report tool schema for this assignment.`,
     "- If work remains, continue it before reporting completion.",
     "- If required audience input has not been received, follow the shared audience-interaction policy and continue after the interaction tool returns its result.",

@@ -11,6 +11,7 @@
  * so the run can be repeated with a larger workload or inspected with a heap
  * snapshot.
  */
+
 import { describe, expect, it } from "vitest";
 
 import {

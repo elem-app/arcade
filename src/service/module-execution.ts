@@ -10,6 +10,7 @@ import type { ArcadeLogger } from "../logging.js";
 import type { ArcRunId } from "../types/core.js";
 import {
   assertCallPayload,
+  isAbandonedCall,
   type HostCall,
   type HostCallAck,
   type HostCallRecord,
@@ -127,19 +128,11 @@ export class ModuleExecution {
     );
     const batches = new Map<HostModule, HostCallRecord[]>();
     for (const record of state.calls) {
-      if (this.#submitted.has(record.call.hostCallId)) continue;
-      // Unanswered trigger calls abandoned by selection have no live occurrence
-      // to restore. Their recorded facts remain available for replay.
-      if (
-        record.context.arcRunId === undefined &&
-        record.runtimeCallId === undefined &&
-        !record.effects.some(
-          (effect) =>
-            effect.hostCallOutcome.kind === "resolution" ||
-            effect.hostCallOutcome.kind === "failure",
-        )
-      )
+      if (isAbandonedCall(record)) {
+        this.#workContexts.delete(record.call.hostCallId);
         continue;
+      }
+      if (this.#submitted.has(record.call.hostCallId)) continue;
       const module = this.modules.get(record.call.module);
       if (!module?.submit)
         throw new Error(

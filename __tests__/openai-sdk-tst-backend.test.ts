@@ -1,9 +1,8 @@
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ZodType } from "zod/v4";
-
 import { describe, expect, it, vi } from "vitest";
+import type { ZodType } from "zod/v4";
 
 import type { RoutineDescriptor } from "../src/index.js";
 import {

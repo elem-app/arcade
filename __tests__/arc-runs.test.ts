@@ -1,31 +1,26 @@
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import {
-  createTestArcHost,
-  historyFor,
-  moduleHubFor,
-  userMessage,
-  workEventsFor,
-} from "./work-event-fixtures.js";
-
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toArcRef } from "@elem-app/arc/runtime";
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { assert, describe, expect, it, vi } from "vitest";
 
+import { renderAgentSemanticText } from "../src/service/semantic-text-renderer.js";
 import {
   DEFAULT_WORKER_ROLE,
   InMemoryArcHostStore,
   InMemoryReplayStore,
   JsonFileArcHostStore,
   arcRunKey,
+  probeRetention,
   taskId,
   type Dialog,
   type InstructionTask,
   type RoleWorker,
   type RoutineReport,
 } from "../src/testing.js";
+import { KeyedSerializer } from "../src/utils/keyed-serializer.js";
 import {
   StepDriver,
   advanceView,
@@ -39,6 +34,7 @@ import {
   expectSoleTrigger,
   type TriggerStep,
 } from "./arc-host-helpers.js";
+import { makeControlledTime } from "./controlled-time.js";
 import {
   ALICE_OWNER,
   ARC_RUN_ID,
@@ -50,17 +46,22 @@ import {
   makeArcHost,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { untilOwnership } from "./signals.js";
+import {
+  createTestArcHost,
+  historyFor,
+  moduleHubFor,
+  observeRuns,
+  uponPublication,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 import {
   drainLifecycle,
   recordAdvanceInputs,
   submitActivation,
 } from "./worker-hub-helpers.js";
-
-import { renderAgentSemanticText } from "../src/service/semantic-text-renderer.js";
-import { KeyedSerializer } from "../src/utils/keyed-serializer.js";
-import { makeControlledTime } from "./controlled-time.js";
 
 describe("Arc runs", () => {
   it.each(["memory", "json"] as const)(
@@ -73,6 +74,7 @@ describe("Arc runs", () => {
               dir: await mkdtemp(join(tmpdir(), "activation-identity-")),
             });
       const host = await createTestArcHost({ store });
+      const runWrites = observeRuns(host);
       workEventsFor(host).close();
       vi.spyOn(workEventsFor(host), "list").mockRejectedValue(
         new Error("WorkEvent reads unavailable"),
@@ -90,13 +92,13 @@ describe("Arc runs", () => {
           metadata: { principal: ALICE_OWNER },
         });
         let runId = "";
-        await waitFor(async () => {
+        await runWrites.until(async () => {
           const [view] = await host.listRunViews();
           if (view?.stage !== "actioning" || view.lifecycle !== "deflected")
             return false;
           runId = view.arcRunId;
           return true;
-        });
+        }, "run state");
         for (const count of [1, 2, 3]) {
           const channel = workerHub
             .submitInbound({
@@ -167,6 +169,7 @@ describe("Arc runs", () => {
       const host = await createTestArcHost({
         store: new InMemoryArcHostStore(),
       });
+      const runWrites = observeRuns(host);
       workEventsFor(host).close();
       await host.registerArc(
         "association",
@@ -176,7 +179,7 @@ describe("Arc runs", () => {
       );
       const release = deferred();
       let guards = 0;
-      let working = false;
+      const working = deferred();
       const { workerHub } = makeWorkerHub({
         arcHost: host,
         workers: {
@@ -194,7 +197,7 @@ describe("Arc runs", () => {
                 },
               };
             }
-            working = true;
+            working.resolve();
             await release.promise;
             return terminal === "completed"
               ? { outcome: "completed" }
@@ -208,13 +211,13 @@ describe("Arc runs", () => {
           metadata: { principal: ALICE_OWNER },
         });
         let runId = "";
-        await waitFor(async () => {
+        await runWrites.until(async () => {
           const [view] = await host.listRunViews();
           if (view?.stage !== "actioning" || view.lifecycle !== "deflected")
             return false;
           runId = view.arcRunId;
           return true;
-        });
+        }, "run state");
         for (const count of [1, 2]) {
           const channel = workerHub
             .submitInbound({
@@ -233,16 +236,18 @@ describe("Arc runs", () => {
             arcRunId: runId,
             reactivationCount: count,
           });
-          await waitFor(async () =>
-            count === 2
-              ? working
-              : (await host.getRunView(runId))?.stage === "actioning" &&
+          if (count === 2) await working.promise;
+          else
+            await runWrites.until(
+              async () =>
+                (await host.getRunView(runId))?.stage === "actioning" &&
                 (await host.listRunViews()).some(
                   (view) =>
                     view.stage === "actioning" &&
                     view.lifecycle === "deflected",
                 ),
-          );
+              "deflected",
+            );
         }
         const joinChannel = workerHub
           .submitInbound({
@@ -257,10 +262,13 @@ describe("Arc runs", () => {
           runChoice: { action: "join", arcRunId: runId },
         });
         release.resolve();
-        await waitFor(async () =>
-          (await host.listRunViews()).some(
-            (view) => view.stage === "actioning" && view.lifecycle === terminal,
-          ),
+        await runWrites.until(
+          async () =>
+            (await host.listRunViews()).some(
+              (view) =>
+                view.stage === "actioning" && view.lifecycle === terminal,
+            ),
+          "run state",
         );
         expect(await drainLifecycle(original)).toEqual([
           { kind: "activated", arcRunId: runId, reactivationCount: 0 },
@@ -390,7 +398,7 @@ describe("Arc runs", () => {
     const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
     const driver = await beginActivatedDriver(host, dialog);
     const id = driver.arcRunId;
-    let atCommit = false;
+    const atCommit = deferred();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -400,7 +408,7 @@ describe("Arc runs", () => {
       .spyOn(store, "putState")
       .mockImplementation(async (key, state) => {
         if (state.lifecycle === "completed") {
-          atCommit = true;
+          atCommit.resolve();
           await gate;
         }
         await putState(key, state);
@@ -428,11 +436,18 @@ describe("Arc runs", () => {
         };
         return terminal;
       });
-    await waitFor(() => atCommit);
+    await atCommit.promise;
     expect((await store.getState(arcRunKey(id)))?.lifecycle).toBe("active");
     const append = vi.spyOn(replayStore, "appendStep");
     const checkpoint = vi.spyOn(replayStore, "putCheckpoint");
-    const serialized = vi.spyOn(KeyedSerializer.prototype, "run");
+    const serializing = deferred();
+    const serialize = KeyedSerializer.prototype.run;
+    const serialized = vi
+      .spyOn(KeyedSerializer.prototype, "run")
+      .mockImplementation(function (this: KeyedSerializer<string>, key, task) {
+        if (key === id) serializing.resolve();
+        return serialize.call(this, key, task);
+      });
     const start = vi.spyOn(Runtime.prototype, "start");
     const readHistory = vi.spyOn(historyFor(host), "endCursor");
     let began = false;
@@ -441,7 +456,7 @@ describe("Arc runs", () => {
       return steps;
     });
     try {
-      await waitFor(() => serialized.mock.calls.some(([key]) => key === id));
+      await serializing.promise;
       expect(began).toBe(false);
       expect((await store.getState(arcRunKey(id)))?.lifecycle).toBe("active");
       release();
@@ -3025,7 +3040,7 @@ function Main() {
     });
 
     const arcRunId = await submitActivation(workerHub, "hi");
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
 
     expect(worker).toHaveBeenCalledTimes(1);
     const first = worker.mock.calls[0]![0] as InstructionTask;
@@ -3036,7 +3051,7 @@ function Main() {
         instructionCoverage: { [first.briefIds.join("+")]: "ignored" },
       },
     ]);
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "routine:finished",
       ),
@@ -3104,9 +3119,14 @@ function Main() {
     });
 
     const arcRunId = await submitActivation(workerHub, "hi");
-    await waitFor(() => worker.mock.calls.length === 1);
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "park continuation",
+    );
+    expect(worker).toHaveBeenCalledTimes(1);
     await workerHub.resume(arcRunId);
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
 
     expect(worker).toHaveBeenCalledTimes(2);
     for (const [task] of worker.mock.calls)

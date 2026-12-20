@@ -1,7 +1,6 @@
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toArcRef, toNodeRef } from "@elem-app/arc/runtime";
 import { describe, expect, it } from "vitest";
-import { createTestArcHost } from "./work-event-fixtures.js";
 
 import { RecordingRuntime } from "../src/service/replay-recorder.js";
 import {
@@ -13,6 +12,7 @@ import {
 import { beginActivatedDriver } from "./arc-host-helpers.js";
 import { GREET_SOURCE } from "./helpers.js";
 import { makeReplayHost, runToCompletion } from "./replay-helpers.js";
+import { createTestArcHost } from "./work-event-fixtures.js";
 
 function summarize(steps: readonly ReplayStep[]): string[] {
   return steps.map((step) => {

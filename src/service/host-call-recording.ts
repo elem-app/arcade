@@ -2,6 +2,7 @@ import type { ArcTraversalSet, HostCallBrief } from "@elem-app/arc/runtime";
 
 import {
   hostCallTraversal,
+  isSettledCall,
   type HostCallRecord,
   type HostModuleContext,
   type HostModuleState,
@@ -22,15 +23,7 @@ export function captureCalls(
     const existing = [...state.calls]
       .reverse()
       .find((record) => record.runtimeCallId === id);
-    if (
-      existing &&
-      !existing.effects.some(
-        (effect) =>
-          effect.hostCallOutcome.kind === "resolution" ||
-          effect.hostCallOutcome.kind === "failure",
-      )
-    )
-      continue;
+    if (existing && !isSettledCall(existing)) continue;
     added.push({
       call: { ...structuredClone(call), hostCallId: allocate() },
       context: structuredClone(context),

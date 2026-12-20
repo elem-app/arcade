@@ -1,11 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+
 import { LocalWorkerExecution } from "../src/backends/local-worker-execution.js";
 import type { CommandInput } from "../src/types/command.js";
-import { waitFor } from "./helpers.js";
+import { deferred } from "./helpers.js";
 
 function input(
   script: string,
@@ -103,28 +106,55 @@ describe("Local worker commands", () => {
   it("aborts owned descendants and drains direct-use shutdown", async () => {
     const execution = new LocalWorkerExecution({ killGraceMs: 20 });
     const controller = new AbortController();
-    const directory = await mkdtemp(join(tmpdir(), "arcade-descendant-"));
-    const pidFile = join(directory, "pid");
-    const descendant = `process.on("SIGTERM",()=>{}); require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(process.pid)); setInterval(()=>{},1000);`;
-    const pending = execution.command(
-      input(
-        `const {spawn}=require("node:child_process"); spawn(process.execPath,["-e",${JSON.stringify(descendant)}],{stdio:"inherit"});setInterval(()=>{},1000);`,
-        { signal: controller.signal },
-      ),
-    );
-    const rejected = expect(pending).rejects.toThrow("cancelled");
-    let descendantPid: number | undefined;
-    try {
-      await waitFor(async () => {
-        try {
-          descendantPid = Number(await readFile(pidFile, "utf8"));
-          return true;
-        } catch {
-          return false;
-        }
+    const ready = deferred<number>();
+    const closed = deferred();
+    const sockets = new Set<Socket>();
+    const listener = createServer((socket) => {
+      sockets.add(socket);
+      let line = "";
+      socket.setEncoding("utf8");
+      socket.on("error", ready.reject);
+      socket.on("data", (chunk) => {
+        line += chunk;
+        if (!line.includes("\n")) return;
+        const pid = Number(line);
+        if (!/^[1-9][0-9]*\n$/.test(line) || !Number.isSafeInteger(pid))
+          ready.reject(new Error("Invalid descendant PID"));
+        else ready.resolve(pid);
       });
+      socket.once("close", () => {
+        ready.reject(new Error("Descendant disconnected before sending PID"));
+        closed.resolve();
+      });
+    });
+    listener.maxConnections = 1;
+    const watchdog = setTimeout(
+      () => ready.reject(new Error("Descendant did not send its PID")),
+      4000,
+    );
+    try {
+      listener.listen(0, "127.0.0.1");
+      await once(listener, "listening");
+      const address = listener.address();
+      if (!address || typeof address === "string")
+        throw new Error("Missing loopback port");
+      const descendant = `process.on("SIGTERM",()=>{});const socket=require("node:net").connect(${address.port},"127.0.0.1",()=>socket.write(process.pid+"\\n"));setInterval(()=>{},1000);`;
+      const pending = execution.command(
+        input(
+          `const {spawn}=require("node:child_process"); spawn(process.execPath,["-e",${JSON.stringify(descendant)}],{stdio:"inherit"});setInterval(()=>{},1000);`,
+          { signal: controller.signal },
+        ),
+      );
+      const descendantPid = await Promise.race([
+        ready.promise,
+        pending.then(() => {
+          throw new Error("Command ended before descendant readiness");
+        }),
+      ]);
+      clearTimeout(watchdog);
+      const rejected = expect(pending).rejects.toThrow("cancelled");
       await execution.stop();
-      await rejected;
+      await Promise.all([rejected, closed.promise]);
       // A killed orphan can remain as a zombie until the OS reaps it.
       let state = "";
       try {
@@ -140,15 +170,10 @@ describe("Local worker commands", () => {
       expect(controller.signal.aborted).toBe(false);
       await expect(execution.command(input(""))).rejects.toThrow("stopped");
     } finally {
+      clearTimeout(watchdog);
+      for (const socket of sockets) socket.destroy();
+      listener.close();
       await execution.stop();
-      if (descendantPid) {
-        try {
-          process.kill(descendantPid, "SIGKILL");
-        } catch {
-          /* Already reaped. */
-        }
-      }
-      await rm(directory, { recursive: true, force: true });
     }
   });
 

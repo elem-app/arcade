@@ -4,8 +4,7 @@ import { toArcRef, toNodeRef } from "@elem-app/arc/runtime";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { userMessage } from "./work-event-fixtures.js";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   arcRunKey,
@@ -15,6 +14,7 @@ import {
   JsonFileArcHostStore,
   JsonFileReplayStore,
   JsonFileWorkEventStore,
+  probeRetention,
   RoutinePausedError,
   taskId,
   WorkEventService,
@@ -28,20 +28,23 @@ import {
   expectSoleDriver,
   expectSoleHandshake,
 } from "./arc-host-helpers.js";
+import { makeControlledTime } from "./controlled-time.js";
 import {
   ALICE_OWNER,
   collectAsync,
+  deferred,
   hostModule,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, untilOwnership } from "./signals.js";
 import {
   createTestArcHost,
   moduleHubFor,
+  uponPublication,
+  userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
-
-import { makeControlledTime } from "./controlled-time.js";
+import { observeCommits } from "./worker-hub-helpers.js";
 
 const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
 const source = (body: string, imports = "") =>
@@ -217,14 +220,17 @@ describe("committed control occurrences", () => {
         }),
         resolve: (value: boolean) => resolve(value),
       };
-      let handlerRun: ArcRunId | undefined;
+      let gateCallId: string | undefined;
+      const handling = deferred<ArcRunId>();
       await host.registerHostModule(
         "gate",
         hostModule(
           moduleHubFor(host),
           hmd.define({ check: () => hmd.Bool() }),
           async (_call, context) => {
-            handlerRun = context.arcRunId;
+            if (!context.arcRunId) throw new Error("Missing handler run");
+            gateCallId = _call.hostCallId;
+            handling.resolve(context.arcRunId);
             return held.promise;
           },
         ),
@@ -242,9 +248,26 @@ describe("committed control occurrences", () => {
           ),
         ),
       );
+      const delivery = deferred();
+      const moduleHub = moduleHubFor(host);
+      const enqueue = moduleHub.enqueueModuleEffect.bind(moduleHub);
+      vi.spyOn(moduleHub, "enqueueModuleEffect").mockImplementation(
+        (...args) => {
+          enqueue(...args);
+          if (
+            args[1].hostCallId === gateCallId &&
+            args[1].hostCallOutcome.kind === "resolution"
+          )
+            delivery.resolve();
+        },
+      );
       const activation = beginActivatedDriver(host, dialog);
       try {
-        await waitFor(() => handlerRun !== undefined);
+        const handlerRun = await handling.promise;
+        await uponPublication(
+          events,
+          async () => occurrences(await events.list(handlerRun)).length === 1,
+        );
         const stored = await events.list(handlerRun!);
         expect(stored[0]?.kind).toBe("run:started");
         expect(occurrences(stored)).toHaveLength(1);
@@ -256,10 +279,11 @@ describe("committed control occurrences", () => {
         held.resolve(true);
       }
       let driver = await activation;
-      await waitFor(async () => {
+      if (!driver.frontier.tasks.length) {
+        await delivery.promise;
         driver = (await driver.deliverEffects()).driver;
-        return driver.frontier.tasks.length > 0;
-      });
+      }
+      expect(driver.frontier.tasks.length).toBeGreaterThan(0);
       expect(occurrences(await events.list(driver.arcRunId))).toHaveLength(1);
       host.stop();
     },
@@ -418,7 +442,11 @@ describe("committed control occurrences", () => {
         ),
       ),
     );
-    const asks: { runId: ArcRunId; id: string; content: unknown }[] = [];
+    const asks = new CallLog<{
+      runId: ArcRunId;
+      id: string;
+      content: unknown;
+    }>();
     const { workerHub } = makeWorkerHub({
       arcHost: host,
       workers: {
@@ -465,7 +493,7 @@ describe("committed control occurrences", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => asks.length === 3);
+      await asks.reached(3);
       const runId = asks[0]!.runId;
       await collectAsync(
         workerHub.submitInbound({
@@ -476,7 +504,7 @@ describe("committed control occurrences", () => {
       );
       clock.advanceTo(1050);
       clock.fireDue();
-      await waitFor(() => asks.length === 4);
+      await asks.reached(4);
       const stored = await workerHub.listWorkEvents(runId);
       expect(occurrences(stored)).toEqual([
         expect.objectContaining({
@@ -779,6 +807,7 @@ describe("committed control occurrences", () => {
     const gate = new Promise<void>((done) => {
       release = done;
     });
+    const started = deferred();
     let calls = 0;
     const { workerHub, routineStore } = makeWorkerHub({
       arcHost: host,
@@ -786,11 +815,13 @@ describe("committed control occurrences", () => {
         "$default-worker": async (task) => {
           calls++;
           runId = task.arcRunId;
+          started.resolve();
           await gate;
           throw new RoutinePausedError();
         },
       },
     });
+    const commits = observeCommits(routineStore);
     try {
       await collectAsync(
         workerHub.submitInbound({
@@ -798,12 +829,19 @@ describe("committed control occurrences", () => {
           metadata: { principal: ALICE_OWNER },
         }),
       );
-      await waitFor(() => runId !== undefined);
+      await started.promise;
+      expect(runId).toBeDefined();
       await workerHub.requestPause(runId!);
       release();
-      await waitFor(
+      await commits.until(
         async () =>
           (await routineStore.getExecutionControl(runId!))?.status === "paused",
+        "execution control",
+      );
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.continuations,
+        1,
+        "park continuation",
       );
       clock.advanceTo(1100);
       clock.fireDue();
@@ -814,7 +852,8 @@ describe("committed control occurrences", () => {
       expect(await workerHub.resume(runId!)).toMatchObject({
         outcome: "resumed",
       });
-      await waitFor(
+      await uponPublication(
+        events,
         async () => occurrences(await events.list(runId!)).length === 1,
       );
       expect(calls).toBe(1);
@@ -975,7 +1014,8 @@ describe("committed control occurrences", () => {
         const resumed = await open();
         await beginDriver(resumed.host, runId!);
         await resumed.host.stop();
-        await waitFor(
+        await uponPublication(
+          resumed.events,
           async () =>
             occurrences(await resumed.events.list(runId!)).length === 1,
         );
@@ -994,7 +1034,8 @@ describe("committed control occurrences", () => {
         clock.fireDue();
         await drainModuleEffects(reconstructed.host, [resumedStep]);
         await reconstructed.host.stop();
-        await waitFor(
+        await uponPublication(
+          reconstructed.events,
           async () =>
             occurrences(await reconstructed.events.list(runId!)).length === 2,
         );
@@ -1084,9 +1125,9 @@ describe("committed control occurrences", () => {
           ),
         ),
       );
-      const asks: { id: string; runId: string }[] = [];
-      let returned = false;
-      let cancelled = false;
+      const asks = new CallLog<{ id: string; runId: string }>();
+      const returned = deferred();
+      const cancelled = deferred();
       const { workerHub, historyStore } = makeWorkerHub({
         arcHost: host,
         workers: {
@@ -1096,18 +1137,18 @@ describe("committed control occurrences", () => {
                 effects
                   .emit({ situation: { cause: "question" }, content })
                   .catch((error) => {
-                    if (content === "cancel") cancelled = true;
+                    if (content === "cancel") cancelled.resolve();
                     throw error;
                   }),
               ),
             );
-            returned = true;
+            returned.resolve();
             return { outcome: "completed" };
           },
         },
       });
       const write = historyStore.appendEntry.bind(historyStore);
-      let entered = false;
+      const entered = deferred();
       let release!: () => void;
       const gate = new Promise<void>((done) => {
         release = done;
@@ -1128,10 +1169,10 @@ describe("committed control occurrences", () => {
             metadata: { principal: ALICE_OWNER },
           }),
         );
-        await waitFor(() => asks.length === 2);
+        await asks.reached(2);
         historyStore.appendEntry = async (id, entry) => {
           if (entry.content === "answer") {
-            entered = true;
+            entered.resolve();
             await gate;
             if (outcome === "failed") throw new Error("answer write failed");
           }
@@ -1148,10 +1189,15 @@ describe("committed control occurrences", () => {
           (value) => ({ value }),
           (error) => ({ error }),
         );
-        await waitFor(() => entered);
+        await entered.promise;
         clock.advanceTo(1100);
         clock.fireDue();
-        await waitFor(() => cancelled);
+        await cancelled.promise;
+        await uponPublication(
+          events,
+          async () =>
+            occurrences(await events.list(asks[0]!.runId)).length === 1,
+        );
         expect(occurrences(await events.list(asks[0]!.runId))).toHaveLength(1);
         release();
         const result = await observed;
@@ -1161,11 +1207,19 @@ describe("committed control occurrences", () => {
             (entry) => entry.content === "answer",
           ),
         ).toBe(outcome === "accepted");
-        await waitFor(
+        await uponPublication(
+          events,
           async () =>
             occurrences(await events.list(asks[0]!.runId)).length === 1,
         );
-        await waitFor(() => returned);
+        await returned.promise;
+        await uponPublication(
+          events,
+          async () =>
+            (await events.list(asks[0]!.runId)).flatMap((e) =>
+              e.kind === "asks:invalidated" ? e.askIds : [],
+            ).length === 2,
+        );
         expect(
           (await events.list(asks[0]!.runId)).flatMap((event) =>
             event.kind === "asks:invalidated" ? event.askIds : [],

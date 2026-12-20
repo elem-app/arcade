@@ -1,8 +1,6 @@
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
-
 import { describe, expect, it } from "vitest";
 
 import type { Backend } from "../src/index.js";
@@ -18,9 +16,9 @@ import {
 import {
   collectAsync,
   makeArcHostWithSource,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
 import {
   recordAdvanceInputs,
   settleFirstRoutine,
@@ -236,7 +234,7 @@ describe("worker state", () => {
     });
 
     const { arcRunId } = await settleFirstRoutine(workerHub, routineStore);
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toMatchObject({
       reports: [{ error: "failed", code: "backend-error" }],
     });

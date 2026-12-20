@@ -233,6 +233,8 @@ type QueueEvent =
   | {
       kind: "host-step";
       hostStep: ArcHostStep;
+      /** Effects already queued at the start of this dispatch turn. */
+      drain?: Set<HostModuleEffect>;
       scope?: FrontierWorkScope;
       step: number;
       openedBy?: LapOpener;
@@ -314,6 +316,16 @@ type OutboundHandlerNode = {
   handlers?: Set<OutboundMessageHandler>;
 };
 
+type ProviderPark = {
+  control: Extract<
+    ExecutionControlState,
+    { status: "capacity-limited" | "transport-lost" }
+  >;
+  routine: RoutineState;
+  owned?: OwnedRoutine;
+  emitEvent: () => void;
+};
+
 type OwnedRoutine = {
   scope: FrontierWorkScope;
   routine: RoutineState;
@@ -324,6 +336,19 @@ type OwnedRoutine = {
   disposal?: Promise<void>;
   skipped?: Promise<TaskResult>;
   controlBeforeSuspension?: ExecutionControlState;
+  pauseOrigin?: PausedRoutineOrigin;
+  providerPark?: ProviderPark;
+  // A pause at the pre-run checkpoint leaves the last worker report unchanged.
+  lastWorkerSuspension?: RoutineReport["suspension"];
+};
+
+type ActionSlot = {
+  task: Task;
+  context: RoutineContext;
+  contextKey: string;
+  node: NodeInfo;
+  selected: ResolvedWorker;
+  result?: TaskResult;
 };
 
 type FrontierWorkScope = {
@@ -340,6 +365,11 @@ type FrontierWorkScope = {
   release?: Promise<readonly unknown[]>;
   released: boolean;
   dispatched: boolean;
+  /** In-memory task positions survive a live park until the combined report. */
+  slots?: ActionSlot[];
+  parking?: boolean;
+  /** Stop worker activity while the selected disposition advances this frontier. */
+  dispositionSelected?: boolean;
 };
 
 type AskResolverCommon = {
@@ -668,15 +698,7 @@ export class WorkerHubService {
       const continuation = this.#pausedContinuations.get(scope.arcRunId);
       if (continuation?.scope === scope)
         this.#pausedContinuations.delete(scope.arcRunId);
-      const askIds: string[] = [];
-      for (const [id, entry] of this.#askResolvers) {
-        if (entry.scope !== scope) continue;
-        this.#askResolvers.delete(id);
-        askIds.push(id);
-        entry.release();
-        entry.reject(new Error(scopeCancellationMessage(scope)));
-      }
-      this.#publishAskInvalidation(scope, askIds);
+      this.#publishAskInvalidation(scope, this.#rejectScopeAsks(scope));
       for (const owned of scope.routines.values()) {
         void this.#disposeOwnedRoutine(owned);
       }
@@ -726,14 +748,7 @@ export class WorkerHubService {
   ): string[] {
     if (scope.released || scope.superseded) return [];
     scope.superseded = true;
-    const askIds: string[] = [];
-    for (const [askId, entry] of this.#askResolvers) {
-      if (entry.scope !== scope) continue;
-      this.#askResolvers.delete(askId);
-      askIds.push(askId);
-      entry.release();
-      entry.reject(new Error(scopeCancellationMessage(scope)));
-    }
+    const askIds = this.#rejectScopeAsks(scope);
     this.#clearCapacityRetry(scope.arcRunId);
     const continuation = this.#pausedContinuations.get(scope.arcRunId);
     if (continuation?.frontier.frontierId === scope.frontierId)
@@ -777,6 +792,18 @@ export class WorkerHubService {
         message: String(error),
       }),
     );
+    return askIds;
+  }
+
+  #rejectScopeAsks(scope: FrontierWorkScope): string[] {
+    const askIds: string[] = [];
+    for (const [askId, entry] of this.#askResolvers) {
+      if (entry.scope !== scope) continue;
+      this.#askResolvers.delete(askId);
+      askIds.push(askId);
+      entry.release();
+      entry.reject(new Error(scopeCancellationMessage(scope)));
+    }
     return askIds;
   }
 
@@ -1039,6 +1066,7 @@ export class WorkerHubService {
   async #routeModuleEffects(
     arcRunId: ArcRunId,
     lap: LapState,
+    drain?: Set<HostModuleEffect>,
   ): Promise<QueueRouteCommands> {
     const scope = this.#workScopes.get(arcRunId);
     const prior = scope?.event;
@@ -1051,29 +1079,37 @@ export class WorkerHubService {
       (step.kind !== "action" && step.kind !== "trigger")
     )
       return { kind: "continue" };
-    const pending = (this.#moduleEffects.get(arcRunId) ?? []).filter(
-      (item) => !item.signal.aborted,
-    );
-    if (!pending.length) {
-      this.#moduleEffects.delete(arcRunId);
-      return { kind: "continue" };
-    }
-    this.#moduleEffects.set(arcRunId, pending);
     if ((await this.#executionControlFor(arcRunId)).status !== "running")
       return { kind: "continue" };
-    const index = pending.findIndex(({ effect, attemptedFrontierId }) => {
-      if (attemptedFrontierId === step.frontier.frontierId) return false;
-      if (step.kind === "trigger") return true;
-      const kind = effect.hostCallOutcome.kind;
-      return step.frontier.allowedMoves.includes(
-        kind === "interruption"
-          ? "interrupt"
-          : kind === "failure"
-            ? "poison"
-            : "proceed",
-      );
-    });
-    if (index < 0) return { kind: "continue" };
+    const pending = this.#moduleEffects.get(arcRunId);
+    if (!pending) return { kind: "continue" };
+    let index = 0;
+    while (index < pending.length) {
+      const { signal, effect, attemptedFrontierId } = pending[index]!;
+      const decision = signal.aborted
+        ? "discard"
+        : step.kind === "trigger"
+          ? "admit"
+          : this.#arcHost.actionEffectDecision(arcRunId, effect);
+      if (decision === "discard") {
+        pending.splice(index, 1);
+        continue;
+      }
+      if (
+        decision === "admit" &&
+        (!drain || drain.has(effect)) &&
+        attemptedFrontierId !== step.frontier.frontierId &&
+        !(
+          step.kind === "action" &&
+          scope.dispatched &&
+          effect.hostCallOutcome.kind === "resolution"
+        )
+      )
+        break;
+      index++;
+    }
+    if (!pending.length) this.#moduleEffects.delete(arcRunId);
+    if (index === pending.length) return { kind: "continue" };
     const delivery = pending.splice(index, 1)[0]!;
     if (delivery.signal.aborted) return { kind: "continue" };
     const invalidated =
@@ -1093,6 +1129,7 @@ export class WorkerHubService {
         ) {
           delivery.attemptedFrontierId = step.frontier.frontierId;
           pending.splice(index, 0, delivery);
+          if (drain) return { kind: "enqueue", events: [prior] };
           if (!scope.superseded)
             return {
               kind: "enqueue",
@@ -1104,6 +1141,7 @@ export class WorkerHubService {
           events: [
             {
               ...prior,
+              drain,
               scope: undefined,
               hostStep: next,
               step: prior.step + 1,
@@ -2521,8 +2559,23 @@ export class WorkerHubService {
     }
     const workScope = this.#scopeFor(event);
     lap.scope = workScope;
-    if (this.#moduleEffects.get(arcRunId)?.length)
+    const pending = this.#moduleEffects.get(arcRunId);
+    if (pending?.length) {
+      if (step.kind === "action" && !workScope.dispatched && !workScope.slots) {
+        event.drain ??= new Set(pending.map((item) => item.effect));
+        if (event.drain.size) {
+          const routed = await this.#routeModuleEffects(
+            arcRunId,
+            lap,
+            event.drain,
+          );
+          if (Array.isArray(routed) || routed.kind !== "continue")
+            return routed;
+        }
+      }
       this.#scheduleRun(arcRunId, [{ kind: "module-effects", arcRunId }]);
+    }
+    event.drain = undefined;
     const tasks = this.#dedupeTasks(frontier.tasks);
     if (tasks.length === 0)
       return this.#acceptFrontier(
@@ -2554,7 +2607,10 @@ export class WorkerHubService {
               stage: step.kind,
               frontier,
               scope: workScope,
-              tasks,
+              tasks:
+                workScope.slots
+                  ?.filter((slot) => slot.result)
+                  .map((slot) => slot.task) ?? tasks,
               results,
               step: event.step,
               submissionId: event.submissionId,
@@ -2628,6 +2684,7 @@ export class WorkerHubService {
     );
     if (
       !hasFailedResult &&
+      !event.results.some(isDispositionResult) &&
       event.results.some((result) => result.status === "queued")
     ) {
       const pausedTaskIndex = event.results.findIndex(
@@ -2660,6 +2717,21 @@ export class WorkerHubService {
           step: event.step,
           submissionId: event.submissionId,
         });
+        // An observer can resume as soon as the control event is published.
+        // Install the continuation for the entire batch before exposing it.
+        if (workScope?.slots) {
+          const parks = event.results.flatMap((result) =>
+            result.status === "queued"
+              ? (workScope.routines.get(result.routineId)?.providerPark ?? [])
+              : [],
+          );
+          if (parks.length) {
+            await this.#publishProviderParks(parks);
+          } else {
+            const first = workScope.routines.get(pausedResult.routineId)!;
+            await this.#publishPause(first.routine, first.pauseOrigin!, first);
+          }
+        }
       }
       return this.#acceptFrontier(
         event.arcRunId,
@@ -2670,6 +2742,7 @@ export class WorkerHubService {
     }
     this.#pausedContinuations.delete(event.arcRunId);
 
+    if (workScope) workScope.dispatched = false;
     const advanceInput = advanceInputFromResults(event.tasks, event.results);
     if (!advanceInput) {
       return this.#acceptFrontier(
@@ -2677,6 +2750,10 @@ export class WorkerHubService {
         lap,
         restYieldReason(event.frontier),
         event.frontier,
+        event.stage === "action" &&
+          this.#moduleEffects.get(event.arcRunId)?.length
+          ? [{ kind: "module-effects", arcRunId: event.arcRunId }]
+          : undefined,
       );
     }
 
@@ -2878,7 +2955,7 @@ export class WorkerHubService {
     } finally {
       const owned = workScope?.routines.get(routine.id);
       if (owned) owned.active = false;
-      if (scopeCancelled(workScope)) this.#routineWorkers.delete(routine.id);
+      if (workerCancelled(workScope)) this.#routineWorkers.delete(routine.id);
     }
   }
 
@@ -2887,15 +2964,11 @@ export class WorkerHubService {
     contextKeys: Readonly<Record<string, string>>,
     workScope?: FrontierWorkScope,
   ): Promise<TaskResult[]> {
+    if (workScope?.slots)
+      return this.#dispatchAction(workScope, workScope.slots);
     const results: TaskResult[] = [];
     const seen = new Set<string>();
-    const entries: Array<{
-      task: Task;
-      context: RoutineContext;
-      contextKey: string;
-      node: NodeInfo;
-      selected: ResolvedWorker;
-    }> = [];
+    const entries: ActionSlot[] = [];
     for (const task of tasks) {
       if (scopeCancelled(workScope)) break;
       const id = taskId(task);
@@ -2917,6 +2990,10 @@ export class WorkerHubService {
       if (scopeCancelled(workScope)) break;
       const selected = this.#selectWorker(task);
       entries.push({ task, context, contextKey, node, selected });
+    }
+    if (workScope?.stage === "action" && entries.length > 1) {
+      workScope.slots = entries;
+      return this.#dispatchAction(workScope, entries);
     }
     for (const entry of entries) {
       if (scopeCancelled(workScope)) break;
@@ -2945,6 +3022,122 @@ export class WorkerHubService {
       ),
     );
     return results;
+  }
+
+  /** Run independent worker contexts concurrently and hand back one ordered result set. */
+  async #dispatchAction(
+    scope: FrontierWorkScope,
+    slots: ActionSlot[],
+  ): Promise<TaskResult[]> {
+    const queues = new Map<Worker, Map<string, ActionSlot[]>>();
+    for (const slot of slots) {
+      if (slot.result && slot.result.status !== "queued") continue;
+      const worker = slot.selected.worker;
+      const contexts = queues.get(worker) ?? new Map<string, ActionSlot[]>();
+      queues.set(worker, contexts);
+      const queue = contexts.get(slot.contextKey) ?? [];
+      contexts.set(slot.contextKey, queue);
+      queue.push(slot);
+    }
+    scope.parking = false;
+    let decide!: () => void;
+    const decision = new Promise<void>((resolve) => {
+      decide = resolve;
+    });
+    const run = async (queue: ActionSlot[]) => {
+      for (const slot of queue) {
+        if (workerCancelled(scope) || scope.parking) return;
+        const result =
+          slot.result?.status === "queued"
+            ? await this.#resumeSlot(scope, slot, slot.result.routineId)
+            : await this.#persistAndRunTask(
+                slot.task,
+                slot.context,
+                slot.contextKey,
+                slot.node,
+                slot.selected,
+                scope,
+              );
+        if (workerCancelled(scope)) return;
+        slot.result = result;
+        if (isDispositionResult(result)) {
+          scope.dispositionSelected = true;
+          this.#publishAskInvalidation(scope, this.#rejectScopeAsks(scope));
+          decide();
+          return;
+        }
+        if (result.status === "queued") scope.parking = true;
+      }
+    };
+    const all = Promise.all(
+      [...queues.values()].flatMap((contexts) =>
+        Array.from(contexts.values(), run),
+      ),
+    ).then(() => {});
+    // A connector can require cancellation before its assignment returns.
+    // Forward the selected disposition without waiting for peers.
+    this.#trackTaskInvocation(all);
+    await Promise.race([all, decision]);
+    if (scopeCancelled(scope)) return [];
+    const results = slots.flatMap((slot) => (slot.result ? [slot.result] : []));
+    if (
+      scope.dispositionSelected ||
+      results.some(
+        (r) => r.status === "finished" && r.report.error === "failed",
+      )
+    ) {
+      // Suspended peers have already returned and cannot observe cancellation.
+      // Retire them without waiting on backend disposal or delaying the report.
+      for (const owned of scope.routines.values()) {
+        if (owned.active || !(owned.pauseOrigin || owned.providerPark))
+          continue;
+        void this.#disposeOwnedRoutine(owned);
+        this.#trackTaskInvocation(
+          this.#skipSupersededRoutine(owned).then(
+            () => {},
+            (error: unknown) =>
+              this.#logger.info("worker_hub.interruption.cleanup_failed", {
+                arcRunId: scope.arcRunId,
+                routineId: owned.routine.id,
+                message: String(error),
+              }),
+          ),
+        );
+      }
+      scope.parking = false;
+    }
+    if (!scope.parking)
+      await this.#reconcilePauseRequestedIfQuiescent(scope.arcRunId);
+    return results;
+  }
+
+  async #resumeSlot(
+    scope: FrontierWorkScope,
+    slot: ActionSlot,
+    routineId: string,
+  ): Promise<TaskResult> {
+    const owned = scope.routines.get(routineId);
+    if (
+      !owned ||
+      this.#routineWorkers.get(routineId)?.contextKey !== slot.contextKey
+    )
+      throw new Error("Queued routine lost its worker context.");
+    const { routine } = owned;
+    owned.pauseOrigin = undefined;
+    owned.providerPark = undefined;
+    routine.status = "running";
+    routine.error = undefined;
+    routine.updatedAt = new Date().toISOString();
+    await this.#saveRoutine(routine);
+    return this.#runRoutine(
+      routine,
+      slot.context,
+      slot.contextKey,
+      slot.node,
+      slot.selected,
+      owned,
+      { resume: true },
+    );
   }
 
   #selectWorker(task: Task): ResolvedWorker {
@@ -3031,7 +3224,7 @@ export class WorkerHubService {
           try {
             if (
               owned &&
-              (scopeCancelled(workScope) ||
+              (workerCancelled(workScope) ||
                 (workScope?.stage === "trigger" &&
                   !this.#triggerWorkCurrent(
                     workScope.arcRunId,
@@ -3048,12 +3241,12 @@ export class WorkerHubService {
             );
             try {
               const paused = await this.#pauseRequested(routine.arcRunId);
-              if (scopeCancelled(workScope) && owned) {
+              if (workerCancelled(workScope) && owned) {
                 return this.#skipSupersededRoutine(owned);
               }
               if (paused) {
                 await this.#markRoutinePaused(routine, "routine-start", owned);
-                if (scopeCancelled(workScope) && owned)
+                if (workerCancelled(workScope) && owned)
                   return this.#skipSupersededRoutine(owned);
                 return { status: "queued", routineId: routine.id };
               }
@@ -3061,24 +3254,23 @@ export class WorkerHubService {
               // Preparation shares the context serializer with invocation and
               // continuity writes; independent contexts can prepare concurrently.
               context = await this.#prepareRoutineContext(context);
-              if (this.#unusableWorkers.has(selected.worker))
-                throw new Error(
-                  "Worker resource release failed; this worker cannot be reused.",
-                );
               // Resumption consumes live provider state retained by this worker.
               if (!owned)
                 throw new Error("Routine invocation has no frontier owner.");
-              if (scopeCancelled(workScope))
+              if (workerCancelled(workScope))
                 return this.#skipSupersededRoutine(owned);
+              if (options.resume) {
+                context = {
+                  ...context,
+                  routineResume: routineResumeFor(owned.lastWorkerSuspension),
+                };
+              }
               const input: RoutineInput = {
                 routine: describeRoutine(routine, contextKey),
                 context,
                 effects: scope.effects,
                 diagnostics,
               };
-              if (scopeCancelled(workScope) && owned) {
-                return this.#skipSupersededRoutine(owned);
-              }
               if (this.#unusableWorkers.has(selected.worker))
                 throw new Error(
                   "Worker resource release failed; this worker cannot be reused.",
@@ -3105,6 +3297,7 @@ export class WorkerHubService {
                 diagnostics,
                 backend,
               );
+              owned.lastWorkerSuspension = report.suspension;
             } finally {
               scope.dispose();
             }
@@ -3116,7 +3309,7 @@ export class WorkerHubService {
         },
       );
       if ("status" in report) return report;
-      if (scopeCancelled(workScope) && owned) {
+      if (workerCancelled(workScope) && owned) {
         this.#logger.info("worker_hub.routine.superseded", {
           routineId: routine.id,
           arcRunId: routine.arcRunId,
@@ -3133,7 +3326,7 @@ export class WorkerHubService {
       this.#applyBackendDetails(routine, report);
       if (report.suspension === "paused") {
         await this.#markRoutinePaused(routine, "in-turn", owned);
-        if (scopeCancelled(workScope) && owned)
+        if (workerCancelled(workScope) && owned)
           return this.#skipSupersededRoutine(owned);
         return { status: "queued", routineId: routine.id };
       }
@@ -3146,7 +3339,7 @@ export class WorkerHubService {
           reason,
           owned,
         );
-        if (scopeCancelled(workScope) && owned)
+        if (workerCancelled(workScope) && owned)
           return this.#skipSupersededRoutine(owned);
         return { status: "queued", routineId: routine.id };
       }
@@ -3159,7 +3352,7 @@ export class WorkerHubService {
           reason,
           owned,
         );
-        if (scopeCancelled(workScope) && owned)
+        if (workerCancelled(workScope) && owned)
           return this.#skipSupersededRoutine(owned);
         return { status: "queued", routineId: routine.id };
       }
@@ -3180,6 +3373,8 @@ export class WorkerHubService {
           : undefined;
       routine.updatedAt = new Date().toISOString();
       await this.#saveRoutine(routine);
+      if (workerCancelled(workScope) && owned)
+        return this.#skipSupersededRoutine(owned);
       this.#emitRoutineEvent(
         routine,
         backend,
@@ -3203,13 +3398,16 @@ export class WorkerHubService {
         error: routine.error,
         backendDetails: routine.backendDetails,
       });
-      await this.#reconcilePauseRequestedIfQuiescent(routine.arcRunId);
+      // A completed slot may be the last running worker of a parking batch.
+      // The batch decides whether to publish a pause with a continuation.
+      if (!workScope?.slots)
+        await this.#reconcilePauseRequestedIfQuiescent(routine.arcRunId);
       return { status: "finished", routineId: routine.id, report };
     } catch (error) {
       this.#routineWorkers.delete(routine.id);
       // A failed backend disposal must still terminate the old routine's
       // local record; otherwise it remains a false running/resume owner.
-      if (scopeCancelled(workScope) && owned)
+      if (workerCancelled(workScope) && owned)
         await this.#skipSupersededRoutine(owned);
       throw error;
     } finally {
@@ -3220,7 +3418,7 @@ export class WorkerHubService {
           await this.#clearSupersededControl(owned);
       }
       if (
-        scopeCancelled(workScope) ||
+        workerCancelled(workScope) ||
         routine.status === "finished" ||
         routine.status === "skipped"
       ) {
@@ -3367,7 +3565,7 @@ export class WorkerHubService {
     const emitOutbound = async (
       message: OutboundMessageInput,
     ): Promise<string | void> => {
-      if (scopeCancelled(workScope))
+      if (workerCancelled(workScope))
         throw new Error(scopeCancellationMessage(workScope));
       if (
         message.metadata &&
@@ -3431,7 +3629,7 @@ export class WorkerHubService {
         registerAsk(askId, entry);
         void this.#emit(outbound, workScope)
           .then(() => {
-            if (scopeCancelled(workScope)) return;
+            if (workerCancelled(workScope)) return;
             this.#emitBlockedEvent(routine, backend, node, {
               kind: "blocked:question",
               audience: audienceName,
@@ -3450,7 +3648,7 @@ export class WorkerHubService {
     const requestPermission: RoutineEffects["requestPermission"] = async (
       request,
     ) => {
-      if (scopeCancelled(workScope))
+      if (workerCancelled(workScope))
         throw new Error(scopeCancellationMessage(workScope));
       const askId = allocateAskId();
       const outbound: OutboundMessage = {
@@ -3499,7 +3697,7 @@ export class WorkerHubService {
         registerAsk(askId, entry);
         void this.#emit(outbound, workScope)
           .then(() => {
-            if (scopeCancelled(workScope)) return;
+            if (workerCancelled(workScope)) return;
             this.#emitBlockedEvent(routine, backend, node, {
               kind: "blocked:permission",
               audience: PERMISSION_APPROVER_AUDIENCE,
@@ -3527,9 +3725,9 @@ export class WorkerHubService {
           this.#appendRoutineUsageEvent(routine, backend, node, tokenUsage);
         },
         checkSignal: async () => {
-          if (scopeCancelled(workScope)) return { kind: "cancel" };
+          if (workerCancelled(workScope)) return { kind: "cancel" };
           const paused = await this.#pauseRequested(routine.arcRunId);
-          if (scopeCancelled(workScope)) return { kind: "cancel" };
+          if (workerCancelled(workScope)) return { kind: "cancel" };
           return paused ? { kind: "pause" } : undefined;
         },
       },
@@ -3619,7 +3817,8 @@ export class WorkerHubService {
     message: OutboundMessage,
     scope?: FrontierWorkScope,
   ): Promise<void> {
-    if (scopeCancelled(scope)) throw new Error(scopeCancellationMessage(scope));
+    if (workerCancelled(scope))
+      throw new Error(scopeCancellationMessage(scope));
     await this.#drainQueue(
       [{ kind: "connector-outbound", message, scope }],
       "background",
@@ -3630,7 +3829,8 @@ export class WorkerHubService {
     message: OutboundMessage,
     scope?: FrontierWorkScope,
   ): Promise<void> {
-    if (scopeCancelled(scope)) throw new Error(scopeCancellationMessage(scope));
+    if (workerCancelled(scope))
+      throw new Error(scopeCancellationMessage(scope));
     this.#logger.info("worker_hub.outbound.emitted", {
       domain: "messaging",
       arcRunId: message.arcRunId,
@@ -3654,7 +3854,8 @@ export class WorkerHubService {
       },
       content: outboundContentToDialogText(message.content),
     });
-    if (scopeCancelled(scope)) throw new Error(scopeCancellationMessage(scope));
+    if (workerCancelled(scope))
+      throw new Error(scopeCancellationMessage(scope));
     await this.#dispatchOutbound(message);
   }
 
@@ -3733,7 +3934,7 @@ export class WorkerHubService {
     } catch (error) {
       if (
         entry.isOwnerLive() &&
-        !scopeCancelled(entry.scope) &&
+        !workerCancelled(entry.scope) &&
         this.#lifecycle === "started" &&
         !this.#askResolvers.has(askId)
       ) {
@@ -3748,7 +3949,7 @@ export class WorkerHubService {
 
     if (
       !entry.isOwnerLive() ||
-      scopeCancelled(entry.scope) ||
+      workerCancelled(entry.scope) ||
       this.#lifecycle !== "started"
     ) {
       if (entry.scope) this.#publishAskInvalidation(entry.scope, [askId]);
@@ -4110,7 +4311,7 @@ export class WorkerHubService {
         ExecutionControlState,
         { status: "pauseRequested" | "paused" }
       > =
-        runningRoutines.length > 0
+        runningRoutines.length > 0 || this.#workScopes.get(arcRunId)?.parking
           ? {
               arcRunId,
               status: "pauseRequested",
@@ -4297,10 +4498,6 @@ export class WorkerHubService {
       : existing.status === "paused"
         ? existing.pausedRoutineId
         : parkedRoutineId(existing);
-    const parkedRoutineOrigin =
-      !rebuild && existing.status === "paused"
-        ? existing.pausedRoutineOrigin
-        : undefined;
 
     this.#logger.info("worker_hub.pause.resumed", { arcRunId });
 
@@ -4314,12 +4511,13 @@ export class WorkerHubService {
     });
     if (continuation?.scope && scopeCancelled(continuation.scope))
       return { outcome: "resumed", control: executionControlView(running) };
-    if (resumeRoutineId) {
-      await this.#resumeParkedRoutine(
-        resumeRoutineId,
-        parkedRoutineOrigin,
-        continuation,
-      );
+    const scope = continuation?.scope;
+    if (scope?.slots && scope.event) {
+      this.#pausedContinuations.delete(arcRunId);
+      scope.dispatched = false;
+      this.#scheduleRun(arcRunId, [{ ...scope.event, openedBy: "resume" }]);
+    } else if (resumeRoutineId) {
+      await this.#resumeParkedRoutine(resumeRoutineId, continuation);
     } else {
       // The rebuild step. Without live work, routines no execution owns are
       // retired before `begin` rebuilds the run from durable state; with live
@@ -4395,11 +4593,28 @@ export class WorkerHubService {
   }
 
   async #pauseRequested(arcRunId: ArcRunId): Promise<boolean> {
+    if (this.#workScopes.get(arcRunId)?.parking) return true;
     const control = await this.#executionControlFor(arcRunId);
     return control.status !== "running";
   }
 
   async #markRoutinePaused(
+    routine: RoutineState,
+    origin: PausedRoutineOrigin,
+    owned?: OwnedRoutine,
+  ): Promise<void> {
+    if (owned?.scope.slots) {
+      owned.scope.parking = true;
+      owned.pauseOrigin = origin;
+      routine.status = "paused";
+      routine.updatedAt = new Date().toISOString();
+      await this.#saveRoutine(routine);
+      return;
+    }
+    await this.#publishPause(routine, origin, owned);
+  }
+
+  async #publishPause(
     routine: RoutineState,
     origin: PausedRoutineOrigin,
     owned?: OwnedRoutine,
@@ -4486,12 +4701,6 @@ export class WorkerHubService {
           node,
           capacityReason,
         ),
-      {
-        retryable: isTransientCapacity(capacityReason.reason),
-        ...(capacityReason.retryAfterMs !== undefined
-          ? { retryAfterMs: capacityReason.retryAfterMs }
-          : {}),
-      },
       owned,
     );
   }
@@ -4521,34 +4730,54 @@ export class WorkerHubService {
           node,
           transportReason,
         ),
-      // A transport loss is always retryable (no hard variant) and carries no
-      // provider retry-after, so recovery is pure backoff.
-      { retryable: true },
       owned,
     );
   }
 
-  /**
-   * Shared park mechanism for both sibling parks. Persists the durable park
-   * control, marks the routine parked, and emits its routine outcome. It then
-   * schedules bounded auto-retry unless the user requested pause, and announces
-   * the readable control park. Callers supply the control, routine event, and
-   * retry policy (`retryable`, optional `retryAfterMs`).
-   */
   async #parkRoutine(
     routine: RoutineState,
-    control: Extract<
-      ExecutionControlState,
-      { status: "capacity-limited" | "transport-lost" }
-    >,
+    control: ProviderPark["control"],
     emitEvent: () => void,
-    retry: { retryable: boolean; retryAfterMs?: number },
     owned?: OwnedRoutine,
   ): Promise<void> {
-    // A park takes precedence over any pending pause-request as the run's durable
-    // reason for not advancing, and its pointer is the only handle resume() has.
-    // But remember whether the user had asked to pause: if so, the run is left
-    // parked for a human and is NOT auto-retried, honoring the pause intent.
+    const park = { routine, control, emitEvent, owned };
+    if (owned?.scope.slots) {
+      owned.scope.parking = true;
+      owned.providerPark = park;
+      routine.status = control.status;
+      routine.updatedAt = control.updatedAt;
+      await this.#saveRoutine(routine);
+      return;
+    }
+    await this.#publishProviderParks([park]);
+  }
+
+  /** Resume covers the whole run. A hard limit wins, then the longest delay. */
+  async #publishProviderParks(parks: ProviderPark[]): Promise<void> {
+    let selected = parks[0]!;
+    const { arcRunId } = selected.routine;
+    const attempt = (this.#capacityRetries.get(arcRunId)?.attempts ?? 0) + 1;
+    let delayMs: number | undefined = 0;
+    for (const park of parks) {
+      const { control } = park;
+      const capacity =
+        control.status === "capacity-limited"
+          ? control.capacityReason
+          : undefined;
+      if (capacity && !isTransientCapacity(capacity.reason)) {
+        selected = park;
+        delayMs = undefined;
+        break;
+      }
+      const delay = this.#capacityRetryDelayMs(capacity?.retryAfterMs, attempt);
+      if (delay > delayMs) {
+        selected = park;
+        delayMs = delay;
+      }
+    }
+    const { routine, control, owned } = selected;
+    // Publish one run control and all routine events. A pending manual pause
+    // still suppresses automatic resume.
     const pauseDesired = await this.#controlMutations.run(
       routine.arcRunId,
       async () => {
@@ -4560,11 +4789,13 @@ export class WorkerHubService {
           await this.#clearSupersededControlUnderMutation(owned);
           return undefined;
         }
-        routine.status = control.status;
-        routine.updatedAt = control.updatedAt;
-        await this.#saveRoutine(routine);
-        if (scopeCancelled(owned?.scope)) return undefined;
-        emitEvent();
+        if (!owned?.scope.slots) {
+          routine.status = control.status;
+          routine.updatedAt = control.updatedAt;
+          await this.#saveRoutine(routine);
+          if (scopeCancelled(owned?.scope)) return undefined;
+        }
+        for (const park of parks) park.emitEvent();
         this.#appendWorkEvent(() =>
           control.status === "capacity-limited"
             ? {
@@ -4599,8 +4830,7 @@ export class WorkerHubService {
       });
       return;
     }
-    if (!scopeCancelled(owned?.scope))
-      this.#scheduleRetry(routine.arcRunId, retry);
+    if (delayMs !== undefined) this.#scheduleRetry(arcRunId, attempt, delayMs);
   }
 
   /**
@@ -4609,16 +4839,9 @@ export class WorkerHubService {
    * `token usage limit`) is never retried — it would only re-block. Backoff uses
    * the provider `retryAfterMs` when present, else exponential off the base.
    */
-  #scheduleRetry(
-    arcRunId: ArcRunId,
-    { retryable, retryAfterMs }: { retryable: boolean; retryAfterMs?: number },
-  ): void {
+  #scheduleRetry(arcRunId: ArcRunId, attempts: number, delayMs: number): void {
     if (!this.#capacityRetry.enabled) return;
-    if (!retryable) return;
-
-    const prior = this.#capacityRetries.get(arcRunId);
-    prior?.cancel();
-    const attempts = (prior?.attempts ?? 0) + 1;
+    this.#capacityRetries.get(arcRunId)?.cancel();
     if (attempts > this.#capacityRetry.maxAttempts) {
       this.#capacityRetries.set(arcRunId, { attempts, cancel: () => {} });
       this.#logger.info("worker_hub.routine.park.retry_exhausted", {
@@ -4628,7 +4851,6 @@ export class WorkerHubService {
       return;
     }
 
-    const delayMs = this.#capacityRetryDelayMs(retryAfterMs, attempts);
     const nextAttemptAt = new Date(Date.now() + delayMs).toISOString();
     const cancel = this.#capacityRetry.schedule(() => {
       void this.#resumeRun(arcRunId, { auto: true }).catch((error: unknown) => {
@@ -4668,19 +4890,17 @@ export class WorkerHubService {
 
   #resumeParkedRoutine(
     routineId: string,
-    origin: PausedRoutineOrigin | undefined,
     continuation?: PausedRoutineContinuation,
   ): Promise<void> {
     return this.#trackTaskInvocation(
       this.#submissionOperation(continuation?.submissionId, () =>
-        this.#prepareParkedRoutine(routineId, origin, continuation),
+        this.#prepareParkedRoutine(routineId, continuation),
       ),
     );
   }
 
   async #prepareParkedRoutine(
     routineId: string,
-    origin: PausedRoutineOrigin | undefined,
     continuation?: PausedRoutineContinuation,
   ): Promise<void> {
     const routine = await this.#routineStore.getRoutine(routineId);
@@ -4730,13 +4950,6 @@ export class WorkerHubService {
     const context = await this.#prepareRoutineContext({
       workspacePath: runContext.workspacePath,
       workspaceBundle: runContext.workspaceBundle,
-      // Invoke the same assignment on its selected worker with the same routine
-      // identity. The worker owns retaining and resuming provider execution state.
-      routineResume: wasPark
-        ? undefined
-        : origin === "routine-start"
-          ? { delivery: "fresh-start" }
-          : { delivery: "continue" },
     });
     const invocation = this.#submissionOperation(
       continuation?.submissionId,
@@ -5057,6 +5270,20 @@ export class WorkerHubService {
     input: CreateWorkEventInput | (() => CreateWorkEventInput),
   ): void {
     this.#workEvents.publish(input);
+  }
+}
+
+function routineResumeFor(
+  suspension: RoutineReport["suspension"],
+): RoutineContext["routineResume"] {
+  switch (suspension) {
+    case undefined:
+      return { delivery: "fresh-start" };
+    case "paused":
+      return { delivery: "continue" };
+    case "capacity-limited":
+    case "transport-lost":
+      return undefined;
   }
 }
 
@@ -5384,9 +5611,16 @@ function scopeCancelled(scope: FrontierWorkScope | undefined): boolean {
   return scope !== undefined && (scope.released || scope.superseded);
 }
 
+/** A disposition ends worker activity before the frontier itself is retired. */
+function workerCancelled(scope: FrontierWorkScope | undefined): boolean {
+  return scopeCancelled(scope) || scope?.dispositionSelected === true;
+}
+
 function scopeCancellationMessage(
   scope: FrontierWorkScope | undefined,
 ): string {
+  if (scope?.dispositionSelected)
+    return "A worker disposition ended this batch.";
   return scope?.superseded
     ? "Run interruption superseded this frontier."
     : "Action execution was released.";

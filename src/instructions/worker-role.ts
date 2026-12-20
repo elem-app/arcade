@@ -105,9 +105,7 @@ export function buildInstructionTaskFromBriefs(args: {
     throw new Error("Cannot build an instruction task without briefs.");
   }
   const sourceRef = instructionTaskSourceRef(args.items);
-  // The Arc runtime batches instruction briefs only when their effective
-  // instruction host params match, so the first item carries the shared
-  // worker-role metadata for the whole batch.
+  // The caller groups applications by source, role and ordered tool list.
   const sharedInstruction = first.instruction;
   const guidance = args.items.map(({ brief }) => brief.guidance ?? null);
   return {

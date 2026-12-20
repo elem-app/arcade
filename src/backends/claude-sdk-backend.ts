@@ -13,16 +13,16 @@ import {
   type WarmQuery,
 } from "@anthropic-ai/claude-agent-sdk";
 import * as z from "zod/v4";
-import type { PermissionGrants } from "./managed-worker-tools.js";
-import { PermissionGrantCache } from "./permission-grant-cache.js";
-import { PreparedStartPool } from "./prepared-start-pool.js";
 
 import {
   createArcadeLogger,
   previewLogValue,
   type ArcadeLogger,
 } from "../logging.js";
-import { modelReportContract } from "../service/semantic-schema.js";
+import {
+  modelReportContract,
+  semanticReportSchema,
+} from "../service/semantic-schema.js";
 import {
   INSTRUCTION_EXECUTION_BOUNDARY_RULES,
   OBSERVATION_EXECUTION_RULES,
@@ -73,6 +73,7 @@ import {
   type ResolveClaudeContinuityIdentity,
 } from "./continuity.js";
 import { LocalWorkerExecution } from "./local-worker-execution.js";
+import type { PermissionGrants } from "./managed-worker-tools.js";
 import {
   answersForQuestionForm,
   appendManagedWorkerToolDiagnostic,
@@ -95,6 +96,8 @@ import {
   WORKER_INTERACTION_SYSTEM_PROMPT,
   type ManagedWorkerToolContext,
 } from "./managed-worker-tools.js";
+import { PermissionGrantCache } from "./permission-grant-cache.js";
+import { PreparedStartPool } from "./prepared-start-pool.js";
 
 export const DEFAULT_CLAUDE_SDK_MODEL = "claude-opus-4-7";
 const DEFAULT_CLAUDE_SDK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -340,6 +343,13 @@ class AsyncSdkUserMessageQueue implements AsyncIterable<SDKUserMessage> {
   }
 }
 
+// The in-process MCP server and its report schema belong to one SDK query.
+function reportSchemaKey(task?: Task): string {
+  return task?.kind === "semantic"
+    ? JSON.stringify(semanticReportSchema(task))
+    : "instruction";
+}
+
 class ClaudeSdkLiveSession {
   readonly sessionKey: string;
   readonly cwd: string;
@@ -349,7 +359,7 @@ class ClaudeSdkLiveSession {
   readonly #query: Query;
   readonly #iterator: AsyncIterator<SDKMessage>;
   #model: string;
-  #reportSchemaKey: string;
+  readonly reportSchemaKey: string;
   #closed = false;
   #tail: Promise<void> = Promise.resolve();
   signal: RoutineSignal | undefined;
@@ -378,38 +388,8 @@ class ClaudeSdkLiveSession {
     this.#query = input.query;
     this.#iterator = input.query[Symbol.asyncIterator]();
     this.#model = input.model;
-    this.#reportSchemaKey = JSON.stringify(
-      modelReportContract(input.task).jsonSchema,
-    );
+    this.reportSchemaKey = reportSchemaKey(input.task);
     this.owner = input.owner;
-  }
-
-  async bindReportSchema(
-    task: Task,
-    externalTools: readonly ExternalWorkerTool[],
-  ): Promise<void> {
-    const key = JSON.stringify(modelReportContract(task).jsonSchema);
-    if (key === this.#reportSchemaKey) return;
-    // The SDK retains an existing in-process server by name. Disconnect it
-    // before installing the current assignment's schema on the same session.
-    this.#reportSchemaKey = "";
-    const removed = await this.#query.setMcpServers({});
-    if (Object.keys(removed.errors).length)
-      throw new Error(
-        `Claude report schema removal failed: ${JSON.stringify(removed.errors)}`,
-      );
-    const result = await this.#query.setMcpServers({
-      [WORKER_MCP_SERVER_NAME]: buildClaudeSdkMcpServer(
-        this.holder,
-        externalTools,
-        task,
-      ),
-    });
-    if (Object.keys(result.errors).length)
-      throw new Error(
-        `Claude report schema binding failed: ${JSON.stringify(result.errors)}`,
-      );
-    this.#reportSchemaKey = key;
   }
 
   async setModel(model: string): Promise<void> {
@@ -1278,10 +1258,6 @@ export class ClaudeSdkWorker implements Worker {
       await session.runExclusive(async () => {
         session!.holder.current = workerCtx;
         try {
-          await session!.bindReportSchema(
-            routine.task,
-            this.#options.externalTools ?? [],
-          );
           await session!.setModel(model);
           if (this.#stopped) {
             signal = { kind: "cancel" };
@@ -1534,7 +1510,10 @@ export class ClaudeSdkWorker implements Worker {
     ]);
     const existing = this.#liveSessions.get(ownerKey);
     if (existing) {
-      if (existing.cwd === input.cwd) {
+      if (
+        existing.cwd === input.cwd &&
+        existing.reportSchemaKey === reportSchemaKey(input.task)
+      ) {
         // Transfer ownership before returning across the acquisition boundary.
         existing.owner = input.owner;
         return {
@@ -1543,14 +1522,13 @@ export class ClaudeSdkWorker implements Worker {
           preparedStartUsed: false,
         };
       }
-      // Defensive: Arcade currently guarantees a stable workspace per run; if
-      // future workspace stability is relaxed, do not reuse a live SDK Query
-      // across cwd changes.
-      this.#logger.info("backend.claude_sdk.session_cache_cwd_mismatch", {
-        sessionKey: input.sessionKey,
-        storedCwd: existing.cwd,
-        cwd: input.cwd,
-      });
+      if (existing.cwd !== input.cwd) {
+        this.#logger.info("backend.claude_sdk.session_cache_cwd_mismatch", {
+          sessionKey: input.sessionKey,
+          storedCwd: existing.cwd,
+          cwd: input.cwd,
+        });
+      }
       this.#closeLiveSession(existing);
     }
     const idleKey = JSON.stringify([input.owner.arcRunId, input.sessionKey]);
@@ -1561,6 +1539,7 @@ export class ClaudeSdkWorker implements Worker {
         input.reuseKey &&
         idle.session.reuseKey === input.reuseKey &&
         idle.session.cwd === input.cwd &&
+        idle.session.reportSchemaKey === reportSchemaKey(input.task) &&
         (!this.prepareContinuity || idle.session.sessionId === input.resume)
       ) {
         clearTimeout(idle.timer);
@@ -1593,7 +1572,9 @@ export class ClaudeSdkWorker implements Worker {
   async #consumePreparedStart(
     input: ClaudeSdkRunInput,
   ): Promise<ClaudeSdkLiveSession | undefined> {
-    if (input.resume) return undefined;
+    // Prepared queries have the instruction report tool. Semantic queries
+    // start with the exact request ids and result types for this assignment.
+    if (input.resume || input.task.kind !== "instruction") return undefined;
     const prepared = this.#preparedStarts.take(input.cwd);
     if (!prepared) return undefined;
     try {

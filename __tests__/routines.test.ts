@@ -1,9 +1,5 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-import {
-  createTestArcHost,
-  executionControlFor,
-} from "./work-event-fixtures.js";
 
 import {
   AgentRoutineReportSchema,
@@ -31,9 +27,15 @@ import {
   makeArcHost,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, trackCalls, untilOwnership } from "./signals.js";
 import {
+  createTestArcHost,
+  executionControlFor,
+  observeRuns,
+} from "./work-event-fixtures.js";
+import {
+  observeCommits,
   recordAdvanceInputs,
   settleFirstRoutine,
   submitActivation,
@@ -91,7 +93,7 @@ function Watch() {
       }
       return steps;
     });
-    const received: Task[] = [];
+    const received = new CallLog<Task>();
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -103,7 +105,7 @@ function Watch() {
     });
 
     await submitActivation(workerHub, "watch it");
-    await waitFor(() => received.length === 2);
+    await received.reached(2);
 
     expect(received[0]?.dialog).toEqual({
       view: "researcher",
@@ -129,7 +131,7 @@ function Watch() {
 
     const { arcRunId } = await settleFirstRoutine(workerHub, routineStore);
 
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toMatchObject({ reports: [] });
     expectAppliedCoverage(advanceInputs[0]);
     expect(worker).toHaveBeenCalledWith(
@@ -174,7 +176,7 @@ function Watch() {
     );
     expect(reported).toMatchObject({ status: "finished" });
     expect(reported.error).toBeUndefined();
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expectAppliedCoverage(advanceInputs[0]);
 
     const failingHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
@@ -264,7 +266,7 @@ function Watch() {
         });
       } else {
         expect(routine.status).toBe("finished");
-        await waitFor(() => advanceInputs.length === 1);
+        await advanceInputs.reached(1);
         if (report.outcome === "completed")
           expectAppliedCoverage(advanceInputs[0]);
         else expect(advanceInputs[0]).toMatchObject({ reports: [report] });
@@ -315,7 +317,7 @@ function Watch() {
 
     const { routine } = await settleFirstRoutine(workerHub, routineStore);
     expect(routine.task.kind).toBe("semantic");
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toMatchObject({ reports: [report] });
   });
 
@@ -378,6 +380,7 @@ function Watch() {
   it("persists backendDetails for every report variant with deterministic resume overwrite", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const routineStore = executionControlFor(arcHost);
+    const commits = observeCommits(routineStore);
     let invocation = 0;
     const { workerHub } = makeWorkerHub({
       arcHost,
@@ -411,11 +414,13 @@ function Watch() {
       backendDetails: { step: 1 },
     });
 
-    await waitFor(
-      () => probeRetention(workerHub).transient.continuations === 1,
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "workerHub.continuations",
     );
     await workerHub.resume(arcRunId);
-    await waitFor(async () => {
+    await commits.until(async () => {
       const current = await routineStore.getRoutine(routine.id);
       return (
         current?.status === "paused" &&
@@ -424,14 +429,17 @@ function Watch() {
         !Array.isArray(current.backendDetails) &&
         (current.backendDetails as Record<string, unknown>)["step"] === 2
       );
-    });
-    await waitFor(
-      () => probeRetention(workerHub).transient.continuations === 1,
+    }, "routine write");
+    await untilOwnership(
+      () => probeRetention(workerHub).transient.continuations,
+      1,
+      "workerHub.continuations",
     );
     await workerHub.resume(arcRunId);
-    await waitFor(
+    await commits.until(
       async () =>
         (await routineStore.getRoutine(routine.id))?.status === "finished",
+      "routine write",
     );
     const finished = await routineStore.getRoutine(routine.id);
     expect(finished).toMatchObject({ status: "finished" });
@@ -483,7 +491,7 @@ function Watch() {
     });
 
     const { routine } = await settleFirstRoutine(workerHub, routineStore);
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toMatchObject({
       reports: [
         {
@@ -540,7 +548,7 @@ function Watch() {
       logger,
       workers: { researcher: worker },
     });
-    const emitted: OutboundMessage[] = [];
+    const emitted = new CallLog<OutboundMessage>();
     workerHub.registerOutboundHandler(
       { role: "researcher", audience: "originator", cause: "reply" },
       (message) => {
@@ -550,7 +558,7 @@ function Watch() {
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(() => emitted.length === 1);
+    await emitted.reached(1);
     const entries = records.filter(
       (entry) =>
         entry.level === "info" &&
@@ -602,21 +610,24 @@ function Watch() {
 
   it("poisons the run when handler work fails", async () => {
     const store = new InMemoryArcHostStore();
+    const writes = observeRuns(store);
     const arcHost = await createTestArcHost({ store });
     await arcHost.registerArc("greet", parse(GREET_SOURCE));
     const advanceInputs = recordAdvanceInputs(arcHost);
-    const worker = vi.fn<RoleWorker>(async () => {
-      throw new Error("model timed out");
-    });
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => {
+        throw new Error("model timed out");
+      }),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: { greeter: worker },
     });
 
     const arcRunId = await submitActivation(workerHub, "hi");
-    await waitFor(() => worker.mock.calls.length === 1);
+    await worker.reached(1);
     expect(worker).toHaveBeenCalledTimes(1);
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs).toEqual([
       {
         reports: [
@@ -631,6 +642,11 @@ function Watch() {
         },
       },
     ]);
+    await writes.until(
+      async () =>
+        (await store.getState(arcRunKey(arcRunId)))?.lifecycle === "poisoned",
+      "poisoned run",
+    );
     await expect(store.getState(arcRunKey(arcRunId))).resolves.toEqual(
       expect.objectContaining({ lifecycle: "poisoned" }),
     );
@@ -639,18 +655,45 @@ function Watch() {
   it("does not commit paused handler results as ignored coverage", async () => {
     const arcHost = await makeArcHostWithSource("greet", GREET_SOURCE);
     const advanceInputs = recordAdvanceInputs(arcHost);
-    const worker = vi.fn<RoleWorker>(async () => ({
-      suspension: "paused",
-    }));
-    const { workerHub } = makeWorkerHub({
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({
+        suspension: "paused",
+      })),
+    );
+    const { workerHub, routineStore } = makeWorkerHub({
       arcHost,
       workers: { greeter: worker },
     });
 
-    await submitActivation(workerHub, "hi");
+    const commits = observeCommits(routineStore);
+    const id = await submitActivation(workerHub, "hi");
 
-    await waitFor(() => worker.mock.calls.length === 1);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await worker.reached(1);
+    await commits.after(
+      0,
+      (entry) =>
+        entry.kind === "routine" &&
+        entry.arcRunId === id &&
+        entry.status === "paused",
+      "paused worker",
+    );
+    await commits.after(
+      0,
+      (entry) =>
+        entry.kind === "control" &&
+        entry.arcRunId === id &&
+        entry.status === "paused",
+      "paused control",
+    );
+    await untilOwnership(
+      () => {
+        const { taskInvocations, runDrains } =
+          probeRetention(workerHub).transient;
+        return taskInvocations + runDrains;
+      },
+      0,
+      "pause processing",
+    );
     expect(advanceInputs).toEqual([]);
   });
 });
@@ -712,7 +755,7 @@ function Main() {
   }> {
     const arcHost = await makeArcHost();
     await arcHost.registerArc("stale", parse(STALE_SOURCE));
-    const texts: string[] = [];
+    const texts = new CallLog<string>();
     const worker: RoleWorker = async (task, _context, effects) => {
       if (task.kind === "instruction") {
         const text = String(task.texts[0]);
@@ -731,7 +774,7 @@ function Main() {
       workers: { researcher: worker },
     });
     const arcRunId = await submitActivation(workerHub, "go");
-    await waitFor(() => texts.length === 2);
+    await texts.reached(2);
     return { workerHub, arcRunId, texts };
   }
 

@@ -25,7 +25,7 @@ The examples below show statements inside an Arc function with the same import.
 | --- | --- | --- |
 | `Time.$addTimeout(milliseconds, id?)` | No result | Register a timeout due `milliseconds` after the call executes. |
 | `Time.$removeTimeout(id)` | No result | Cancel every pending timeout with this ID in the current run. |
-| `Time.$sleep(milliseconds)` | No result | Delay further execution until the sleep deadline has passed. |
+| `Time.$sleep(milliseconds?)` | No result | Sleep for the given duration, or forever if omitted. |
 | `Time.nowMillis()` | `Num` | Current Unix timestamp in integer milliseconds. |
 | `Time.offset(ts, offset, timeZone?)` | `Num` | Apply calendar and elapsed-time offsets to `ts`. |
 | `Time.startOf(ts, unit, timeZone?)` | `Num` | Start of the period containing `ts`. |
@@ -45,12 +45,13 @@ The module publishes activity through host-module work events. The call event's 
 
 | Operation | Published data | Publication rule |
 | --- | --- | --- |
-| `$sleep` | `{ deadlineMillis }` | The sleep remains unresolved and its timer is installed. |
+| `$sleep(milliseconds)` | `{ deadlineMillis }` | The sleep remains unresolved and its timer is installed. |
+| `$sleep()` | `null` | The sleep remains pending indefinitely. |
 | `$addTimeout` | `{ deadlineMillis }` | The timeout remains unconsumed and uncancelled and its timer is installed. |
 | `$removeTimeout` | `{ removedHostCallIds }` | The call has no admitted effects; the data contains its exact retained cancellation selection, including an empty selection. |
 | Read-only operations | None. | No call or effect activity is published. |
 
-Deadlines are absolute Unix milliseconds. Reconstruction republishes outstanding sleeps and timeouts with their original deadlines. The module applies the complete batch's retained removals before choosing deadline publications, so a cancelled historical timeout is not advertised again. A completed historical removal publishes nothing, and later registrations using the same name retain their own deadlines. Failed operations publish no reconstructed activity.
+Deadlines are absolute Unix milliseconds. Reconstruction republishes outstanding sleeps and timeouts with their original data. The module applies the complete batch's retained removals before choosing deadline publications, so a cancelled historical timeout is not advertised again. A completed historical removal publishes nothing, and later registrations using the same name retain their own deadlines. Failed operations publish no reconstructed activity.
 
 An admitted sleep resolution ends its wait. A timeout's registration resolution completes the authored registration call while its timer remains pending; its later interruption consumes the timeout. A removal's selected IDs identify cancelled timeout occurrences. General event interpretation and run-stop behavior follow [host-module activity semantics](../observability.md#host-module-activity).
 
@@ -96,7 +97,9 @@ The module removes timers during submission and retains the selected occurrence 
 
 ## `sleep`
 
-`Time.$sleep(milliseconds)` delays further execution in the current run until its deadline has passed. It completes without a result. Other runs can progress while this run sleeps.
+`Time.$sleep()` sleeps forever. It has no deadline, schedules no timer, and never resolves on its own. An interruption can still reach the run. If the run catches the interruption and resumes the same sleep, it continues waiting indefinitely.
+
+`Time.$sleep(milliseconds)` delays further execution in the current run until its deadline has passed. It completes without a result. Other runs can progress during either form of sleep.
 
 ```js
 this.catchInterruption = () => this.interruption.id == "review";
@@ -109,7 +112,7 @@ Sleep leaves the run waiting for a host module resolution while the hub remains 
 
 Sleep durations must be nonnegative safe integers, and adding the duration to the call's start time must produce a supported timestamp. Zero is immediately eligible for completion. Scheduling can delay completion beyond the deadline. Sleep uses the same wall clock as timeouts, and clock changes affect when its deadline is reached.
 
-An unfinished sleep survives Arcade restart with its original deadline, so offline time counts. Reconstruction establishes outstanding timers together before emitting overdue results in deadline order. A pause request is cooperative: setup acknowledgment is already durable, while queued operation results wait for permission to advance. Pausing preserves the deadline.
+An unfinished sleep survives pause and Arcade restart. An indefinite sleep stays indefinite. A timed sleep keeps its original deadline, so offline time counts. Reconstruction establishes outstanding timers together before emitting overdue results in deadline order. During a pause, queued operation results wait for permission to advance.
 
 ## `offset`
 
@@ -200,4 +203,4 @@ Jump and rewind give the successor its own pending timeouts at the selected poin
 
 Replayed removal uses its recorded occurrence selection. A prefix retaining the removal keeps those registrations cancelled; a prefix ending before removal retains their original deadlines. Later registrations with the same ID remain independent, as do interruptions already emitted when removal originally ran.
 
-A recorded sleep completion replays immediately. If the selected point retains a started sleep without its completion, the successor inherits that sleep's original deadline. The provider restores outstanding sleep and timeout operations together and emits newly due effects in deadline order. A sleep that starts after the retained prefix receives a fresh deadline when it executes. Verification never sleeps or schedules timers.
+A recorded sleep completion replays immediately. The successor inherits any unfinished sleep at the selected point, including its original deadline if one exists. The provider restores outstanding sleep and timeout operations together and emits newly due effects in deadline order. A timed sleep that starts after the retained prefix receives a fresh deadline when it executes. Verification never sleeps or schedules timers.

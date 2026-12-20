@@ -1,15 +1,8 @@
+import { parse } from "@elem-app/arc/parser";
+import { toNodeRef } from "@elem-app/arc/runtime";
 import { mkdtemp, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expectedTaskContextKey } from "./backend-helpers.js";
-import {
-  createTestArcHost,
-  executionControlFor,
-  userMessage,
-} from "./work-event-fixtures.js";
-
-import { parse } from "@elem-app/arc/parser";
-import { toNodeRef } from "@elem-app/arc/runtime";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -32,23 +25,32 @@ import {
   type Task,
 } from "../src/testing.js";
 import { observeSnapshotReads, type ActionStep } from "./arc-host-helpers.js";
-import { callOpenAiTool } from "./backend-helpers.js";
+import { callOpenAiTool, expectedTaskContextKey } from "./backend-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {
   ALICE_OWNER,
   collectAsync,
+  deferred,
   GREET_SOURCE,
   makeArcHost,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { CallLog, trackCalls } from "./signals.js";
+import {
+  createTestArcHost,
+  executionControlFor,
+  observeRuns,
+  uponPublication,
+  userMessage,
+} from "./work-event-fixtures.js";
 import {
   callClaudeSdkTool,
   claudeSemanticMessages,
   claudeStreamingQuery,
   exampleSemanticReport,
+  observeCommits,
   recordAdvanceInputs,
   semanticRequestIds,
   settleFirstRoutine,
@@ -110,7 +112,7 @@ function Main() {
       });
       try {
         const arcRunId = await submitActivation(workerHub, "start");
-        await waitFor(async () =>
+        await uponPublication(workerHub, async () =>
           (await workerHub.listWorkEvents(arcRunId)).some(
             (event) => event.kind === "run:completed",
           ),
@@ -178,8 +180,9 @@ function Main() {
   $instruct(\`Stopped.\`);
 }`,
       );
-      const sequence: string[] = [];
-      const asks: { arcRunId: string; askId: string }[] = [];
+      const runWrites = observeRuns(arcHost);
+      const sequence = new CallLog<string>();
+      const asks = new CallLog<{ arcRunId: string; askId: string }>();
       const { workerHub } = makeWorkerHub({
         arcHost,
         workers: {
@@ -230,7 +233,7 @@ function Main() {
       );
       const activation = submitActivation(workerHub, "Be a parrot.");
       for (const [index, reply] of replies.entries()) {
-        await waitFor(() => asks.length > index);
+        await asks.until(() => asks.length > index, "asks");
         expect(sequence).toEqual([
           ...replies
             .slice(0, index)
@@ -251,7 +254,7 @@ function Main() {
         );
       }
       const arcRunId = await activation;
-      await waitFor(() => sequence.includes("stopped"));
+      await sequence.until(() => sequence.includes("stopped"), "sequence");
       expect(sequence).toEqual([
         ...replies.flatMap((reply) => [
           "apply",
@@ -261,12 +264,13 @@ function Main() {
         "stopped",
       ]);
       expect(asks).toHaveLength(replies.length);
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await arcHost.listRunViews())
             .filter((view) => view.stage === "actioning")
             .find((view) => view.arcRunId === arcRunId)?.lifecycle ===
           "completed",
+        "run state",
       );
     },
   );
@@ -361,7 +365,7 @@ function Replacement() {
     });
 
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "run:completed",
       ),
@@ -487,8 +491,10 @@ function Watch() {
       startupOptions = params?.options;
       return { query: warmQuery, close: vi.fn() };
     });
-    const coldQuery = vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
-      claudeStreamingQuery(params),
+    const coldQuery = trackCalls(
+      vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
+        claudeStreamingQuery(params),
+      ),
     );
     const { workerHub } = makeWorkerHub({
       arcHost,
@@ -501,7 +507,7 @@ function Watch() {
     });
 
     await submitActivation(workerHub, "start watching");
-    await waitFor(() => coldQuery.mock.calls.length === 1);
+    await coldQuery.reached(1);
 
     expect(startup).toHaveBeenCalledTimes(4);
     expect(coldQuery).toHaveBeenCalledTimes(1);
@@ -543,10 +549,12 @@ function Watch() {
         return runContext;
       },
     );
-    const run = vi.fn<OpenAiSdkRunFn>(async (input) => {
-      await callOpenAiTool(input.agent, "report", { outcome: "completed" });
-      return { lastResponseId: "response-next-context" };
-    });
+    const run = trackCalls(
+      vi.fn<OpenAiSdkRunFn>(async (input) => {
+        await callOpenAiTool(input.agent, "report", { outcome: "completed" });
+        return { lastResponseId: "response-next-context" };
+      }),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       routineStore,
@@ -555,7 +563,7 @@ function Watch() {
     });
 
     await submitActivation(workerHub, "start watching");
-    await waitFor(() => run.mock.calls.length === 1);
+    await run.reached(1);
     expect(run.mock.calls[0]![0].previousResponseId).toBeUndefined();
   });
 
@@ -643,8 +651,10 @@ function Watch() {
         close: vi.fn(),
       };
     });
-    const coldQuery = vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
-      claudeStreamingQuery(params),
+    const coldQuery = trackCalls(
+      vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
+        claudeStreamingQuery(params),
+      ),
     );
     const { workerHub } = makeWorkerHub({
       arcHost,
@@ -657,7 +667,7 @@ function Watch() {
     });
 
     const arcRunId = await submitActivation(workerHub, "start watching");
-    await waitFor(() => coldQuery.mock.calls.length === 1);
+    await coldQuery.reached(1);
     expect(startup).not.toHaveBeenCalled();
     expect(warmQuery).not.toHaveBeenCalled();
     expect(coldQuery.mock.calls[0]?.[0].options?.cwd).toContain(
@@ -708,9 +718,11 @@ function Main() {
           resolveStartup = resolve;
         }),
     );
-    const worker = vi.fn<RoleWorker>(async () => ({
-      outcome: "completed",
-    }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({
+        outcome: "completed",
+      })),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       fastTriggerBackend: "claude-sdk-tst",
@@ -725,7 +737,7 @@ function Main() {
     expect(startup).not.toHaveBeenCalled();
     const activation = submitActivation(workerHub, "start semantic eval");
     try {
-      await waitFor(() => worker.mock.calls.length === 1);
+      await worker.reached(1);
       await activation;
       expect(startup).toHaveBeenCalledTimes(1);
       expect(query).toHaveBeenCalledTimes(1);
@@ -1131,6 +1143,7 @@ function Ready() {
 `),
     );
     const triggerPaths: string[] = [];
+    const startedAction = deferred();
     let actionPath: string | undefined;
     const worker: RoleWorker = async (task, context) => {
       expect((await stat(context.workspacePath)).isDirectory()).toBe(true);
@@ -1149,6 +1162,7 @@ function Ready() {
         };
       }
       actionPath = context.workspacePath;
+      startedAction.resolve();
       return { outcome: "completed" };
     };
     const { workerHub } = makeWorkerHub({
@@ -1179,7 +1193,8 @@ function Ready() {
       expect(new Set(triggerPaths).size).toBe(1);
       expect((await stat(triggerPaths[0]!)).isDirectory()).toBe(true);
       if (matches === true) {
-        await waitFor(() => actionPath !== undefined);
+        await startedAction.promise;
+        expect(actionPath).toBeDefined();
         const [view] = await arcHost.listRunViews();
         expect(view).toBeDefined();
         expect(view?.stage).toBe("actioning");
@@ -1219,7 +1234,7 @@ function Ready() {
     );
     let workspacePath: string | undefined;
     let triggerCalls = 0;
-    const scheduled: Array<() => void> = [];
+    const scheduled = new CallLog<() => void>();
     const { workerHub } = makeWorkerHub({
       arcHost,
       capacityRetry: {
@@ -1265,7 +1280,7 @@ function Ready() {
       }),
     );
     try {
-      await waitFor(() => scheduled.length === 1);
+      await scheduled.reached(1);
       expect(workspacePath).toBeDefined();
       await expect(stat(workspacePath!)).resolves.toBeDefined();
       if (resume) {
@@ -1300,7 +1315,7 @@ function Watch() {
   $instruct(\`Watch for updates.\`);
 }`),
     );
-    const order: string[] = [];
+    const order = new CallLog<string>();
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -1319,18 +1334,20 @@ function Watch() {
       arcHost,
       workers: { researcher: worker },
     });
+    const commits = observeCommits(routineStore);
 
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(() => order.length === 1);
+    await order.reached(1);
     time.advanceTo(1025);
     time.fireDue();
-    await waitFor(
+    await commits.until(
       async () =>
         (await collectAsync(routineStore.listRoutines(arcRunId))).length === 2,
+      "routine write",
     );
     expect(order).toEqual(["start:first"]);
     releaseFirst();
-    await waitFor(() => order.length === 4);
+    await order.reached(4);
 
     expect(order).toEqual([
       "start:first",
@@ -1359,7 +1376,7 @@ function Main() {
 `,
     );
     const realBegin = arcHost.begin.bind(arcHost);
-    const advanceInputs: unknown[] = [];
+    const advanceInputs = new CallLog<unknown>();
     let syntheticStep: ActionStep | undefined;
     vi.spyOn(arcHost, "begin").mockImplementation(async (input) => {
       const steps = await realBegin(input);
@@ -1414,9 +1431,11 @@ function Main() {
         };
       },
     );
-    const worker = vi.fn<RoleWorker>(async () => ({
-      outcome: "completed",
-    }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({
+        outcome: "completed",
+      })),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: { greeter: worker },
@@ -1424,7 +1443,7 @@ function Main() {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(() => worker.mock.calls.length === 1);
+    await worker.reached(1);
     const task = worker.mock.calls[0]![0];
     if (task.kind !== "instruction") {
       throw new Error("expected instruction task");
@@ -1433,7 +1452,7 @@ function Main() {
     expect(briefIds).toHaveLength(2);
     expect(task.texts).toEqual(["Collect the outline.", "Draft the reply."]);
 
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toEqual({
       reports: [],
       instructionCoverage: Object.fromEntries(
@@ -1454,7 +1473,7 @@ function Main() {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toEqual({
       reports: [],
       instructionCoverage: {
@@ -1487,9 +1506,11 @@ function Main() {
 `,
     );
     const advanceInputs = recordAdvanceInputs(arcHost);
-    const worker = vi.fn<RoleWorker>(async () => ({
-      outcome: "completed",
-    }));
+    const worker = trackCalls(
+      vi.fn<RoleWorker>(async () => ({
+        outcome: "completed",
+      })),
+    );
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: { greeter: worker },
@@ -1497,8 +1518,8 @@ function Main() {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(() => worker.mock.calls.length === 2);
-    await waitFor(() => advanceInputs.length === 2);
+    await worker.reached(2);
+    await advanceInputs.reached(2);
     expect(taskId(worker.mock.calls[0]![0])).toBe(
       taskId(worker.mock.calls[1]![0]),
     );

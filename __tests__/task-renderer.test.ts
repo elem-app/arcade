@@ -1,6 +1,5 @@
-import { join } from "node:path";
-
 import type { SemanticText } from "@elem-app/arc/runtime";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -17,7 +16,6 @@ import {
   type RoutineContext,
   type SemanticRequest,
 } from "../src/testing.js";
-
 import { participantObservationTask } from "./backend-helpers.js";
 import { firstTask } from "./helpers.js";
 

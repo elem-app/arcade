@@ -1,17 +1,8 @@
+import { parse } from "@elem-app/arc/parser";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-
-import type { RoutineDescriptor } from "../src/types/routine.js";
-import {
-  createTestArcHost,
-  moduleHubFor,
-  userMessage,
-  workEventsFor,
-} from "./work-event-fixtures.js";
 
 import {
   ArcHostService,
@@ -24,17 +15,18 @@ import {
   JsonFileArcHostStore,
   JsonFileHistoryStore,
   JsonFileReplayStore,
+  probeRetention,
   type ArcRef,
   type ArcRunId,
   type ReplayStep,
   type RoleWorker,
 } from "../src/testing.js";
+import type { RoutineDescriptor } from "../src/types/routine.js";
 import {
   firstActivation,
   HOST_MODULE_DECLARATIONS,
   hostModule,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
 import {
   answeringWorker,
@@ -43,6 +35,14 @@ import {
   replayStores,
   TestingOperatorConnector,
 } from "./replay-helpers.js";
+import { untilOwnership } from "./signals.js";
+import {
+  createTestArcHost,
+  moduleHubFor,
+  observeRuns,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 // v1: a judging arc that instructs once the user opts into onboarding.
 const ONBOARD_V1 = `"arc";
@@ -97,6 +97,7 @@ async function withRecordedRun(
   body: (ctx: RecordedRun) => Promise<void>,
 ): Promise<void> {
   const { host, replay } = await makeReplayHost();
+  const runWrites = observeRuns(host);
   await host.registerArc("onboard", parse(ONBOARD_V1));
   const { workerHub } = makeWorkerHub({
     arcHost: host,
@@ -114,11 +115,17 @@ async function withRecordedRun(
         metadata: { principal: REPLAY_OWNER },
       }),
     );
-    await waitFor(
+    await runWrites.until(
       async () =>
         (await host.listRunViews())
           .filter((view) => view.stage === "actioning")
           .find((view) => view.arcRunId === runId)?.lifecycle === "completed",
+      "run state",
+    );
+    await untilOwnership(
+      () => probeRetention(host).transient.actioning,
+      0,
+      "completed source released",
     );
     await body({ host, replay, operator, runId });
   } finally {
@@ -369,6 +376,7 @@ describe("replay lifecycle publication", () => {
 
 it("replay.jump dispatches only changed work after a replayed instruction completion", async () => {
   const { host, replay } = await makeReplayHost();
+  const runWrites = observeRuns(host);
   const source = (next: string) =>
     parse(`"arc";
     function Main() {
@@ -395,10 +403,15 @@ it("replay.jump dispatches only changed work after a replayed instruction comple
         metadata: { principal: REPLAY_OWNER },
       }),
     );
-    await waitFor(async () => {
+    await runWrites.until(async () => {
       const view = await host.getRunView(sourceRun);
       return view?.stage === "actioning" && view.lifecycle === "completed";
-    });
+    }, "run state");
+    await untilOwnership(
+      () => probeRetention(host).transient.actioning,
+      0,
+      "completed source released",
+    );
     const before = await host.getRunView(sourceRun);
     await host.registerArc("candidate", source("C"));
     const jumped = await host.jump(sourceRun, "arc:candidate:Main");
@@ -412,10 +425,10 @@ it("replay.jump dispatches only changed work after a replayed instruction comple
     expect(await workerHub.resume(jumped.arcRunId)).toMatchObject({
       outcome: "resumed",
     });
-    await waitFor(async () => {
+    await runWrites.until(async () => {
       const view = await host.getRunView(jumped.arcRunId);
       return view?.stage === "actioning" && view.lifecycle === "completed";
-    });
+    }, "run state");
     expect(
       dispatched
         .filter((item) => item.run === jumped.arcRunId)
@@ -438,6 +451,7 @@ it.each(["memory", "json"] as const)(
   async (kind) => {
     const dir = await mkdtemp(join(tmpdir(), "jump-roles-"));
     const stores = replayStores(kind, dir);
+    const runWrites = observeRuns(stores.store);
     const host = await createTestArcHost(stores);
     const worker = vi.fn<RoleWorker>(async (task) => {
       if (task.kind !== "instruction") throw new Error("Expected instruction");
@@ -466,10 +480,11 @@ it.each(["memory", "json"] as const)(
         ${body}
       }`);
     const completed = (id: ArcRunId) =>
-      waitFor(
+      runWrites.until(
         async () =>
           (await stores.store.getState(arcRunKey(id)))?.lifecycle ===
           "completed",
+        "run state",
       );
     try {
       await host.registerArc("source", script('$instruct("Original");'));
@@ -538,6 +553,7 @@ it.each(["memory", "json"] as const)(
 
 it("replay.jump never repeats a completed host operation when the following instruction changes", async () => {
   const { host } = await makeReplayHost();
+  const runWrites = observeRuns(host);
   let executions = 0;
   const opaqueData = {
     ref: "node:source:Main",
@@ -581,10 +597,10 @@ it("replay.jump never repeats a completed host operation when the following inst
         metadata: { principal: REPLAY_OWNER },
       }),
     );
-    await waitFor(async () => {
+    await runWrites.until(async () => {
       const view = await host.getRunView(run);
       return view?.stage === "actioning" && view.lifecycle === "completed";
-    });
+    }, "run state");
     expect(executions).toBe(1);
     await host.registerArc("candidate", arc("C"));
     await host.verifyReplay(run, "arc:candidate:Main");
@@ -605,10 +621,10 @@ it("replay.jump never repeats a completed host operation when the following inst
     expect(executions).toBe(1);
     await workerHub.requestPause(jumped.arcRunId);
     await workerHub.resume(jumped.arcRunId);
-    await waitFor(async () => {
+    await runWrites.until(async () => {
       const view = await host.getRunView(jumped.arcRunId);
       return view?.stage === "actioning" && view.lifecycle === "completed";
-    });
+    }, "run state");
     expect(
       dispatched
         .filter((item) => item.run === jumped.arcRunId)
@@ -642,6 +658,7 @@ it.each(["memory", "json"])(
       storage === "json"
         ? new JsonFileArcHostStore({ dir: join(root, "host") })
         : new InMemoryArcHostStore();
+    const runWrites = observeRuns(store);
     const host = await createTestArcHost({ store, replayStore, historyStore });
     const seen: unknown[] = [];
     const worker: RoleWorker = async (task) => {
@@ -689,9 +706,10 @@ it.each(["memory", "json"])(
         }),
       );
       const completed = (run: ArcRunId) =>
-        waitFor(
+        runWrites.until(
           async () =>
             (await store.getState(arcRunKey(run)))?.lifecycle === "completed",
+          "run state",
         );
       await completed(id);
       await host.recordMessage(id, {
@@ -759,6 +777,7 @@ it.each(["role", "node"] as const)(
   "routes nested role overrides and replays private dialog reads under %s isolation",
   async (isolation) => {
     const { host, replay, store } = await makeReplayHost();
+    const runWrites = observeRuns(store);
     const seen: RoutineDescriptor[] = [];
     const { workerHub } = makeWorkerHub({
       arcHost: host,
@@ -838,9 +857,10 @@ it.each(["role", "node"] as const)(
           metadata: { principal: REPLAY_OWNER },
         }),
       );
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await store.getState(arcRunKey(id)))?.lifecycle === "completed",
+        "run state",
       );
       expect(seen.map((item) => item.role)).toEqual([
         "writer",

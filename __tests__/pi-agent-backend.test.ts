@@ -1,8 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executionControlFor, workEventsFor } from "./work-event-fixtures.js";
-
 import { describe, expect, it, vi } from "vitest";
 
 const fakeAgent = vi.hoisted(() => ({
@@ -74,12 +72,12 @@ import {
   type ArcHostService,
   type Task,
 } from "../src/testing.js";
+import { makeArcHost, makeArcHostWithSource, WATCH_SOURCE } from "./helpers.js";
 import {
-  makeArcHost,
-  makeArcHostWithSource,
-  waitFor,
-  WATCH_SOURCE,
-} from "./helpers.js";
+  executionControlFor,
+  uponPublication,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 import {
   recordAdvanceInputs,
   routineContext,
@@ -444,7 +442,7 @@ function Watch() {
       executionControlFor(arcHost),
     );
     expect(routine).toMatchObject({ status: "finished" });
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toMatchObject({
       reports: [
         expect.objectContaining({
@@ -496,7 +494,7 @@ function Watch() {
       workerHub,
       executionControlFor(arcHost),
     );
-    await waitFor(() => advanceInputs.length === 1);
+    await advanceInputs.reached(1);
     expect(advanceInputs[0]).toMatchObject({
       reports: [
         expect.objectContaining({
@@ -593,7 +591,7 @@ async function waitForRunEnd(
   workerHub: WorkerHubService,
   arcRunId: string,
 ): Promise<void> {
-  await waitFor(async () =>
+  await uponPublication(workerHub, async () =>
     (await workerHub.listWorkEvents(arcRunId)).some(
       (event) =>
         event.kind === "run:completed" || event.kind === "run:poisoned",

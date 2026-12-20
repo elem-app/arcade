@@ -1,11 +1,6 @@
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  beforeNextHistoryRead,
-  historyFor,
-  userMessage,
-} from "./work-event-fixtures.js";
 
 import type {
   ArcHostStep,
@@ -33,14 +28,20 @@ import {
   createCapturingLogger,
   hostModule,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, recorder, untilOwnership } from "./signals.js";
 import {
+  beforeNextHistoryRead,
   createTestArcHost,
+  historyFor,
   moduleHubFor,
+  observeRuns,
   takeModuleEffects,
+  uponPublication,
+  userMessage,
   workEventsFor,
 } from "./work-event-fixtures.js";
+import { observeCommits } from "./worker-hub-helpers.js";
 
 const dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
 const source = (caught = true, poison = false) => `"arc";
@@ -128,8 +129,8 @@ describe("Host interruption ownership", () => {
     async (_kind, report) => {
       const release = deferred();
       const catchRelease = deferred();
-      const inputs: RoutineInput[] = [];
-      let notified = false;
+      const inputs = new CallLog<RoutineInput>();
+      const notified = deferred();
       let disposals = 0;
       const env = await fixture({
         async run(input) {
@@ -145,6 +146,7 @@ describe("Host interruption ownership", () => {
           disposals++;
         },
       });
+      const commits = observeCommits(env.routineStore!);
       // Exercise hub batch cancellation while Arc instruction batching is dormant.
       const advance = env.host.advanceAction.bind(env.host);
       vi.spyOn(env.host, "advanceAction").mockImplementation(
@@ -172,7 +174,7 @@ describe("Host interruption ownership", () => {
       );
       env.events.registerWorkEventHandler((event) => {
         if (event.kind !== "run:interruption-occurred") return;
-        notified = true;
+        notified.resolve();
       });
       try {
         await collectAsync(
@@ -181,23 +183,25 @@ describe("Host interruption ownership", () => {
             metadata: { principal: "owner" },
           }),
         );
-        await waitFor(() => inputs.length === 1);
+        await inputs.reached(1);
         const old = inputs[0]!;
         env.clock.advanceTo(1100);
         env.clock.fireDue();
-        await waitFor(() => notified);
+        await notified.promise;
         await env.workerHub!.requestPause(old.routine.arcRunId);
         expect(await old.effects.checkSignal()).toEqual({ kind: "cancel" });
         release.resolve();
-        await waitFor(
+        await commits.until(
           async () =>
             (await env.routineStore!.getRoutine(old.routine.id))?.status ===
             "skipped",
+          "routine write",
         );
-        await waitFor(
+        await env.logs.until(
           async () =>
             (await env.workerHub!.getExecutionControlView(old.routine.arcRunId))
               .status === "paused",
+          "interruption control",
         );
         expect(inputs).toHaveLength(1);
         expect(disposals).toBe(1);
@@ -227,7 +231,7 @@ describe("Host interruption ownership", () => {
           ),
         ).toBe(false);
         await env.workerHub!.resume(old.routine.arcRunId);
-        await waitFor(() => inputs.length === 2);
+        await inputs.reached(2);
         expect(inputs[1]!.routine.id).not.toBe(old.routine.id);
         expect(inputs[1]!.routine.task.kind).toBe("semantic");
         expect(await inputs[1]!.effects.checkSignal()).toBeUndefined();
@@ -251,10 +255,10 @@ describe("Host interruption ownership", () => {
       const preparing = deferred();
       const releasePreparation = deferred();
       const releaseCatch = deferred();
-      const inputs: RoutineInput[] = [];
+      const inputs = new CallLog<RoutineInput>();
       const received: string[] = [];
-      let rejected = false;
-      let notified = false;
+      const rejected = deferred();
+      const notified = deferred();
       const env = await fixture({
         async run(input) {
           inputs.push(input);
@@ -274,7 +278,7 @@ describe("Host interruption ownership", () => {
                   content: "old effect",
                 });
           await effect.catch(() => {
-            rejected = true;
+            rejected.resolve();
           });
           await releasePreparation.promise;
           return { outcome: "completed" };
@@ -297,7 +301,7 @@ describe("Host interruption ownership", () => {
       );
       env.events.registerWorkEventHandler((event) => {
         if (event.kind !== "run:interruption-occurred") return;
-        notified = true;
+        notified.resolve();
       });
       try {
         await collectAsync(
@@ -309,9 +313,9 @@ describe("Host interruption ownership", () => {
         await preparing.promise;
         env.clock.advanceTo(1100);
         env.clock.fireDue();
-        await waitFor(() => notified);
+        await notified.promise;
         releasePreparation.resolve();
-        await waitFor(() => rejected && inputs.length === 2);
+        await Promise.all([rejected.promise, inputs.reached(2)]);
         expect(received).toEqual([]);
         const events = await env.events.list(inputs[0]!.routine.arcRunId);
         expect(
@@ -335,13 +339,16 @@ describe("Host interruption ownership", () => {
     const releaseDisposal = deferred();
     const releaseCatch = deferred();
     const releaseOther = deferred();
-    const inputs: RoutineInput[] = [];
-    let disposing = false;
-    let otherRunId: string | undefined;
-    let notified = false;
+    const invocations = recorder<RoutineInput>();
+    const inputs = invocations.values;
+    const disposing = deferred();
+    const disposalEntered = vi.fn();
+    const disposed = vi.fn();
+    const advanced = deferred<ArcHostStep>();
+    const notified = deferred<string>();
     const env = await fixture({
       async run(input) {
-        inputs.push(input);
+        invocations.record(input);
         if (inputs.length === 1) await releaseWorker.promise;
         else if (input.routine.arcRunId === inputs[0]!.routine.arcRunId)
           await releaseCatch.promise;
@@ -350,13 +357,29 @@ describe("Host interruption ownership", () => {
       },
       async disposeRoutine(input) {
         if (input.routineId !== inputs[0]!.routine.id) return;
-        disposing = true;
+        disposalEntered();
+        disposing.resolve();
         await releaseDisposal.promise;
+        disposed();
       },
     });
-    env.events.registerWorkEventHandler((event) => {
-      if (event.kind !== "run:interruption-occurred") return;
-      notified = true;
+    const commits = observeCommits(env.routineStore!);
+    const advance = env.host.advanceAction.bind(env.host);
+    vi.spyOn(env.host, "advanceAction").mockImplementation(
+      (id, frontier, input) => {
+        const result = advance(id, frontier, input);
+        if (
+          id === inputs[0]?.routine.arcRunId &&
+          "hostCallOutcome" in input &&
+          input.hostCallOutcome.kind === "interruption"
+        )
+          void result.then(advanced.resolve, advanced.reject);
+        return result;
+      },
+    );
+    const unsubscribe = env.events.registerWorkEventHandler((event) => {
+      if (event.kind === "run:interruption-occurred")
+        notified.resolve(event.arcRunId);
     });
     try {
       await collectAsync(
@@ -365,54 +388,84 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => inputs.length === 1);
+      const first = await invocations.after(0, () => true, "original worker");
+      const original = first.value.routine;
+      expect(inputs).toHaveLength(1);
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await waitFor(() => notified);
+      const [next, interrupted] = await Promise.all([
+        advanced.promise,
+        notified.promise,
+      ]);
+      expect(next.kind).toBe("action");
+      expect(
+        next.kind === "action" && next.frontier.briefs.judgments,
+      ).toHaveLength(1);
+      expect(interrupted).toBe(original.arcRunId);
       await collectAsync(
         env.workerHub!.submitInbound({
           content: "other",
           metadata: { principal: "other" },
         }),
       );
-      otherRunId = (await collectAsync(env.store.listStates())).find(
+      const otherRunId = (await collectAsync(env.store.listStates())).find(
         ([, state]) => state.ownerPrincipal === "other",
       )![1].arcRunId;
-      expect(otherRunId).not.toBe(inputs[0]!.routine.arcRunId);
-      await waitFor(
-        async () =>
-          (await collectAsync(env.routineStore!.listRoutines(otherRunId)))
-            .length === 1,
+      expect(otherRunId).not.toBe(original.arcRunId);
+      const other = await invocations.after(
+        first.position,
+        () => true,
+        "independent worker",
       );
-      await waitFor(() => inputs.length === 2);
-      expect(inputs[1]!.routine.arcRunId).toBe(otherRunId);
-      expect(disposing).toBe(false);
+      expect(inputs).toHaveLength(2);
+      expect(other.value.routine.arcRunId).toBe(otherRunId);
+      expect(
+        await collectAsync(env.routineStore!.listRoutines(otherRunId)),
+      ).toHaveLength(1);
+      expect(disposalEntered).not.toHaveBeenCalled();
+      const mark = commits.mark();
       releaseWorker.resolve();
-      await waitFor(() => disposing && inputs.length === 3);
-      expect(inputs[2]!.routine.contextKey).toBe(inputs[0]!.routine.contextKey);
+      const [caught] = await Promise.all([
+        invocations.after(other.position, () => true, "catch worker"),
+        disposing.promise,
+      ]);
+      expect(inputs).toHaveLength(3);
+      expect(caught.value.routine.arcRunId).toBe(original.arcRunId);
+      expect(caught.value.routine.contextKey).toBe(original.contextKey);
       releaseOther.resolve();
-      await waitFor(async () =>
-        (await collectAsync(env.routineStore!.listRoutines(otherRunId!))).every(
-          (routine) => routine.status === "finished",
-        ),
+      await commits.after(
+        mark,
+        (entry) =>
+          entry.kind === "routine" &&
+          entry.arcRunId === otherRunId &&
+          entry.id === other.value.routine.id &&
+          entry.status === "finished",
+        "independent routine finished",
       );
+      expect(
+        await collectAsync(env.routineStore!.listRoutines(otherRunId)),
+      ).toMatchObject([{ id: other.value.routine.id, status: "finished" }]);
+      expect(disposed).not.toHaveBeenCalled();
       releaseDisposal.resolve();
     } finally {
       releaseWorker.resolve();
       releaseDisposal.resolve();
       releaseCatch.resolve();
       releaseOther.resolve();
-      env.host.stop();
+      unsubscribe();
+      await env.host.stop();
       await env.workerHub!.stop();
     }
+    expect(disposed).toHaveBeenCalledTimes(1);
   });
 
   it("interruption.context waits for old writes while independent work bypasses the context waiter", async () => {
     const releaseWrite = deferred();
     const releaseDisposal = deferred();
     const releaseCatch = deferred();
-    const inputs: RoutineInput[] = [];
+    const inputs = new CallLog<RoutineInput>();
     let oldRunId: string | undefined;
+    const disposal = deferred();
     let disposing = false;
     const env = await fixture(
       {
@@ -429,11 +482,13 @@ describe("Host interruption ownership", () => {
         async disposeRoutine(input) {
           if (input.routineId !== inputs[0]?.routine.id) return;
           disposing = true;
+          disposal.resolve();
           await releaseDisposal.promise;
         },
       },
       false,
     );
+    const commits = observeCommits(env.routineStore!);
     try {
       await collectAsync(
         env.workerHub!.submitInbound({
@@ -441,13 +496,14 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => inputs.length === 1);
+      await inputs.reached(1);
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await waitFor(
+      await commits.until(
         async () =>
           (await collectAsync(env.routineStore!.listRoutines(oldRunId!)))
             .length === 2,
+        "routine write",
       );
       expect(inputs).toHaveLength(1);
       await collectAsync(
@@ -456,11 +512,11 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "other" },
         }),
       );
-      await waitFor(() => inputs.length === 2);
+      await inputs.reached(2);
       expect(inputs[1]!.routine.arcRunId).not.toBe(oldRunId);
       expect(disposing).toBe(false);
       releaseWrite.resolve();
-      await waitFor(() => disposing && inputs.length === 3);
+      await Promise.all([disposal.promise, inputs.reached(3)]);
       expect(inputs[2]!.routine.contextKey).toBe(inputs[0]!.routine.contextKey);
     } finally {
       releaseWrite.resolve();
@@ -474,7 +530,7 @@ describe("Host interruption ownership", () => {
   it("interruption.context never prepares or invokes a superseded context waiter", async () => {
     const releaseWrite = deferred();
     const releaseCatch = deferred();
-    const inputs: RoutineInput[] = [];
+    const inputs = new CallLog<RoutineInput>();
     const env = await fixture(
       {
         async run(input) {
@@ -488,6 +544,7 @@ describe("Host interruption ownership", () => {
       },
       false,
     );
+    const commits = observeCommits(env.routineStore!);
     await env.host.registerArc(
       "ownership",
       parse(
@@ -506,24 +563,26 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => inputs.length === 1);
+      await inputs.reached(1);
       const runId = inputs[0]!.routine.arcRunId;
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await waitFor(
+      await commits.until(
         async () =>
           (await collectAsync(env.routineStore!.listRoutines(runId))).length ===
           2,
+        "routine write",
       );
       env.clock.advanceTo(1200);
       env.clock.fireDue();
-      await waitFor(
+      await commits.until(
         async () =>
           (await collectAsync(env.routineStore!.listRoutines(runId))).length ===
           3,
+        "routine write",
       );
       releaseWrite.resolve();
-      await waitFor(() => inputs.length === 2);
+      await inputs.reached(2);
       const routines = await collectAsync(
         env.routineStore!.listRoutines(runId),
       );
@@ -542,8 +601,8 @@ describe("Host interruption ownership", () => {
     const release = deferred();
     const releaseDisposal = deferred();
     const releaseCatch = deferred();
-    const inputs: RoutineInput[] = [];
-    let questionReleased = false;
+    const inputs = new CallLog<RoutineInput>();
+    const questionReleased = deferred();
     const env = await fixture({
       async run(input) {
         inputs.push(input);
@@ -565,7 +624,7 @@ describe("Host interruption ownership", () => {
         await input.effects
           .emit({ situation: { cause: "question" }, content: "old question" })
           .catch(() => {
-            questionReleased = true;
+            questionReleased.resolve();
           });
         await release.promise;
         return { suspension: "paused" };
@@ -584,17 +643,19 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => inputs.length === 1);
+      await inputs.reached(1);
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await waitFor(() => questionReleased);
+      await questionReleased.promise;
       release.resolve();
-      await waitFor(() => inputs.length === 2);
+      await inputs.reached(2);
       releaseDisposal.resolve();
-      await waitFor(() =>
-        env.logs.some(
-          (record) => record.event === "worker_hub.routine.disposal_failed",
-        ),
+      await env.logs.until(
+        () =>
+          env.logs.some(
+            (record) => record.event === "worker_hub.routine.disposal_failed",
+          ),
+        "diagnostic",
       );
       const old = inputs[0]!;
       expect((await env.routineStore!.getRoutine(old.routine.id))?.status).toBe(
@@ -611,10 +672,11 @@ describe("Host interruption ownership", () => {
       expect(probeRetention(env.workerHub!).transient.scopes).toBe(1);
       // The reissued original work selects the worker whose disposal failed.
       releaseCatch.resolve();
-      await waitFor(
+      await env.logs.until(
         async () =>
           (await env.workerHub!.getExecutionControlView(old.routine.arcRunId))
             .status === "internal-error",
+        "interruption control",
       );
       expect(
         await env.workerHub!.getExecutionControlView(old.routine.arcRunId),
@@ -635,21 +697,38 @@ describe("Host interruption ownership", () => {
     const releaseWorker = deferred();
     const releaseDisposal = deferred();
     const releaseCatch = deferred();
+    const entries = new CallLog<void>();
     let runs = 0;
+    const disposal = deferred();
     let disposing = false;
     const env = await fixture({
       async run() {
         runs++;
+        entries.push(undefined);
         if (runs === 1) await releaseWorker.promise;
         else await releaseCatch.promise;
         return { outcome: "completed" };
       },
       async disposeRoutine() {
         disposing = true;
+        disposal.resolve();
         await releaseDisposal.promise;
       },
     });
-    const advances = vi.spyOn(env.host, "advanceAction");
+    const interruption = deferred<ArcHostStep>();
+    const advance = env.host.advanceAction.bind(env.host);
+    const advances = vi
+      .spyOn(env.host, "advanceAction")
+      .mockImplementation((...args) => {
+        const result = advance(...args);
+        const input = args[2];
+        if (
+          "hostCallId" in input &&
+          input.hostCallOutcome.kind === "interruption"
+        )
+          void result.then(interruption.resolve, interruption.reject);
+        return result;
+      });
     try {
       await collectAsync(
         env.workerHub!.submitInbound({
@@ -657,22 +736,15 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => runs === 1);
+      await entries.reached(1);
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await waitFor(() =>
-        advances.mock.calls.some(
-          ([, , input]) =>
-            "hostCallId" in input &&
-            input.hostCallOutcome.kind === "interruption",
-        ),
-      );
-      const delivery = advances.mock.results.at(-1)!;
-      const next = await delivery.value;
+      const next = await interruption.promise;
+      if (next.kind !== "action") throw new Error("Expected catch frontier");
       expect(next.frontier.briefs.judgments).toHaveLength(1);
       expect(disposing).toBe(false);
       releaseWorker.resolve();
-      await waitFor(() => disposing && runs === 2);
+      await Promise.all([disposal.promise, entries.reached(2)]);
       expect(
         advances.mock.calls.filter(
           ([, , input]) =>
@@ -756,15 +828,17 @@ describe("Host interruption ownership", () => {
       const committing = deferred();
       const release = deferred();
       const catchRelease = deferred();
+      const entries = new CallLog<void>();
       let runs = 0;
       let runId = "";
       let oldRoutineId = "";
-      let disposed = 0;
-      let notified = false;
+      const disposal = new CallLog<void>();
+      const notified = deferred();
       const env = await fixture({
         async run(input): Promise<RoutineReport> {
           runId = input.routine.arcRunId;
           runs++;
+          entries.push(undefined);
           if (runs > 1) {
             await catchRelease.promise;
             return { cancellation: "superseded" };
@@ -786,12 +860,13 @@ describe("Host interruption ownership", () => {
           };
         },
         async disposeRoutine() {
-          disposed++;
+          disposal.push(undefined);
         },
       });
+      const commits = observeCommits(env.routineStore!);
       env.events.registerWorkEventHandler((event) => {
         if (event.kind !== "run:interruption-occurred") return;
-        notified = true;
+        notified.resolve();
       });
       const put = env.routineStore!.putExecutionControl.bind(env.routineStore);
       env.routineStore!.putExecutionControl = async (control) => {
@@ -811,13 +886,14 @@ describe("Host interruption ownership", () => {
         await committing.promise;
         env.clock.advanceTo(1100);
         env.clock.fireDue();
-        await waitFor(() => notified && disposed === 1);
+        await Promise.all([notified.promise, disposal.reached(1)]);
         release.resolve();
-        await waitFor(() => runs === 2);
-        await waitFor(
+        await entries.reached(2);
+        await commits.until(
           async () =>
             (await env.routineStore!.getRoutine(oldRoutineId))?.status ===
             "skipped",
+          "routine write",
         );
         expect(
           await env.workerHub!.getExecutionControlView(runId),
@@ -843,8 +919,8 @@ describe("Host interruption ownership", () => {
     async (poison) => {
       const release = deferred();
       const inputs: RoutineInput[] = [];
-      const disposed: string[] = [];
-      let questionReleased = false;
+      const disposed = new CallLog<string>();
+      const questionReleased = deferred();
       let retained = false;
       const env = await fixture(
         {
@@ -857,7 +933,7 @@ describe("Host interruption ownership", () => {
                   inputs.length === 1 ? "old question" : "catch question",
               })
               .catch(() => {
-                questionReleased = true;
+                questionReleased.resolve();
               });
             if (inputs.length === 1) {
               await release.promise;
@@ -873,7 +949,7 @@ describe("Host interruption ownership", () => {
         },
         poison,
       );
-      const order: string[] = [];
+      const order = new CallLog<string>();
       const runtimeProgress = RecordingRuntime.prototype.progress;
       vi.spyOn(RecordingRuntime.prototype, "progress").mockImplementation(
         function (this: RecordingRuntime, ...args) {
@@ -885,7 +961,7 @@ describe("Host interruption ownership", () => {
         if (event.kind !== "run:interruption-occurred") return;
         order.push("notification");
       });
-      const asks: string[] = [];
+      const asks = new CallLog<string>();
       env.workerHub!.registerOutboundHandler(
         { role: "*", audience: "*", cause: "*" },
         (message) => {
@@ -899,11 +975,11 @@ describe("Host interruption ownership", () => {
             metadata: { principal: "owner" },
           }),
         );
-        await waitFor(() => asks.length === 1);
+        await asks.reached(1);
         const old = inputs[0]!;
         env.clock.advanceTo(1100);
         env.clock.fireDue();
-        await waitFor(() => order.length === 2 && questionReleased);
+        await Promise.all([order.reached(2), questionReleased.promise]);
         expect(order).toEqual(
           expect.arrayContaining(["notification", "runtime"]),
         );
@@ -916,6 +992,11 @@ describe("Host interruption ownership", () => {
             content: "late",
           }),
         ).rejects.toThrow();
+        await uponPublication(env.events, async () =>
+          (await env.events.list(old.routine.arcRunId)).some(
+            (e) => e.kind === "asks:invalidated",
+          ),
+        );
         const events = await env.events.list(old.routine.arcRunId);
         const occurrence = events.find(
           (event) => event.kind === "run:interruption-occurred",
@@ -928,10 +1009,10 @@ describe("Host interruption ownership", () => {
           }),
         );
         release.resolve();
-        await waitFor(() => disposed.length === 1);
+        await disposed.reached(1);
         expect(retained).toBe(false);
         if (poison) {
-          await waitFor(async () =>
+          await uponPublication(env.events, async () =>
             (await env.events.list(old.routine.arcRunId)).some(
               (event) => event.kind === "routine:skipped",
             ),
@@ -952,7 +1033,7 @@ describe("Host interruption ownership", () => {
             ),
           ).toHaveLength(1);
         } else {
-          await waitFor(() => asks.length === 2);
+          await asks.reached(2);
           expect(inputs[1]!.routine.contextKey).toBe(old.routine.contextKey);
           expect(await old.effects.checkSignal()).toEqual({ kind: "cancel" });
           expect(await inputs[1]!.effects.checkSignal()).toBeUndefined();
@@ -1082,12 +1163,14 @@ describe("Host interruption ownership", () => {
     const releaseAppend = deferred();
     const releaseReplacement = deferred();
     let old: RoutineInput | undefined;
-    let releasedAsk = false;
-    let disposed = false;
+    const releasedAsk = deferred();
+    const disposed = deferred();
+    const entries = new CallLog<void>();
     let runs = 0;
     const env = await fixture({
       async run(input) {
         runs++;
+        entries.push(undefined);
         if (runs > 1) {
           await releaseReplacement.promise;
           return { outcome: "completed" };
@@ -1096,17 +1179,17 @@ describe("Host interruption ownership", () => {
         await input.effects
           .emit({ situation: { cause: "question" }, content: "hold" })
           .catch(() => {
-            releasedAsk = true;
+            releasedAsk.resolve();
           });
         await releaseWorker.promise;
         return { outcome: "completed" };
       },
       async disposeRoutine() {
-        disposed = true;
+        disposed.resolve();
       },
     });
-    let asked = false;
-    let runtimeReceived = false;
+    const asked = deferred();
+    const runtimeReceived = deferred();
     let advancementError: unknown;
     const advance = env.host.advanceAction.bind(env.host);
     vi.spyOn(env.host, "advanceAction").mockImplementation(async (...args) => {
@@ -1120,13 +1203,13 @@ describe("Host interruption ownership", () => {
     env.workerHub!.registerOutboundHandler(
       { role: "*", audience: "*", cause: "*" },
       () => {
-        asked = true;
+        asked.resolve();
       },
     );
     const progress = RecordingRuntime.prototype.progress;
     vi.spyOn(RecordingRuntime.prototype, "progress").mockImplementation(
       function (this: RecordingRuntime, ...args) {
-        if (args[1].move === "interrupt") runtimeReceived = true;
+        if (args[1].move === "interrupt") runtimeReceived.resolve();
         return progress.apply(this, args);
       },
     );
@@ -1145,19 +1228,19 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => asked);
+      await asked.promise;
       env.clock.advanceTo(1100);
       env.clock.fireDue();
-      await waitFor(() => releasedAsk && runtimeReceived);
+      await Promise.all([releasedAsk.promise, runtimeReceived.promise]);
       expect(await old!.effects.checkSignal()).toEqual({ kind: "cancel" });
       releaseWorker.resolve();
-      await waitFor(() => disposed);
-      await waitFor(() => runs === 2);
+      await disposed.promise;
+      await entries.reached(2);
       expect(advancementError).toBeUndefined();
       expect(probeRetention(env.host).transient.actioning).toBe(1);
       expect(probeRetention(env.workerHub!).transient.scopes).toBe(1);
       releaseAppend.resolve();
-      await waitFor(async () =>
+      await uponPublication(env.events, async () =>
         (await env.events.list(old!.routine.arcRunId)).some(
           (event) => event.kind === "asks:invalidated",
         ),
@@ -1336,11 +1419,13 @@ describe("Host interruption ownership", () => {
 
   it("interruption.retirement shutdown fences effects and waits for invocation before disposal", async () => {
     const invocation = deferred();
+    const entered = deferred();
     let input: RoutineInput | undefined;
     let disposed = false;
     const env = await fixture({
       async run(value) {
         input = value;
+        entered.resolve();
         await invocation.promise;
         return { outcome: "completed" };
       },
@@ -1355,7 +1440,8 @@ describe("Host interruption ownership", () => {
           metadata: { principal: "owner" },
         }),
       );
-      await waitFor(() => input !== undefined);
+      await entered.promise;
+      expect(input).toBeDefined();
       const old = input!;
       const before = await env.store.getState(arcRunKey(old.routine.arcRunId));
       const stopping = env.workerHub!.stop();
@@ -1518,7 +1604,11 @@ describe("Host interruption ownership", () => {
               metadata: { principal: `owner-${i}` },
             }),
           );
-        await waitFor(() => probeRetention(host).transient.actioning === 0);
+        await untilOwnership(
+          () => probeRetention(host).transient.actioning,
+          0,
+          "host.actioning",
+        );
         expect(calls).toBe(immediate ? 0 : 20);
         expect(probeRetention(workerHub).transient).toMatchObject({
           scopes: 0,
@@ -1848,6 +1938,7 @@ describe("Host module execution generation boundaries", () => {
 
   it("interruption.generation drops queued and late host module effects in the hub after reopening the same run", async () => {
     const store = new InMemoryArcHostStore();
+    const runWrites = observeRuns(store);
     const host = await createTestArcHost({ store });
     let runs = 0;
     const { workerHub } = makeWorkerHub({
@@ -1912,10 +2003,11 @@ describe("Host module execution generation boundaries", () => {
         (await store.getState(arcRunKey(first.arcRunId)))?.hostModules,
       ).toEqual(before);
       emissions[1]!();
-      await waitFor(
+      await runWrites.until(
         async () =>
           (await store.getState(arcRunKey(first.arcRunId)))?.lifecycle ===
           "completed",
+        "run state",
       );
       expect(runs).toBe(1);
       expect(

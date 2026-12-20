@@ -3,6 +3,7 @@ import type {
   ActionReport,
   ArcTraversalSet,
   HostCallBrief,
+  NodeRef,
   TerminalBrief,
   TriggerBrief,
   TriggerReport,
@@ -12,17 +13,28 @@ import { structurallyEqual } from "../storage/base.js";
 import {
   assertModuleEffect,
   hostCallTraversal,
+  isAbandonedCall,
+  isSettledCall,
   type HostModuleEffect,
   type HostModuleState,
 } from "../types/host-module.js";
 import type { ReplayCheckpoint } from "../types/replay.js";
+
+/**
+ * Reconstruct a saved frontier or retire calls owned by an accepted deflection.
+ * The successor may already contain new calls at the same sites.
+ */
+export type HostModuleProjection = {
+  reconstruct?: boolean;
+  deflectedNode?: NodeRef;
+};
 
 /** Project admitted outcomes and pending addresses without changing the input. */
 export function advanceHostModuleState(
   state: HostModuleState,
   output: ActionBrief | TerminalBrief | TriggerBrief,
   effect?: HostModuleEffect,
-  reconstruct = false,
+  projection: HostModuleProjection = {},
 ): { hostModules: HostModuleState; effectAdmitted: boolean } {
   const hostModules = structuredClone(state);
   let effectAdmitted = false;
@@ -47,7 +59,7 @@ export function advanceHostModuleState(
     hostModules,
     "hostCalls" in output ? output.hostCalls : [],
     output.traversals,
-    reconstruct,
+    projection,
   );
   return { hostModules, effectAdmitted };
 }
@@ -56,44 +68,45 @@ function reconcilePendingCalls(
   state: HostModuleState,
   calls: readonly HostCallBrief[],
   traversals: ArcTraversalSet,
-  reconstruct: boolean,
+  { reconstruct, deflectedNode }: HostModuleProjection,
 ): void {
   const available = new Set(calls);
   for (const record of state.calls) {
     if (record.runtimeCallId === undefined) continue;
     const source = hostCallTraversal(traversals, record.call.sourceRef);
     if (
-      record.enterCount !== undefined &&
-      source?.enterCount !== record.enterCount
+      isSettledCall(record) ||
+      (record.enterCount !== undefined &&
+        (record.call.sourceRef === deflectedNode ||
+          source?.enterCount !== record.enterCount))
     ) {
       record.runtimeCallId = undefined;
       continue;
     }
-    const pending = [...available].find((call) =>
-      reconstruct
-        ? call.sourceRef === record.call.sourceRef &&
-          call.module === record.call.module &&
-          call.operation === record.call.operation &&
-          structurallyEqual(call.target, record.call.target) &&
-          structurallyEqual(call.arguments, record.call.arguments)
-        : call.id === record.runtimeCallId,
-    );
+    // Replay has already mapped action ids. A hidden action can have the
+    // same payload as a visible catch whose submission is still pending.
+    const pending =
+      [...available].find((call) => call.id === record.runtimeCallId) ??
+      (reconstruct && record.enterCount === undefined
+        ? [...available].find(
+            (call) =>
+              call.sourceRef === record.call.sourceRef &&
+              call.module === record.call.module &&
+              call.operation === record.call.operation &&
+              structurallyEqual(call.target, record.call.target) &&
+              structurallyEqual(call.arguments, record.call.arguments),
+          )
+        : undefined);
     if (pending) {
       record.runtimeCallId = pending.id;
       available.delete(pending);
       continue;
     }
-    const resolved = record.effects.some(
-      (effect) =>
-        effect.hostCallOutcome.kind === "resolution" ||
-        effect.hostCallOutcome.kind === "failure",
-    );
-    // Catch evaluation can hide a pending call while its source entry survives.
+    // Only an action entry can hide a call during catch or interruption.
     if (
-      resolved ||
+      record.enterCount === undefined ||
       !source ||
-      source.enterCount !== record.enterCount ||
-      source.state !== undefined
+      (source.state !== undefined && source.state !== "interrupted")
     )
       record.runtimeCallId = undefined;
   }
@@ -133,8 +146,10 @@ export function assertReplayEffect(
   const record = state.calls.find(
     (item) => item.call.hostCallId === effect.hostCallId,
   );
-  if (!record)
-    throw new Error("Replay input references an unknown host occurrence.");
+  if (!record || isAbandonedCall(record))
+    throw new Error(
+      "Replay input references an unknown or abandoned host occurrence.",
+    );
   const outcome = effect.hostCallOutcome;
   const move = "move" in report ? report.move : undefined;
   if (outcome.kind === "resolution") {

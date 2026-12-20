@@ -1,13 +1,12 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createTestArcHost } from "./work-event-fixtures.js";
-
 import { describe, expect, it, vi } from "vitest";
 
 import { DiscoveryService } from "../src/service/discovery.js";
 import { InMemoryArcHostStore, type Dialog } from "../src/testing.js";
 import { beginActivatedDriver, beginView } from "./arc-host-helpers.js";
+import { createTestArcHost } from "./work-event-fixtures.js";
 
 const GREET_ARC = `
 "arc";

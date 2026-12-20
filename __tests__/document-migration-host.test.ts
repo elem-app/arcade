@@ -1,11 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { userMessage } from "./work-event-fixtures.js";
-
 import { parse } from "@elem-app/arc/parser";
 import { toArcRef, toNodeRef, type ArcTraversalSet } from "@elem-app/arc/runtime";
 import type { Document } from "@elem-app/arc/types";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ArcHostService } from "../src/service/arc-host.js";
@@ -22,7 +20,7 @@ import {
 } from "./arc-host-helpers.js";
 import fixture from "./fixtures/document-migrations/node-owned-newcopy-aliases.json";
 import { ALICE_OWNER } from "./helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { createTestArcHost, userMessage } from "./work-event-fixtures.js";
 
 const hosts: ArcHostService[] = [];
 const directories: string[] = [];

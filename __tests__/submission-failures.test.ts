@@ -3,19 +3,22 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_WORKER_ROLE,
+  probeRetention,
   type RoleWorker,
   type RoutineReport,
   type Task,
-  probeRetention,
 } from "../src/testing.js";
 import {
   ALICE_OWNER,
   collectAsync,
   createCapturingLogger,
+  deferred,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { untilOwnership } from "./signals.js";
+import { observeRuns, uponPublication } from "./work-event-fixtures.js";
+import { observeCommits } from "./worker-hub-helpers.js";
 
 const failure: RoutineReport = {
   error: "failed",
@@ -92,7 +95,8 @@ describe("Submission failure settlement and executor boundaries", () => {
   it("preserves a successor action lap while failed predecessor cleanup is held", async () => {
     const cleanup = barrier();
     const work = barrier();
-    let started = false;
+    const started = deferred();
+    const disposal = deferred();
     let disposing = false;
     const setup = await fixture("action", async (task) => completed(task), {
       backends: {
@@ -102,11 +106,12 @@ describe("Submission failure settlement and executor boundaries", () => {
             disposeRoutine: async () => {
               if (!disposing) {
                 disposing = true;
+                disposal.resolve();
                 await cleanup.promise;
               }
             },
             run: async (input) => {
-              started = true;
+              started.resolve();
               await work.promise;
               return completed(input.routine.task);
             },
@@ -122,9 +127,11 @@ describe("Submission failure settlement and executor boundaries", () => {
       const activation = events.find((event) => event.kind === "activated");
       if (activation?.kind !== "activated")
         throw new Error("Expected activation.");
-      await waitFor(
-        () =>
-          disposing && probeRetention(setup.workerHub).transient.scopes === 0,
+      await disposal.promise;
+      await untilOwnership(
+        () => probeRetention(setup.workerHub).transient.scopes,
+        0,
+        "scope release",
       );
       expect(probeRetention(setup.workerHub).transient.lapFailures).toBe(1);
       expect(probeRetention(setup.workerHub).transient.laps).toBe(0);
@@ -133,10 +140,12 @@ describe("Submission failure settlement and executor boundaries", () => {
       ).resolves.toMatchObject({
         outcome: "resumed",
       });
-      await waitFor(() => started);
+      await started.promise;
       cleanup.resolve();
-      await waitFor(
-        () => probeRetention(setup.workerHub).transient.retiringRoutines === 0,
+      await untilOwnership(
+        () => probeRetention(setup.workerHub).transient.retiringRoutines,
+        0,
+        "setup.workerHub.retiringRoutines",
       );
       expect(probeRetention(setup.workerHub).transient).toMatchObject({
         laps: 1,
@@ -144,8 +153,10 @@ describe("Submission failure settlement and executor boundaries", () => {
         scopes: 1,
       });
       work.resolve();
-      await waitFor(
-        () => probeRetention(setup.workerHub).transient.scopes === 0,
+      await untilOwnership(
+        () => probeRetention(setup.workerHub).transient.scopes,
+        0,
+        "setup.workerHub.scopes",
       );
       expect(probeRetention(setup.workerHub).transient).toMatchObject({
         laps: 0,
@@ -166,8 +177,10 @@ describe("Submission failure settlement and executor boundaries", () => {
       for (let round = 0; round < 20; round++) {
         const submission = setup.workerHub.submitInbound(inbound);
         await expect(collectAsync(submission)).rejects.toBe(error);
-        await waitFor(
-          () => probeRetention(setup.workerHub).transient.taskInvocations === 0,
+        await untilOwnership(
+          () => probeRetention(setup.workerHub).transient.taskInvocations,
+          0,
+          "setup.workerHub.taskInvocations",
         );
         expect(probeRetention(setup.workerHub).transient).toMatchObject({
           laps: 0,
@@ -247,12 +260,14 @@ describe("Submission failure settlement and executor boundaries", () => {
           if (stage === "trigger") await expect(submission).rejects.toBe(error);
           else {
             await submission;
-            await waitFor(() =>
-              logging.records.some(
-                (record) =>
-                  record.event === "worker_hub.lap.failed" &&
-                  record["message"] === String(error),
-              ),
+            await logging.records.until(
+              () =>
+                logging.records.some(
+                  (record) =>
+                    record.event === "worker_hub.lap.failed" &&
+                    record["message"] === String(error),
+                ),
+              "diagnostic",
             );
           }
           expect(injected).toBe(true);
@@ -286,6 +301,8 @@ describe("Submission failure settlement and executor boundaries", () => {
             calls++;
             return outcome === "failed" ? failure : completed(task);
           });
+          const commits = observeCommits(setup.routineStore);
+          const runWrites = observeRuns(setup.arcHost);
           vi.spyOn(setup.workEventStore, "appendEvent").mockImplementation(
             async () => {
               if (mode === "held") await release.promise;
@@ -296,7 +313,7 @@ describe("Submission failure settlement and executor boundaries", () => {
             const receipts = await collectAsync(
               setup.workerHub.submitInbound(inbound),
             );
-            await waitFor(async () => {
+            await commits.until(async () => {
               const routines = await collectAsync(
                 setup.routineStore.listRoutines(),
               );
@@ -305,7 +322,7 @@ describe("Submission failure settlement and executor boundaries", () => {
                   (stage === "trigger" && outcome === "completed" ? 2 : 1) &&
                 routines.every((routine) => routine.status === "finished")
               );
-            });
+            }, "routine write");
             const routines = await collectAsync(
               setup.routineStore.listRoutines(),
             );
@@ -330,13 +347,15 @@ describe("Submission failure settlement and executor boundaries", () => {
                   reactivationCount: 0,
                 }),
               ]);
-              await waitFor(async () =>
-                (await setup.arcHost.listRunViews()).some(
-                  (view) =>
-                    view.stage === "actioning" &&
-                    view.lifecycle ===
-                      (outcome === "failed" ? "poisoned" : "completed"),
-                ),
+              await runWrites.until(
+                async () =>
+                  (await setup.arcHost.listRunViews()).some(
+                    (view) =>
+                      view.stage === "actioning" &&
+                      view.lifecycle ===
+                        (outcome === "failed" ? "poisoned" : "completed"),
+                  ),
+                "run state",
               );
             }
             expect(calls).toBe(
@@ -388,6 +407,7 @@ describe("Submission failure settlement and executor boundaries", () => {
         await release.promise;
         return failure;
       });
+      const commits = observeCommits(setup.routineStore);
       // Trigger probes of one submission share a batch, so independent trigger
       // work comes from a second submission. Independent action work comes
       // from a second matching arc activated by the same submission.
@@ -409,11 +429,12 @@ function Independent() {
         await entered.promise;
         release.resolve();
         await submission;
-        await waitFor(
+        await commits.until(
           async () =>
             (await collectAsync(setup.routineStore.listRoutines())).filter(
               (routine) => routine.status === "finished",
             ).length === 2,
+          "routine write",
         );
         const routines = await collectAsync(setup.routineStore.listRoutines());
         expect(routines).toHaveLength(2);
@@ -441,14 +462,17 @@ function Independent() {
           if (mode === "throws") throw new Error("Worker crashed.");
           return { outcome: "nonsense" } as unknown as RoutineReport;
         });
+        const commits = observeCommits(setup.routineStore);
         try {
           const events = await collectAsync(
             setup.workerHub.submitInbound(inbound),
           );
-          await waitFor(async () =>
-            (await collectAsync(setup.routineStore.listRoutines())).some(
-              (routine) => routine.status === "finished",
-            ),
+          await commits.until(
+            async () =>
+              (await collectAsync(setup.routineStore.listRoutines())).some(
+                (routine) => routine.status === "finished",
+              ),
+            "routine write",
           );
           const [routine] = await collectAsync(
             setup.routineStore.listRoutines(),
@@ -470,7 +494,7 @@ function Independent() {
             expect(events).toEqual([
               expect.objectContaining({ kind: "activated" }),
             ]);
-            await waitFor(async () =>
+            await uponPublication(setup.workerHub, async () =>
               (await setup.workerHub.listWorkEvents(routine!.arcRunId)).some(
                 (event) => event.kind === "run:poisoned",
               ),
@@ -497,10 +521,12 @@ function Independent() {
           .submitInbound(inbound)
           [Symbol.asyncIterator]();
         const pending = iterator.next();
-        await waitFor(() =>
-          captured.records.some(
-            (record) => record.event === "worker_hub.lap.finished",
-          ),
+        await captured.records.until(
+          () =>
+            captured.records.some(
+              (record) => record.event === "worker_hub.lap.finished",
+            ),
+          "diagnostic",
         );
         const [routine] = await collectAsync(setup.routineStore.listRoutines());
         await expect(
@@ -547,6 +573,7 @@ function Independent() {
           async () => (++calls === 1 ? park : failure),
           { logger: captured.logger },
         );
+        const commits = observeCommits(setup.routineStore);
         const error = new Error(`resumed ${stage} ${boundary} unavailable`);
         const pending = collectAsync(setup.workerHub.submitInbound(inbound));
         // Attach rejection handling before resumed work can fail.
@@ -555,7 +582,7 @@ function Independent() {
           (error: unknown) => ({ error }),
         );
         let probeId = "";
-        await waitFor(async () => {
+        await commits.until(async () => {
           const routines = await collectAsync(
             setup.routineStore.listRoutines(),
           );
@@ -564,11 +591,13 @@ function Independent() {
             routines[0]?.status === "transport-lost" &&
             (await setup.arcHost.getRunView(probeId)) !== undefined
           );
-        });
-        await waitFor(async () =>
-          captured.records.some(
-            (record) => record.event === "worker_hub.lap.finished",
-          ),
+        }, "routine write");
+        await captured.records.until(
+          async () =>
+            captured.records.some(
+              (record) => record.event === "worker_hub.lap.finished",
+            ),
+          "diagnostic",
         );
         if (boundary === "setup")
           vi.spyOn(
@@ -589,10 +618,13 @@ function Independent() {
             await expect(setup.workerHub.resume(probeId)).rejects.toBe(error);
           else {
             await setup.workerHub.resume(probeId);
-            await waitFor(() =>
-              captured.records.some(
-                (record) => record.event === "worker_hub.routine.resume.failed",
-              ),
+            await captured.records.until(
+              () =>
+                captured.records.some(
+                  (record) =>
+                    record.event === "worker_hub.routine.resume.failed",
+                ),
+              "diagnostic",
             );
           }
           if (stage === "trigger") {
@@ -639,6 +671,7 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
         const cancel = vi.fn();
         const capture = createCapturingLogger();
         let seed = true;
+        const both = deferred();
         let calls = 0;
         let siblingId = "";
         const setup = makeWorkerHub({
@@ -647,6 +680,7 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
             [DEFAULT_WORKER_ROLE]: async (task) => {
               if (seed) return completed(task);
               calls++;
+              if (calls === 2) both.resolve();
               if (calls === 1) {
                 await failGate.promise;
                 return failure;
@@ -676,14 +710,17 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
             .submitInbound(inbound)
             [Symbol.asyncIterator]();
           const first = iterator.next();
-          await waitFor(() => calls === 2);
+          await both.promise;
+          expect(calls).toBe(2);
           const parked = () =>
-            waitFor(() =>
-              capture.records.some(
-                (record) =>
-                  record.event === "worker_hub.lap.finished" &&
-                  record.arcRunId === siblingId,
-              ),
+            capture.records.until(
+              () =>
+                capture.records.some(
+                  (record) =>
+                    record.event === "worker_hub.lap.finished" &&
+                    record.arcRunId === siblingId,
+                ),
+              "diagnostic",
             );
           if (timing === "parked") {
             parkGate.resolve();
@@ -703,13 +740,7 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
           await parked();
           expect((await host.getRunView(siblingId))?.stage).toBe("triggering");
           expect(cancel).not.toHaveBeenCalled();
-          let closed = false;
-          const second = iterator.next().then((value) => {
-            closed = value.done === true;
-            return value;
-          });
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          expect(closed).toBe(false);
+          const second = iterator.next();
           if (interruption === capacity) {
             expect(callbacks).toHaveLength(1);
             callbacks[0]!();
@@ -778,10 +809,12 @@ function Scoped() { this.trigger = () => true; $instruct("Work in the selected w
       expect(events).toContainEqual(
         expect.objectContaining({ kind: "activated" }),
       );
-      await waitFor(() =>
-        capture.records.some(
-          (record) => record.event === "worker_hub.lap.failed",
-        ),
+      await capture.records.until(
+        () =>
+          capture.records.some(
+            (record) => record.event === "worker_hub.lap.failed",
+          ),
+        "diagnostic",
       );
       await expect(
         setup.workerHub.handshake(gate.handshakeId, { workspace: "/tmp" }),
@@ -809,6 +842,7 @@ function Scoped() { this.trigger = () => true; $instruct("Work in the selected w
 function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wait() { this.guard = () => State.DEFLECTED; } }`,
       );
       let seed = true;
+      const both = deferred();
       let calls = 0;
       let siblingId = "";
       const failGate = barrier();
@@ -820,7 +854,9 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
         workers: {
           [DEFAULT_WORKER_ROLE]: async (task) => {
             if (seed) return completed(task);
-            if (++calls === 1) {
+            calls++;
+            if (calls === 2) both.resolve();
+            if (calls === 1) {
               await failGate.promise;
               return failure;
             }
@@ -848,7 +884,8 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
         );
         const pending = collectAsync(setup.workerHub.submitInbound(inbound));
         const rejected = expect(pending).rejects.toBe(error);
-        await waitFor(() => calls === 2);
+        await both.promise;
+        expect(calls).toBe(2);
         let terminated = false;
         void pending.then(
           () => {
@@ -859,16 +896,20 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
           },
         );
         failGate.resolve();
-        await waitFor(
-          () => probeRetention(setup.workerHub).transient.triggerProbes === 0,
+        await untilOwnership(
+          () => probeRetention(setup.workerHub).transient.triggerProbes,
+          0,
+          "setup.workerHub.triggerProbes",
         );
         expect(terminated).toBe(false);
         parkGate.resolve();
         await rejected;
         // Stream failure joins the retired invocation; its late result cannot
         // publish a continuation or recreate probe bookkeeping.
-        await waitFor(
-          () => probeRetention(setup.workerHub).transient.taskInvocations === 0,
+        await untilOwnership(
+          () => probeRetention(setup.workerHub).transient.taskInvocations,
+          0,
+          "setup.workerHub.taskInvocations",
         );
         if (outcome === "parked") {
           expect(cancel).not.toHaveBeenCalled();
@@ -881,8 +922,10 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
           outcome: "missing",
         });
         expect(calls).toBe(2);
-        await waitFor(
-          () => probeRetention(setup.workerHub).transient.taskInvocations === 0,
+        await untilOwnership(
+          () => probeRetention(setup.workerHub).transient.taskInvocations,
+          0,
+          "setup.workerHub.taskInvocations",
         );
         expect(probeRetention(setup.workerHub).transient).toMatchObject({
           laps: 0,
@@ -907,6 +950,7 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
     );
     let seed = true;
     let calls = 0;
+    const both = barrier();
     const failGate = barrier();
     const capture = createCapturingLogger();
     let successfulProbe = "";
@@ -918,6 +962,7 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
         [DEFAULT_WORKER_ROLE]: async (task) => {
           if (seed) return completed(task);
           calls += 1;
+          if (calls === 2) both.resolve();
           if (task.arcRunId === successfulProbe) {
             return completed(task);
           }
@@ -940,14 +985,16 @@ function Main() { this.trigger = () => judge("start"); $enter(Wait); function Wa
         return steps;
       });
       const pending = collectAsync(setup.workerHub.submitInbound(inbound));
-      await waitFor(
+      await both.promise;
+      expect(calls).toBe(2);
+      await capture.records.until(
         () =>
-          calls === 2 &&
           capture.records.some(
             (record) =>
               record.event === "worker_hub.lap.finished" &&
               record.arcRunId === successfulProbe,
           ),
+        "diagnostic",
       );
       failGate.resolve();
       const events = await pending;

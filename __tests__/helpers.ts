@@ -6,15 +6,6 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vitest";
-import type { HostCall, HostModuleContext } from "../src/types/host-module.js";
-import {
-  bindModuleEffects,
-  createTestArcHost,
-  executionControlFor,
-  historyFor,
-  userMessage,
-  workEventsFor,
-} from "./work-event-fixtures.js";
 
 import {
   createClaudeSdkBackendForTesting,
@@ -66,6 +57,16 @@ import {
 } from "../src/testing.js";
 import type { Backend } from "../src/types/backend.js";
 import type { ExecutionControlView } from "../src/types/execution-control.js";
+import type { HostCall, HostModuleContext } from "../src/types/host-module.js";
+import { CallLog } from "./signals.js";
+import {
+  bindModuleEffects,
+  createTestArcHost,
+  executionControlFor,
+  historyFor,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 export const ARC_RUN_ID: ArcRunId = "run-alice-thread-1";
 
@@ -316,6 +317,7 @@ export function makeWorkerHub(opts: {
   submissionQueue?: { maxEvents?: number; maxBytes?: number };
 }): {
   workerHub: WorkerHubService;
+  startup: Promise<void>;
   historyStore: HistoryStore;
   routineStore: WorkerHubStore;
   workEventStore: WorkEventStore;
@@ -372,7 +374,7 @@ export function makeWorkerHub(opts: {
       { backend },
     ]),
   );
-  void workerHub.start({
+  const startup = workerHub.start({
     workers: {
       ...(opts.workerSlots?.default !== undefined
         ? { default: { backend: opts.workerSlots.default } }
@@ -388,14 +390,28 @@ export function makeWorkerHub(opts: {
             : { backend: opts.fastTriggerBackend },
     },
   });
-  return { workerHub, historyStore, routineStore, workEventStore };
+  return { workerHub, startup, historyStore, routineStore, workEventStore };
+}
+
+/** Observe hub progress without enabling log serialization or retaining worker payloads. */
+export function observeHubProgress() {
+  const records = new CallLog<{ event: string; arcRunId: unknown }>();
+  const base = createArcadeLogger();
+  const logger: ArcadeLogger = {
+    ...base,
+    info(event, fields) {
+      records.push({ event, arcRunId: fields?.arcRunId });
+      base.info(event, fields);
+    },
+  };
+  return { logger, records };
 }
 
 export function createCapturingLogger(level: "info" | "debug" = "debug"): {
   logger: ReturnType<typeof createArcadeLogger>;
-  records: ArcadeLogRecord[];
+  records: CallLog<ArcadeLogRecord>;
 } {
-  const records: ArcadeLogRecord[] = [];
+  const records = new CallLog<ArcadeLogRecord>();
   const sink: ArcadeLogSink = {
     write: (record) => records.push(structuredClone(record)),
   };
@@ -566,22 +582,10 @@ export class StubWorkerHub {
     >
   >;
 
-  /**
-   * @param replyOnSubmit when set, the stub schedules a microtask that pushes
-   *   one outbound message through registered outbound handlers after every
-   *   `submitInbound` call.
-   */
-  constructor(opts: { replyOnSubmit?: OutboundMessage } = {}) {
-    const reply = opts.replyOnSubmit;
-    const emitReply = () => this.emitOutbound(reply!);
+  constructor() {
     const currentReceipt = () => this.receipt;
     this.submitInbound = vi.fn(
       (input: InboundMessage): AsyncIterable<InboundLifecycleEvent> => {
-        if (reply) {
-          setTimeout(() => {
-            void emitReply();
-          }, 0);
-        }
         return (async function* () {
           yield* stubLifecycleEvents(input, currentReceipt());
         })();
@@ -602,17 +606,6 @@ export class StubDiscovery {
   readonly discoverArcadeWorkspaces = vi.fn(async (): Promise<string[]> => []);
   readonly registerArcsFromDirectory = vi.fn(async () => 0);
   readonly registerArcsFromWorkspace = vi.fn(async () => 0);
-}
-
-export async function waitFor(
-  predicate: () => boolean | Promise<boolean>,
-): Promise<void> {
-  const deadline = Date.now() + 1000;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("Timed out waiting for condition.");
 }
 
 export async function collectAsync<T>(items: AsyncIterable<T>): Promise<T[]> {

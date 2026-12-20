@@ -3,12 +3,10 @@ import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createContinuityPreparation } from "../src/backends/continuity.js";
-import { expectedTaskContextKey } from "./backend-helpers.js";
-
 import { describe, expect, it, vi } from "vitest";
 
 import { createClaudeSdkBackendForTesting } from "../src/backends/claude-sdk-backend.js";
+import { createContinuityPreparation } from "../src/backends/continuity.js";
 import type { JsonValue, RoutineInput, WorkerHost } from "../src/index.js";
 import {
   ClaudeSdkWorker,
@@ -24,6 +22,7 @@ import {
 } from "../src/testing.js";
 import {
   callSdkReport,
+  expectedTaskContextKey,
   noopDiagnostics,
   outbound,
   participantObservationTask,
@@ -38,11 +37,13 @@ import {
   firstTask,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { CallLog } from "./signals.js";
+import { uponPublication } from "./work-event-fixtures.js";
 import {
   drainLifecycle,
+  observeCommits,
   settleFirstRoutine,
   submitActivation,
 } from "./worker-hub-helpers.js";
@@ -53,7 +54,7 @@ describe("ClaudeSdkWorker", () => {
   it("routes current Claude observation participants through waiting input tools across session reuse", async () => {
     const instruction = await firstTask();
     const recipients = ["supervisor", "reviewer"];
-    const emitted: OutboundMessage[] = [];
+    const emitted = new CallLog<OutboundMessage>();
     const gates = Array.from({ length: 4 }, () => deferred<string>());
     const exercise = async (
       call: (name: string, input: Record<string, unknown>) => Promise<unknown>,
@@ -92,7 +93,7 @@ describe("ClaudeSdkWorker", () => {
           settled = true;
         });
         const position = index * 2 + offset;
-        await waitFor(() => emitted.length === position + 1);
+        await emitted.reached(position + 1);
         expect(settled).toBe(false);
         expect(emitted[position]!.situation).toMatchObject({
           audience,
@@ -244,7 +245,7 @@ describe("ClaudeSdkWorker", () => {
     }
   });
 
-  it("rebinds the Claude report schema before reusing a session for a different brief", async () => {
+  it("resumes Claude in a fresh query when the report schema changes", async () => {
     const instruction = await firstTask();
     const semantic: Task = {
       kind: "semantic",
@@ -288,11 +289,41 @@ describe("ClaudeSdkWorker", () => {
         },
       },
     };
-    const { query, states } = streamingQueryReturning(
-      [{ outcome: "completed" }, completed, { outcome: "completed" }],
-      async (params, index) => {
-        const server = params.options!.mcpServers!
-          .arcade_internal as unknown as {
+    const reports: RoutineReport[] = [
+      { outcome: "completed" },
+      completed,
+      { outcome: "completed" },
+    ];
+    const query = vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) => {
+      const index = query.mock.calls.length - 1;
+      return sdkMessages(params, `schema-session-${index}`, reports[index]);
+    });
+    const worker = durableClaudeWorker({
+      query: query as unknown as ClaudeSdkQueryFn,
+      sessionCache: { maxPreparedStarts: 0 },
+    });
+    try {
+      for (const [index, task] of [
+        instruction,
+        semantic,
+        instruction,
+      ].entries()) {
+        const result = await runBackend(
+          worker,
+          routine(task, {
+            id: `schema:${index}`,
+            contextKey: "schema-session",
+          }),
+          context(),
+          noopRoutineEffects(),
+          noopDiagnostics,
+        );
+        expect(result).toMatchObject(reports[index]!);
+        const options = query.mock.calls[index]![0].options!;
+        expect(options.resume).toBe(
+          index === 0 ? undefined : `schema-session-${index - 1}`,
+        );
+        const server = options.mcpServers!.arcade_internal as unknown as {
           instance: {
             _registeredTools: {
               report: {
@@ -310,39 +341,8 @@ describe("ClaudeSdkWorker", () => {
         expect(
           schema.safeParse({ report: { outcome: "completed" } }).success,
         ).toBe(index !== 1);
-      },
-    );
-    const worker = new ClaudeSdkWorker({
-      query,
-      sessionCache: { maxPreparedStarts: 0 },
-    });
-    try {
-      for (const [index, task] of [
-        instruction,
-        semantic,
-        instruction,
-      ].entries()) {
-        await runBackend(
-          worker,
-          routine(task, {
-            id: `schema:${index}`,
-            contextKey: "schema-session",
-          }),
-          context(),
-          noopRoutineEffects(),
-          noopDiagnostics,
-        );
-        await worker.disposeRoutine({
-          arcRunId: task.arcRunId,
-          routineId: `schema:${index}`,
-        });
       }
-      expect(query).toHaveBeenCalledOnce();
-      expect(
-        states[0]!.setMcpServers.mock.calls.map(([servers]) =>
-          Object.keys(servers),
-        ),
-      ).toEqual([[], ["arcade_internal"], [], ["arcade_internal"]]);
+      expect(query).toHaveBeenCalledTimes(3);
     } finally {
       await worker.stop();
     }
@@ -695,14 +695,13 @@ describe("ClaudeSdkWorker", () => {
     });
     try {
       const run = await submitActivation(workerHub, "start");
-      await expect
-        .poll(
-          async () =>
-            (await workerHub.listWorkEvents(run)).filter(
-              (event) => event.kind === "routine:finished",
-            ).length,
-        )
-        .toBe(2);
+      await uponPublication(
+        workerHub,
+        async () =>
+          (await workerHub.listWorkEvents(run)).filter(
+            (e) => e.kind === "routine:finished",
+          ).length === 2,
+      );
       expect(query).toHaveBeenCalledTimes(1);
       expect(query.mock.calls[0]![0].options.resume).toBeUndefined();
       expect(states[0]!.prompts[0]).toContain("First work.");
@@ -710,6 +709,68 @@ describe("ClaudeSdkWorker", () => {
       expect(states[0]!.close).not.toHaveBeenCalled();
     } finally {
       await workerHub.stop();
+    }
+  });
+
+  it("reserves a ready Claude instruction start for the next instruction across semantic work", async () => {
+    const instruction = await firstTask();
+    const semantic = participantObservationTask(instruction, "supervisor");
+    const consume = vi.fn();
+    const startup = vi.fn(
+      async (params: Parameters<ClaudeSdkStartupFn>[0]) => ({
+        query: (prompt: Parameters<ClaudeSdkQueryFn>[0]["prompt"]) => {
+          consume();
+          return sdkMessages({ prompt, options: params?.options }, "prepared", {
+            outcome: "completed",
+          });
+        },
+        close: vi.fn(),
+      }),
+    );
+    const query = vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
+      sdkMessages(
+        params,
+        "cold",
+        query.mock.calls.length === 1
+          ? { outcome: "completed" }
+          : {
+              outcome: "completed",
+              semantic: {
+                observations: {
+                  "observe:answer": { status: "resolved", value: "yes" },
+                },
+              },
+            },
+      ),
+    );
+    const worker = new ClaudeSdkWorker({
+      query: query as unknown as ClaudeSdkQueryFn,
+      startup: startup as unknown as ClaudeSdkStartupFn,
+      sessionCache: { maxPreparedStarts: 1, maxIdleSessions: 0 },
+    });
+    const run = (task: Task, id: string) =>
+      runBackend(
+        worker,
+        routine(task, { id }),
+        context(),
+        noopRoutineEffects(),
+        noopDiagnostics,
+      );
+    try {
+      await run(instruction, "primer");
+      expect(startup).toHaveBeenCalledOnce();
+      await expect(run(semantic, "observation")).resolves.toMatchObject({
+        outcome: "completed",
+        backendDetails: { preparedStartUsed: false },
+      });
+      expect(consume).not.toHaveBeenCalled();
+      await expect(run(instruction, "consumer")).resolves.toMatchObject({
+        outcome: "completed",
+        backendDetails: { preparedStartUsed: true },
+      });
+      expect(consume).toHaveBeenCalledOnce();
+    } finally {
+      await worker.stop();
     }
   });
 
@@ -2004,6 +2065,7 @@ describe("ClaudeSdkWorker", () => {
 
   it("does not fast-path relative paths that resolve outside the workspace", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
+    const decisions: string[] = [];
     const emitted: OutboundMessage[] = [];
     const query = vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
       sdkMessages(
@@ -2019,7 +2081,7 @@ describe("ClaudeSdkWorker", () => {
             },
             canUseOptions("write-outside"),
           );
-          expect(verdict.behavior).toBe("deny");
+          decisions.push(verdict.behavior);
         },
       ),
     );
@@ -2058,6 +2120,7 @@ describe("ClaudeSdkWorker", () => {
 
     const { arcRunId } = await settleFirstRoutine(workerHub, routineStore);
 
+    expect(decisions).toEqual(["deny"]);
     expect(
       emitted.filter((m) => m.situation.cause === "permission-ask"),
     ).toHaveLength(1);
@@ -2141,6 +2204,7 @@ describe("ClaudeSdkWorker", () => {
   it("routes Bash through permission ask before running from the SDK workspace", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const emitted: OutboundMessage[] = [];
+    let permission: unknown;
     let observedStdout = "";
     let observedCwd: string | undefined;
     const command =
@@ -2156,11 +2220,8 @@ describe("ClaudeSdkWorker", () => {
             { command },
             canUseOptions("bash-command-1"),
           );
-          expect(verdict).toMatchObject({
-            behavior: "allow",
-            updatedInput: { command },
-          });
-
+          permission = verdict;
+          if (verdict.behavior !== "allow") return;
           const cwd = params.options!.cwd;
           observedCwd = cwd;
           const { stdout } = await execFileAsync("bash", ["-lc", command], {
@@ -2207,6 +2268,10 @@ describe("ClaudeSdkWorker", () => {
 
     const { arcRunId } = await settleFirstRoutine(workerHub, routineStore);
 
+    expect(permission).toMatchObject({
+      behavior: "allow",
+      updatedInput: { command },
+    });
     expect(observedCwd).toBe(
       (await arcHost.getRunWorkspaceContext(arcRunId)).workspacePath,
     );
@@ -3355,6 +3420,7 @@ function Watch() {
   }
 }`,
     );
+    const decisions: string[] = [];
     const emitted: OutboundMessage[] = [];
     const query = vi.fn((params: Parameters<ClaudeSdkQueryFn>[0]) =>
       sdkMessages(
@@ -3369,7 +3435,7 @@ function Watch() {
             { url: "https://example.com", prompt: "Summarize this page." },
             canUseOptions(`web-fetch-${query.mock.calls.length}`),
           );
-          expect(verdict.behavior).toBe("allow");
+          decisions.push(verdict.behavior);
         },
       ),
     );
@@ -3381,6 +3447,7 @@ function Watch() {
         query: query as unknown as ClaudeSdkQueryFn,
       },
     });
+    const commits = observeCommits(routineStore);
 
     workerHub.registerOutboundHandler(
       {
@@ -3408,13 +3475,15 @@ function Watch() {
     );
 
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(
+    await commits.until(
       async () =>
         (await collectAsync(routineStore.listRoutines(arcRunId))).filter(
           (routine) => routine.status === "finished",
         ).length === 3,
+      "routine write",
     );
 
+    expect(decisions).toEqual(["allow", "allow", "allow"]);
     expect(
       emitted.filter((m) => m.situation.cause === "permission-ask"),
     ).toHaveLength(2);
@@ -3858,7 +3927,6 @@ async function* sdkMessages(
 type StreamingQueryState = {
   prompts: string[];
   setModel: ReturnType<typeof vi.fn>;
-  setMcpServers: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
 };
 
@@ -3877,10 +3945,6 @@ function streamingQueryReturning(
     const state: StreamingQueryState = {
       prompts: [],
       setModel: vi.fn(async () => undefined),
-      setMcpServers: vi.fn(async (servers) => {
-        params.options!.mcpServers = servers;
-        return { added: Object.keys(servers), removed: [], errors: {} };
-      }),
       close: vi.fn(),
     };
     states.push(state);
@@ -3891,11 +3955,9 @@ function streamingQueryReturning(
       beforeReport,
     ) as AsyncGenerator<unknown, void> & {
       setModel: StreamingQueryState["setModel"];
-      setMcpServers: StreamingQueryState["setMcpServers"];
       close: StreamingQueryState["close"];
     };
     generator.setModel = state.setModel;
-    generator.setMcpServers = state.setMcpServers;
     generator.close = state.close;
     return generator;
   }) as unknown as ClaudeSdkQueryFn & ReturnType<typeof vi.fn>;
@@ -4048,10 +4110,10 @@ describe("Claude invocation continuity boundary", () => {
     const writeGate = new Promise<void>((resolve) => {
       releaseWrite = resolve;
     });
-    let writing = false;
+    const writing = deferred();
     const put = host.state.put;
     host.state.put = async (...args) => {
-      writing = true;
+      writing.resolve();
       await writeGate;
       await put(...args);
     };
@@ -4087,7 +4149,7 @@ describe("Claude invocation continuity boundary", () => {
         completed = true;
       });
     try {
-      await waitFor(() => writing);
+      await writing.promise;
       expect(completed).toBe(false);
       expect(await host.state.get(task.arcRunId, contextKey)).toBeUndefined();
       releaseWrite();

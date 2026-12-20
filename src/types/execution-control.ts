@@ -70,10 +70,9 @@ export type TransportLoss = {
 };
 
 /**
- * Where a paused routine stopped, recorded on the run's execution control and
- * read at resume to choose the continuation mode. `routine-start` parked at the
- * pre-run checkpoint; `in-turn` parked mid-routine at a safe boundary. The
- * literals are persisted in execution-control state, so they keep their names.
+ * Where the latest pause occurred. `routine-start` identifies the pre-run
+ * checkpoint and `in-turn` identifies a safe boundary during worker execution.
+ * Live resume delivery follows the worker's last reported suspension.
  */
 export type PausedRoutineOrigin = "routine-start" | "in-turn";
 

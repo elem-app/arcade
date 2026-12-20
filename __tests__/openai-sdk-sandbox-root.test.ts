@@ -13,16 +13,16 @@
  * It also materializes a bundle the way the backend does and checks the worker
  * reads it via the masked `/.arcade-bundles/<prefix>` path.
  */
-import { existsSync } from "node:fs";
-import { cp, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
 
 import { Manifest, NoopSnapshotSpec } from "@openai/agents/sandbox";
 import {
   UnixLocalSandboxClient,
   UnixLocalSandboxSession,
 } from "@openai/agents/sandbox/local";
+import { existsSync } from "node:fs";
+import { cp, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {

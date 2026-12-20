@@ -9,19 +9,19 @@
  * is load-bearing. See `specs/testing.md`, "Harness and Imports".
  */
 
-import { taskSourceRef, workerContextKeyForOwner } from "../src/testing.js";
-
 import type { RoutineDescriptor, RoutineInput, Worker } from "../src/index.js";
-import type {
-  ClaudeSdkQueryFn,
-  InstructionTask,
-  OutboundContent,
-  OutboundMessage,
-  RoutineContext,
-  RoutineDiagnostics,
-  RoutineReport,
-  SemanticTask,
-  Task,
+import {
+  taskSourceRef,
+  workerContextKeyForOwner,
+  type ClaudeSdkQueryFn,
+  type InstructionTask,
+  type OutboundContent,
+  type OutboundMessage,
+  type RoutineContext,
+  type RoutineDiagnostics,
+  type RoutineReport,
+  type SemanticTask,
+  type Task,
 } from "../src/testing.js";
 import { ARC_RUN_ID } from "./helpers.js";
 

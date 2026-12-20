@@ -252,6 +252,7 @@ type Timer = {
 };
 type PreparedTimeCall = {
   moduleData?: PayloadValue;
+  publishedData?: PayloadValue | null;
   effect?: HostModuleEffect;
   timer?: Timer;
   removal?: { id: string; removedHostCallIds?: string[] };
@@ -327,11 +328,12 @@ export class TimeModule {
         const acknowledgments = prepared.map((result) => ({
           hostCallId: result.hostCallId,
           moduleData: result.moduleData,
-          ...(result.timer && installed.has(result.hostCallId)
-            ? { publishedData: { deadlineMillis: result.timer.deadline } }
-            : result.publishRemoval
-              ? { publishedData: structuredClone(result.moduleData) }
-              : {}),
+          publishedData:
+            result.timer && installed.has(result.hostCallId)
+              ? { deadlineMillis: result.timer.deadline }
+              : result.publishRemoval
+                ? structuredClone(result.moduleData)
+                : result.publishedData,
         }));
         // Install the entire batch before enabling callbacks, including zero-delay work.
         queueMicrotask(() => {
@@ -438,6 +440,13 @@ export class TimeModule {
     effects: readonly HostModuleEffect[],
     context: HostModuleContext,
   ): PreparedTimeCall {
+    if (!context.arcRunId)
+      throw new Error(`Time.${call.operation} requires an action-stage run.`);
+    if (call.operation === "sleep" && call.arguments.length === 0) {
+      if (call.moduleData !== undefined)
+        throw new TypeError("Indefinite sleep cannot have a deadline.");
+      return effects.length === 0 ? { publishedData: null } : {};
+    }
     const result: PreparedTimeCall = { moduleData: call.moduleData };
     let deadline: number | undefined;
     if (call.moduleData !== undefined) {
@@ -451,8 +460,6 @@ export class TimeModule {
         throw new TypeError("Invalid time submission data.");
       deadline = timestamp(data.deadlineMillis);
     }
-    if (!context.arcRunId)
-      throw new Error(`Time.${call.operation} requires an action-stage run.`);
     const duration = integer(call.arguments[0], "Duration milliseconds");
     if (duration < 0) throw new RangeError("Duration must be nonnegative.");
     const suppliedId = call.arguments[1];

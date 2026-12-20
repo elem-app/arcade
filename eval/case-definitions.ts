@@ -13,6 +13,18 @@ function definition(
 }
 
 export const CASES = {
+  batchConcurrentWorkers: definition(
+    "batch-concurrent-workers",
+    "collects two private answers concurrently before confirming completion",
+  ),
+  batchConsolidatedInstructions: definition(
+    "batch-consolidated-instructions",
+    "fulfills both consolidated instructions for distinct audiences",
+  ),
+  batchIndependentLoop: definition(
+    "batch-independent-loop",
+    "repeats only the approval request while retaining the receipt and quantity",
+  ),
   commandActionResult: definition(
     "command-action-result",
     "uses a worker command result in an action",

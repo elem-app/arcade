@@ -511,21 +511,26 @@ it("replay.verify waits for an in-flight run commit before capturing the source"
   try {
     await host.registerArc("source", source('$instruct("A"); $instruct("B");'));
     const first = await beginActivatedDriver(host, dialog);
+    const order: string[] = [];
     const put = store.putState.bind(store);
     vi.spyOn(store, "putState").mockImplementationOnce(async (key, state) => {
       entered();
       await gate;
       await put(key, state);
+      order.push("committed");
     });
     const advancing = complete(first);
     await saving;
-    const reads = vi.spyOn(replay, "listSteps");
+    const read = replay.listSteps.bind(replay);
+    vi.spyOn(replay, "listSteps").mockImplementation((...args) => {
+      order.push("read");
+      return read(...args);
+    });
     const verification = host.verifyReplay(first.arcRunId, "arc:source:Main");
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(reads).not.toHaveBeenCalled();
     release();
     await advancing;
     const result = compatible(await verification);
+    expect(order.slice(0, 2)).toEqual(["committed", "read"]);
     expect(handoffCheckpoint(result.regenerated).position).toEqual(position(2));
     expect(result.regenerated.actionSteps.at(-1)).toMatchObject({
       brief: { instructions: [expect.objectContaining({ text: "B" })] },

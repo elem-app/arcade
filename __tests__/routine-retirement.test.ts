@@ -1,17 +1,17 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-import { InMemoryArcHostStore, probeRetention } from "../src/testing.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
 
 import type { RoutineInput, RoutineReport, Worker } from "../src/index.js";
+import { InMemoryArcHostStore, probeRetention } from "../src/testing.js";
 import {
   ALICE_OWNER,
   collectAsync,
   deferred,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, untilOwnership } from "./signals.js";
+import { createTestArcHost } from "./work-event-fixtures.js";
 
 const source = `"arc"; function Main() { this.trigger = () => true; $instruct("Work"); }`;
 const inbound = { content: "start", metadata: { principal: ALICE_OWNER } };
@@ -100,6 +100,7 @@ describe("Worker routine retirement", () => {
         });
         let settled = false;
         const consumption = collectAsync(submission).finally(() => {
+          expect(disposed).toHaveLength(1);
           settled = true;
         });
         await entered.promise;
@@ -107,14 +108,16 @@ describe("Worker routine retirement", () => {
         if (ending === "cancelled") submissionAbort.abort();
         release.resolve();
         await disposing.promise;
-        await Promise.resolve();
+
         expect(settled).toBe(false);
         expect(probeRetention(workerHub).transient.submissions).toBe(1);
         releaseDisposal.resolve();
         await consumption;
         expect(disposed).toHaveLength(1);
-        await vi.waitFor(() =>
-          expect(probeRetention(workerHub).transient.runDrains).toBe(0),
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.runDrains,
+          0,
+          "workerHub.runDrains",
         );
         expect(probeRetention(workerHub).transient).toMatchObject({
           submissions: 0,
@@ -134,8 +137,8 @@ describe("Worker routine retirement", () => {
   );
 
   it("runs a same-context successor while delayed predecessor disposal remains routine-scoped", async () => {
-    const inputs: RoutineInput[] = [];
-    const disposed: string[] = [];
+    const inputs = new CallLog<RoutineInput>();
+    const disposed = new CallLog<string>();
     const release = deferred();
     const f = await fixture(
       {
@@ -152,12 +155,14 @@ describe("Worker routine retirement", () => {
     );
     try {
       await collectAsync(f.workerHub.submitInbound(inbound));
-      await waitFor(() => inputs.length === 2 && disposed.length === 1);
+      await Promise.all([inputs.reached(2), disposed.reached(1)]);
       expect(inputs[0]!.routine.contextKey).toBe(inputs[1]!.routine.contextKey);
       expect(disposed).toEqual([inputs[1]!.routine.id]);
       release.resolve();
-      await waitFor(
-        () => probeRetention(f.workerHub).transient.retiringRoutines === 0,
+      await untilOwnership(
+        () => probeRetention(f.workerHub).transient.retiringRoutines,
+        0,
+        "f.workerHub.retiringRoutines",
       );
       expect(new Set(disposed)).toEqual(
         new Set(inputs.map((input) => input.routine.id)),
@@ -172,7 +177,7 @@ describe("Worker routine retirement", () => {
     "preserves routine ownership through a %s continuation and disposes once",
     async (status) => {
       const inputs: RoutineInput[] = [];
-      const disposed: string[] = [];
+      const disposed = new CallLog<string>();
       const f = await fixture({
         run: async (input): Promise<RoutineReport> => {
           inputs.push(input);
@@ -200,14 +205,17 @@ describe("Worker routine retirement", () => {
         const events = await collectAsync(f.workerHub.submitInbound(inbound));
         const run = events.find((event) => event.kind === "activated");
         if (run?.kind !== "activated") throw new Error("Expected activation");
-        await waitFor(
-          async () =>
-            (await f.workerHub.getExecutionControlView(run.arcRunId)).status ===
-            status,
+        await untilOwnership(
+          () => probeRetention(f.workerHub).transient.continuations,
+          1,
+          "park continuation",
         );
+        expect(
+          (await f.workerHub.getExecutionControlView(run.arcRunId)).status,
+        ).toBe(status);
         expect(disposed).toEqual([]);
         await f.workerHub.resume(run.arcRunId);
-        await waitFor(() => disposed.length === 1);
+        await disposed.reached(1);
         expect(inputs[0]!.routine.id).toBe(inputs[1]!.routine.id);
         expect(inputs[0]!.routine.contextKey).toBe(
           inputs[1]!.routine.contextKey,
@@ -219,7 +227,7 @@ describe("Worker routine retirement", () => {
   );
 
   it("shutdown waits for all routine disposals despite one cleanup failure", async () => {
-    const entered: string[] = [];
+    const entered = new CallLog<string>();
     const disposed: string[] = [];
     const release = deferred();
     const f = await fixture({
@@ -241,15 +249,16 @@ describe("Worker routine retirement", () => {
           metadata: { principal: "other-owner" },
         }),
       );
-      await waitFor(() => entered.length === 2);
+      await entered.reached(2);
       let stopped = false;
       const stopping = f.workerHub.stop().finally(() => {
+        expect(disposed).toHaveLength(2);
         stopped = true;
       });
       const rejected = expect(stopping).rejects.toThrow(
         "Worker hub cleanup failed",
       );
-      await Promise.resolve();
+
       expect(stopped).toBe(false);
       release.resolve();
       await rejected;
@@ -276,15 +285,19 @@ describe("Worker routine retirement", () => {
       run,
       disposeRoutine: async () => {},
     });
+    const persisted = vi.fn();
     const put = f.routineStore.putRoutine.bind(f.routineStore);
     try {
       const events = await collectAsync(f.workerHub.submitInbound(inbound));
       const activation = events.find((event) => event.kind === "activated")!;
-      await waitFor(
-        async () =>
-          (await f.workerHub.getExecutionControlView(activation.arcRunId))
-            .status === "paused",
+      await untilOwnership(
+        () => probeRetention(f.workerHub).transient.continuations,
+        1,
+        "park continuation",
       );
+      expect(
+        (await f.workerHub.getExecutionControlView(activation.arcRunId)).status,
+      ).toBe("paused");
       vi.spyOn(f.routineStore, "putRoutine").mockImplementation(
         async (routine) => {
           if (routine.status === "running") {
@@ -292,15 +305,17 @@ describe("Worker routine retirement", () => {
             await release.promise;
           }
           await put(routine);
+          persisted();
         },
       );
       const resuming = f.workerHub.resume(activation.arcRunId);
       await entered.promise;
       let stopped = false;
       const stopping = f.workerHub.stop().then(() => {
+        expect(persisted).toHaveBeenCalled();
         stopped = true;
       });
-      await Promise.resolve();
+
       expect(stopped).toBe(false);
       release.resolve();
       await resuming;

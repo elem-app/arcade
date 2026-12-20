@@ -1,23 +1,14 @@
 import { parse } from "@elem-app/arc/parser";
-import { describe, expect, it } from "vitest";
-import { renderSemanticRequestForPrompt } from "../src/service/task-renderer.js";
-import { arcRunKey } from "../src/storage/base.js";
-import {
-  InMemoryArcHostStore,
-  renderInstructionTaskText,
-} from "../src/testing.js";
-import { outbound } from "./backend-helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
-
 import type { ObservationReport } from "@elem-app/arc/runtime";
+import { describe, expect, it } from "vitest";
 
 import "../eval/cases/index.js";
 
 import { listEvalCases } from "../eval/case-registry.js";
-import type { ObservationCase } from "../eval/observation-cases.js";
 import {
   observationCases,
   trackObservationAnswers,
+  type ObservationCase,
 } from "../eval/observation-cases.js";
 import {
   structObservationCases,
@@ -27,19 +18,25 @@ import {
   unionTriggerSource,
   unionValueCases,
 } from "../eval/union-observation-cases.js";
-import type {
-  RoutineContext,
-  SemanticRequest,
-  SemanticTask,
-  Task,
+import { renderSemanticRequestForPrompt } from "../src/service/task-renderer.js";
+import { arcRunKey } from "../src/storage/base.js";
+import {
+  InMemoryArcHostStore,
+  renderInstructionTaskText,
+  type RoutineContext,
+  type SemanticRequest,
+  type SemanticTask,
+  type Task,
 } from "../src/testing.js";
+import { outbound } from "./backend-helpers.js";
 import {
   ALICE_OWNER,
   firstActivation,
   makeArcHost,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog } from "./signals.js";
+import { createTestArcHost } from "./work-event-fixtures.js";
 
 /**
  * Deterministic counterpart to the observation evals: every case runs against a
@@ -84,7 +81,7 @@ describe("observation eval cases", () => {
       );
       const requests: SemanticRequest[] = [];
       const taskKinds: Task["kind"][] = [];
-      const instructions: string[] = [];
+      const instructions = new CallLog<string>();
       let semanticCalls = 0;
       const { workerHub } = makeWorkerHub({
         arcHost,
@@ -142,7 +139,7 @@ describe("observation eval cases", () => {
           metadata: { principal: ALICE_OWNER },
         }),
       );
-      await waitFor(() => instructions.length === 1);
+      await instructions.reached(1);
 
       // The case's brief carries the shape the case is about: a group brief
       // lists a field per grouped cell, an array brief carries its element shape.

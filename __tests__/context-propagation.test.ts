@@ -1,4 +1,3 @@
-import { createTestArcHost } from "./work-event-fixtures.js";
 /**
  * Deterministic service-to-provider context regressions.
  *
@@ -12,12 +11,12 @@ import { createTestArcHost } from "./work-event-fixtures.js";
  * provider behaviour (does a real worker *use* the propagated facts) is covered
  * separately by the opt-in evals under `eval/`.
  */
+
+import { parse } from "@elem-app/arc/parser";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -33,6 +32,9 @@ import {
   type RoutineState,
 } from "../src/testing.js";
 import { firstActivation, makeWorkerHub } from "./helpers.js";
+import { CallLog } from "./signals.js";
+import { createTestArcHost } from "./work-event-fixtures.js";
+import { observeCommits } from "./worker-hub-helpers.js";
 
 describe("service-to-provider context propagation", () => {
   it("carries the inbound fact through history, trigger, action routine, and provider input", async () => {
@@ -88,6 +90,7 @@ describe("service-to-provider context propagation", () => {
     const logger = createArcadeLogger("info", "json");
     const historyStore = new InMemoryHistoryStore();
     const routineStore = new InMemoryWorkerHubStore();
+    const commits = observeCommits(routineStore);
     const arcHost = await createTestArcHost({
       historyStore,
       executionControl: routineStore,
@@ -105,7 +108,7 @@ describe("service-to-provider context propagation", () => {
       logger,
     });
 
-    const replies: OutboundMessage[] = [];
+    const replies = new CallLog<OutboundMessage>();
     workerHub.registerOutboundHandler(
       { role: "writer", audience: "originator", cause: "reply" },
       (message) => {
@@ -135,12 +138,17 @@ describe("service-to-provider context propagation", () => {
       }),
     );
 
-    const instructionRoutine = await waitFor(async () => {
-      const routine = await findInstructionRoutine(routineStore, arcRunId);
-      return routine?.status === "finished" ? routine : undefined;
-    });
-    await waitFor(async () => (replies.length > 0 ? true : undefined));
-
+    await commits.until(
+      async () =>
+        (await findInstructionRoutine(routineStore, arcRunId))?.status ===
+        "finished",
+      "writer finished",
+    );
+    const instructionRoutine = (await findInstructionRoutine(
+      routineStore,
+      arcRunId,
+    ))!;
+    await replies.until(() => replies.length > 0, "reply");
     // (2) History: the originator entry equals the submission; the fact appears once.
     const entries = await historyStore.listEntries(arcRunId);
     const originatorEntry = entries.find(
@@ -242,6 +250,7 @@ describe("service-to-provider context propagation", () => {
         };
       });
       const routineStore = new InMemoryWorkerHubStore();
+      const commits = observeCommits(routineStore);
       const arcHost = await createTestArcHost({
         executionControl: routineStore,
         store: new InMemoryArcHostStore(),
@@ -266,12 +275,19 @@ describe("service-to-provider context propagation", () => {
           metadata: { principal: "context-isolation-test" },
         }),
       );
-      const routines = await waitForInstructionRoutines(
-        routineStore,
-        arcRunId,
-        2,
-      );
-
+      const instructions = async () => {
+        const routines: RoutineState[] = [];
+        for await (const routine of routineStore.listRoutines(arcRunId))
+          if (routine.task.kind === "instruction") routines.push(routine);
+        return routines;
+      };
+      await commits.until(async () => {
+        const batch = await instructions();
+        return (
+          batch.length === 2 && batch.every((r) => r.status === "finished")
+        );
+      }, "both instructions finished");
+      const routines = await instructions();
       expect(inputs).toHaveLength(2);
       expect(inputs[0]!.prompt).toContain(inboundFact);
       expect(inputs[0]!.prompt).toContain(firstInstruction);
@@ -415,37 +431,7 @@ async function findInstructionRoutine(
   return undefined;
 }
 
-async function waitForInstructionRoutines(
-  store: InMemoryWorkerHubStore,
-  arcRunId: string,
-  count: number,
-): Promise<RoutineState[]> {
-  return waitFor(async () => {
-    const routines: RoutineState[] = [];
-    for await (const routine of store.listRoutines(arcRunId)) {
-      if (routine.task.kind === "instruction") routines.push(routine);
-    }
-    return routines.length === count &&
-      routines.every((routine) => routine.status === "finished")
-      ? routines
-      : undefined;
-  });
-}
-
 function occurrences(haystack: string, needle: string): number {
   if (!needle) return 0;
   return haystack.split(needle).length - 1;
-}
-
-async function waitFor<T>(
-  predicate: () => Promise<T | undefined> | T | undefined,
-  timeoutMs = 20_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const result = await predicate();
-    if (result !== undefined) return result;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error("Timed out waiting for context-propagation condition.");
 }

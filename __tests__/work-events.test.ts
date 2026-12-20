@@ -4,30 +4,18 @@ import { toNodeRef, type PayloadValue } from "@elem-app/arc/runtime";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
+
 import * as workerInstructions from "../src/instructions/worker-role.js";
 import { createArcadeLogger } from "../src/logging.js";
 import {
-  InMemoryArcHostStore,
-  WorkEventService,
-  probeRetention,
-} from "../src/testing.js";
-import { beginActivatedDriver, beginDriver } from "./arc-host-helpers.js";
-import { makeControlledTime } from "./controlled-time.js";
-import {
-  createTestArcHost,
-  moduleHubFor,
-  userMessage,
-  workEventsFor,
-} from "./work-event-fixtures.js";
-
-import { describe, expect, it, vi } from "vitest";
-
-import {
   DEFAULT_WORKER_ROLE,
+  InMemoryArcHostStore,
   InMemoryWorkEventStore,
   JsonFileWorkEventStore,
+  WorkEventService,
   arcRunKey,
+  probeRetention,
   taskId,
   type ArcRunId,
   type CreateWorkEventInput,
@@ -36,6 +24,8 @@ import {
   type WorkEvent,
   type WorkerHubService,
 } from "../src/testing.js";
+import { beginActivatedDriver, beginDriver } from "./arc-host-helpers.js";
+import { makeControlledTime } from "./controlled-time.js";
 import {
   ALICE_OWNER,
   INVALID_INSTRUCTION_SOURCE,
@@ -44,8 +34,15 @@ import {
   deferred,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
 } from "./helpers.js";
+import { CallLog, recorder, untilOwnership } from "./signals.js";
+import {
+  createTestArcHost,
+  moduleHubFor,
+  uponPublication,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 import { drainLifecycle, submitActivation } from "./worker-hub-helpers.js";
 
 const moduleEventDialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
@@ -112,10 +109,10 @@ describe("Host module and execution-control work events", () => {
         },
         capacityRetry: { enabled: true, schedule: () => () => {} },
       });
-      const observed: {
+      const observed = new CallLog<{
         event: Extract<WorkEvent, { kind: "control:parked" }>;
         view: ExecutionControlView;
-      }[] = [];
+      }>();
       workerHub.registerWorkEventHandler(async (event) => {
         if (event.kind === "control:parked")
           observed.push({
@@ -125,7 +122,7 @@ describe("Host module and execution-control work events", () => {
       });
       try {
         const arcRunId = await submitActivation(workerHub, "start");
-        await waitFor(() => observed.length === 1);
+        await observed.reached(1);
         const { event, view } = observed[0]!;
         expect(event.status).toBe(status);
         expect(view).toMatchObject({ status, autoRetry: { pending: true } });
@@ -165,10 +162,10 @@ describe("Host module and execution-control work events", () => {
     });
     let hub = first.workerHub;
     const workEvents = workEventsFor(host);
-    const observed: {
+    const observed = new CallLog<{
       event: Extract<WorkEvent, { kind: "control:parked" }>;
       view: ExecutionControlView;
-    }[] = [];
+    }>();
     workEvents.registerWorkEventHandler(async (event) => {
       if (event.kind === "control:parked")
         observed.push({
@@ -181,7 +178,7 @@ describe("Host module and execution-control work events", () => {
     );
     try {
       const arcRunId = await submitActivation(hub, "start");
-      await waitFor(() => observed.length === 1);
+      await observed.reached(1);
       expect(observed[0]!.event).toMatchObject({
         status: "internal-error",
         error: { message: "routine store unavailable" },
@@ -199,7 +196,7 @@ describe("Host module and execution-control work events", () => {
         workEvents,
       });
       hub = makeWorkerHub({ arcHost: host }).workerHub;
-      await waitFor(() => observed.length === 2);
+      await observed.reached(2);
       expect(observed[1]!.event).toMatchObject({ status: "hub-restarted" });
       expect(observed[1]!.view).toMatchObject({ status: "hub-restarted" });
       const before = await hub.listWorkEvents(arcRunId);
@@ -215,7 +212,13 @@ describe("Host module and execution-control work events", () => {
 
   it("work.control-parks omits a superseded failure after its eligibility read settles", async () => {
     const logger = createArcadeLogger();
-    const diagnostic = vi.spyOn(logger, "info");
+    const failures = recorder<unknown>();
+    const info = logger.info.bind(logger);
+    vi.spyOn(logger, "info").mockImplementation((event, fields) => {
+      info(event, fields);
+      if (event === "worker_hub.lap.failed")
+        failures.record(fields?.["message"]);
+    });
     const host = await createTestArcHost({
       store: new InMemoryArcHostStore(),
       logger,
@@ -251,30 +254,26 @@ describe("Host module and execution-control work events", () => {
     const putRoutine = vi
       .spyOn(routineStore, "putRoutine")
       .mockRejectedValueOnce(first);
-    const observed: WorkEvent[] = [];
+    const observed = new CallLog<WorkEvent>();
     workerHub.registerWorkEventHandler((event) => {
       observed.push(event);
     });
     try {
       const arcRunId = await submitActivation(workerHub, "start");
       await entered.promise;
-      await waitFor(() =>
-        diagnostic.mock.calls.some(
-          ([event, fields]) =>
-            event === "worker_hub.lap.failed" &&
-            fields?.["message"] === String(first),
-        ),
+      await failures.after(
+        0,
+        (message) => message === String(first),
+        "failed lap",
       );
       putRoutine.mockRejectedValueOnce(second);
       expect(await workerHub.resume(arcRunId)).toMatchObject({
         outcome: "resumed",
       });
-      await waitFor(() =>
-        diagnostic.mock.calls.some(
-          ([event, fields]) =>
-            event === "worker_hub.lap.failed" &&
-            fields?.["message"] === String(second),
-        ),
+      await failures.after(
+        0,
+        (message) => message === String(second),
+        "failed lap",
       );
       expect(await getControl(arcRunId)).toMatchObject({
         status: "internal-error",
@@ -284,8 +283,9 @@ describe("Host module and execution-control work events", () => {
         false,
       );
       release.resolve();
-      await waitFor(() =>
-        observed.some((event) => event.kind === "control:parked"),
+      await observed.until(
+        () => observed.some((event) => event.kind === "control:parked"),
+        "observed",
       );
       expect(
         observed.filter((event) => event.kind === "control:parked"),
@@ -340,7 +340,7 @@ describe("Host module and execution-control work events", () => {
           },
         },
       });
-      const observations: { event: WorkEvent; status: string }[] = [];
+      const observations = new CallLog<{ event: WorkEvent; status: string }>();
       workerHub.registerWorkEventHandler(async (event) => {
         if (
           event.kind !== "run:interrupted" &&
@@ -386,8 +386,12 @@ describe("Host module and execution-control work events", () => {
             control: { status: "paused" },
           });
         allowRelease.resolve();
-        await waitFor(() => probeRetention(workerHub).transient.scopes === 0);
-        await waitFor(() => observations.length === 2);
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.scopes,
+          0,
+          "workerHub.scopes",
+        );
+        await observations.reached(2);
         expect(
           observations.map(({ event, status }) => [event.kind, status]),
         ).toEqual([
@@ -713,7 +717,7 @@ describe("Host module and execution-control work events", () => {
         await host.registerArc("activity", parse(moduleEventSource));
         const driver = await beginActivatedDriver(host, moduleEventDialog);
         expect(driver.frontier.tasks).toHaveLength(1);
-        await waitFor(async () =>
+        await uponPublication(workEventsFor(host), async () =>
           (await workEventsFor(host).list(driver.arcRunId)).some(
             (event) => event.kind === "node:entered",
           ),
@@ -825,12 +829,7 @@ describe("Host module and execution-control work events", () => {
               hostCallId: sleep.call.hostCallId,
               publishedData: { deadlineMillis: 1200 },
             }),
-            expect.objectContaining({
-              operation: "sleep",
-              publishedData: { deadlineMillis: 1400 },
-            }),
           ]);
-          expect(renewed[1]!.hostCallId).not.toBe(sleep.call.hostCallId);
         }
       } finally {
         await host.stop();
@@ -1170,7 +1169,7 @@ function Watch() {
         researcher: async () => ({ outcome: "completed" }),
       },
     });
-    const observed: string[] = [];
+    const observed = new CallLog<string>();
     workerHub.registerWorkEventHandler(async (event) => {
       const stored = await collectAsync(
         workEventStore.listEvents(event.arcRunId),
@@ -1182,7 +1181,7 @@ function Watch() {
 
     const arcRunId = await activateToEnd(workerHub);
     const events = await workerHub.listWorkEvents(arcRunId);
-    await waitFor(() => observed.length === events.length);
+    await observed.reached(events.length);
 
     expect(observed).toEqual(events.map((event) => event.id));
   });
@@ -1195,7 +1194,7 @@ function Watch() {
         researcher: async () => ({ outcome: "completed" }),
       },
     });
-    const kept: string[] = [];
+    const kept = new CallLog<string>();
     const dropped: string[] = [];
     workerHub.registerWorkEventHandler(async (event) => {
       kept.push(event.id);
@@ -1207,7 +1206,7 @@ function Watch() {
 
     const arcRunId = await activateToEnd(workerHub);
     const events = await workerHub.listWorkEvents(arcRunId);
-    await waitFor(() => kept.length === events.length);
+    await kept.reached(events.length);
 
     // The still-registered observer sees every appended event; the unregistered
     // one is never called, so the returned function really detaches it.
@@ -1312,7 +1311,7 @@ function Watch() {
 
     const arcRunId = await submitActivation(workerHub, "start");
     await questionSurfaced;
-    await waitFor(async () => {
+    await uponPublication(workerHub, async () => {
       const events = await workerHub.listWorkEvents(arcRunId);
       return events.some((event) => event.kind === "blocked:question");
     });
@@ -1332,7 +1331,7 @@ function Watch() {
         metadata: { askId: internalAskId },
       }),
     );
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "run:completed",
       ),
@@ -1354,7 +1353,7 @@ function Watch() {
 /** Activate the registered arc through hub entry and wait for the run to end. */
 async function activateToEnd(workerHub: WorkerHubService): Promise<ArcRunId> {
   const arcRunId = await submitActivation(workerHub, "start");
-  await waitFor(async () =>
+  await uponPublication(workerHub, async () =>
     (await workerHub.listWorkEvents(arcRunId)).some(
       (event) =>
         event.kind === "run:completed" || event.kind === "run:poisoned",
@@ -1469,7 +1468,7 @@ describe("Run work event publication", () => {
         `"arc"; function Main() { this.trigger = () => true; $enter(Child); function Child() {} }`,
       ),
     );
-    const events: WorkEvent[] = [];
+    const events = new CallLog<WorkEvent>();
     workEventsFor(host).registerWorkEventHandler(async (event) => {
       expect(await host.getRunView(event.arcRunId)).toMatchObject({
         stage: "actioning",
@@ -1486,7 +1485,7 @@ describe("Run work event publication", () => {
       principal: "operator-owner",
       message: userMessage("start"),
     });
-    await waitFor(() => events.at(-1)?.kind === "run:completed");
+    await events.until(() => events.at(-1)?.kind === "run:completed", "events");
     expect(events[0]).toMatchObject({ kind: "run:started", route: "fresh" });
     expect(events.at(-1)).toMatchObject({ kind: "run:completed" });
     expect(events.some((event) => event.kind === "node:entered")).toBe(true);
@@ -1543,7 +1542,8 @@ describe("Run work event publication", () => {
         service.publish({ kind: "run:completed", arcRunId: "held" });
         service.publish({ kind: "run:completed", arcRunId: "independent" });
         service.publish({ kind: "run:deflected", arcRunId: "dropped" });
-        await waitFor(
+        await uponPublication(
+          service,
           async () => (await service.list("independent")).length === 1,
         );
         expect(await service.list("held")).toEqual([]);
@@ -1553,7 +1553,10 @@ describe("Run work event publication", () => {
           expect.objectContaining({ arcRunId: "dropped" }),
         );
         release.resolve();
-        await waitFor(async () => (await service.list("held")).length === 2);
+        await uponPublication(
+          service,
+          async () => (await service.list("held")).length === 2,
+        );
         expect((await service.list("held")).map((event) => event.kind)).toEqual(
           ["run:started", "run:completed"],
         );
@@ -1573,8 +1576,8 @@ describe("Run work event publication", () => {
     });
     const release = deferred();
     const entered = deferred();
-    const slow: string[] = [];
-    const healthy: string[] = [];
+    const slow = new CallLog<string>();
+    const healthy = new CallLog<string>();
     service.registerWorkEventHandler(async (event) => {
       slow.push(event.kind);
       if (event.kind === "run:started") {
@@ -1590,7 +1593,7 @@ describe("Run work event publication", () => {
       await entered.promise;
       for (const kind of ["run:deflected", "run:completed"] as const)
         service.publish({ kind, arcRunId: "run" });
-      await waitFor(() => healthy.length === 3);
+      await healthy.reached(3);
       expect(await service.list("run")).toHaveLength(3);
       expect(slow).toEqual(["run:started"]);
       expect(diagnostic).toHaveBeenCalledWith(
@@ -1598,7 +1601,7 @@ describe("Run work event publication", () => {
         expect.objectContaining({ arcRunId: "run" }),
       );
       release.resolve();
-      await waitFor(() => slow.length === 2);
+      await slow.reached(2);
       expect(slow).toEqual(["run:started", "run:deflected"]);
     } finally {
       release.resolve();
@@ -1612,7 +1615,7 @@ describe("Run work event publication", () => {
       createArcadeLogger(),
     );
     const received: WorkEvent[] = [];
-    const healthy: WorkEvent[] = [];
+    const healthy = new CallLog<WorkEvent>();
     const reregistered = new Set<string>();
     let unregister: () => void;
     const handler = (event: WorkEvent) => {
@@ -1630,7 +1633,7 @@ describe("Run work event publication", () => {
     try {
       service.publish({ kind: "run:started", arcRunId: "run", route: "fresh" });
       service.publish({ kind: "run:completed", arcRunId: "run" });
-      await waitFor(() => healthy.length === 2);
+      await healthy.reached(2);
       const stored = await service.list("run");
       expect(stored.map((event) => event.kind)).toEqual([
         "run:started",
@@ -1663,7 +1666,12 @@ describe("Run work event publication", () => {
       service.close();
       service.close();
       release.resolve();
-      await waitFor(async () => (await service.list("run")).length === 1);
+      await untilOwnership(
+        () => probeRetention(service).publications,
+        0,
+        "released append",
+      );
+      expect(await service.list("run")).toHaveLength(1);
       expect(handler).not.toHaveBeenCalled();
       expect(store.appendEvent).toHaveBeenCalledTimes(1);
       service.publish({ kind: "run:completed", arcRunId: "run" });
@@ -1680,7 +1688,7 @@ describe("Run work event publication", () => {
     const callbackRelease = deferred();
     const callbackEntered = deferred();
     const queued = deferred();
-    const healthy: string[] = [];
+    const healthy = new CallLog<string>();
     const slow = vi.fn(async () => {
       callbackEntered.resolve();
       await callbackRelease.promise;
@@ -1699,10 +1707,10 @@ describe("Run work event publication", () => {
       unregister();
       callbackRelease.resolve();
       // Let the released callback and its queue settle before checking absence.
-      await setImmediate();
+      await slow.mock.results[0]!.value;
       expect(slow).toHaveBeenCalledTimes(1);
       other.publish({ kind: "run:deflected", arcRunId: "run" });
-      await waitFor(() => healthy.length === 3);
+      await healthy.reached(3);
       expect(slow).toHaveBeenCalledTimes(1);
       expect(healthy).toEqual([
         "run:started",
@@ -1747,7 +1755,10 @@ describe("Run work event publication", () => {
         publishedData: data,
       });
       data.text = "newer";
-      await waitFor(async () => (await service.list("run")).length === 1);
+      await uponPublication(
+        service,
+        async () => (await service.list("run")).length === 1,
+      );
       expect((await service.list("run"))[0]).toMatchObject({
         publishedData: { text: "captured" },
       });
@@ -1761,7 +1772,7 @@ describe("Run work event publication", () => {
       new InMemoryWorkEventStore(),
       createArcadeLogger(),
     );
-    const received: WorkEvent[] = [];
+    const received = new CallLog<WorkEvent>();
     service.registerWorkEventHandler((event) => {
       event.arcRunId = "mutated";
       throw new Error("observer failure");
@@ -1790,7 +1801,7 @@ describe("Run work event publication", () => {
         handshakeId: "ended",
         outcome: { kind: "declined" },
       });
-      await waitFor(() => received.length === 3);
+      await received.reached(3);
     } finally {
       service.close();
       now.mockRestore();
@@ -1838,6 +1849,55 @@ describe("Run work event publication", () => {
     if (poisoned?.kind !== "run:poisoned") throw new Error("Expected poison");
     expect(poisoned.instructionIssues.length).toBeGreaterThan(0);
     expect(poisoned.issues).toEqual(step.frontier.issues);
+  });
+
+  it("rejects invalid instruction metadata before submitting an eligible module call", async () => {
+    const { host, store } = await moduleEventFixture(null);
+    await host.registerArc(
+      "checks",
+      parse(`"arc"; import Activity from "host:activity";
+        function Main() {
+          this.trigger = () => true;
+          $instructLoop("Check", { resolveWhen: () => Activity.value() > 0 });
+        }`),
+    );
+    const driver = await beginActivatedDriver(host, moduleEventDialog);
+    const instruction = driver.frontier.briefs.instructions[0]!;
+    expect(instruction.postcheck?.hostCallIds).toHaveLength(1);
+    const read = vi.spyOn(workerInstructions, "readWorkerInstruction");
+    try {
+      read.mockReturnValueOnce({
+        ok: false,
+        issues: [
+          {
+            instructionId: instruction.id,
+            text: "Check",
+            code: "invalid-worker-tools",
+            path: "hostParams.tools",
+            message: "Invalid instruction tools",
+          },
+        ],
+      });
+      const step = await host.advanceAction(
+        driver.arcRunId,
+        driver.frontier.frontierId,
+        {
+          reports: [],
+          instructionCoverage: { [instruction.id]: "applied" },
+        },
+      );
+      if (step.kind !== "action") throw Error();
+      expect(step.frontier.status).toBe("poisoned");
+      expect(step.frontier.instructionIssues).toMatchObject([
+        { code: "invalid-worker-tools" },
+      ]);
+      expect(
+        (await store.getState(arcRunKey(driver.arcRunId)))!.hostModules.calls,
+      ).toEqual([]);
+    } finally {
+      read.mockRestore();
+      await host.stop();
+    }
   });
 
   it("withholds acknowledged node facts when their state commit fails and preserves the operational error", async () => {

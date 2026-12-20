@@ -1,8 +1,7 @@
+import type { ObservationMeta } from "@elem-app/arc/runtime";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-import type { ObservationMeta } from "@elem-app/arc/runtime";
 import { describe, expect, it, vi } from "vitest";
 import { fromJSONSchema } from "zod/v4";
 
@@ -28,6 +27,7 @@ import {
   semanticTool,
 } from "./backend-helpers.js";
 import { deferred } from "./helpers.js";
+import { untilOwnership } from "./signals.js";
 
 describe("ClaudeSdkTstWorker", () => {
   it("admits composite and grouped observations through the Claude trigger output schema", async () => {
@@ -172,9 +172,17 @@ describe("ClaudeSdkTstWorker", () => {
     });
     try {
       await runSemantic(worker, judgmentTask());
-      await flushMicrotasks();
+      await untilOwnership(
+        () => probeRetention(worker).ready,
+        "positive",
+        "warm start ready",
+      );
       await runSemantic(worker, observationTask());
-      await flushMicrotasks();
+      await untilOwnership(
+        () => probeRetention(worker).ready,
+        "positive",
+        "warm start ready",
+      );
       expect(query).toHaveBeenCalledTimes(2);
       expect(starts[0]!.close).toHaveBeenCalledOnce();
       expect(starts[0]!.schema).not.toEqual(starts[1]!.schema);
@@ -229,7 +237,11 @@ describe("ClaudeSdkTstWorker", () => {
       fastStarts: { enabled: true, maxPreparedStarts: 1 },
     });
     await primePoolByRunning(worker);
-    await flushMicrotasks();
+    await untilOwnership(
+      () => probeRetention(worker).ready,
+      "positive",
+      "warm start ready",
+    );
     await expect(runSemantic(worker, judgmentTask())).resolves.toMatchObject({
       outcome: "completed",
       backendDetails: { preparedStartUsed: false },
@@ -257,7 +269,11 @@ describe("ClaudeSdkTstWorker", () => {
       fastStarts: { enabled: true, maxPreparedStarts: 1 },
     });
     await primePoolByRunning(worker);
-    await flushMicrotasks();
+    await untilOwnership(
+      () => probeRetention(worker).ready,
+      "positive",
+      "warm start ready",
+    );
     const running = runBackend(
       worker,
       semanticRoutine(judgmentTask()),
@@ -326,7 +342,11 @@ describe("ClaudeSdkTstWorker", () => {
     try {
       await primePoolByRunning(worker);
       expect(startup).toHaveBeenCalledTimes(1);
-      await flushMicrotasks();
+      await untilOwnership(
+        () => probeRetention(worker).ready,
+        "positive",
+        "warm start ready",
+      );
       pending = runSemantic(worker, judgmentTask());
       await entered.promise;
       await vi.advanceTimersByTimeAsync(25);
@@ -359,7 +379,7 @@ describe("ClaudeSdkTstWorker", () => {
     } finally {
       release.resolve();
       await pending;
-      worker.stop();
+      await worker.stop();
       vi.useRealTimers();
     }
   });
@@ -766,7 +786,7 @@ describe("ClaudeSdkTstWorker", () => {
     );
     expect(query.mock.calls[0]![0].options?.cwd).toBe("/hub-supplied-cwd");
     expect(report.backendDetails).toMatchObject({ cwd: "/hub-supplied-cwd" });
-    backend.stop();
+    await backend.stop();
   });
 
   it("waits for a supplied workspace and replaces Claude TST starts when it changes", async () => {
@@ -790,7 +810,11 @@ describe("ClaudeSdkTstWorker", () => {
     });
     expect(startup).not.toHaveBeenCalled();
     await primePoolByRunning(backend, "/first-hub-cwd");
-    await flushMicrotasks();
+    await untilOwnership(
+      () => probeRetention(backend).ready,
+      "positive",
+      "warm start ready",
+    );
     expect(startup.mock.calls[0]![0]?.options?.cwd).toBe("/first-hub-cwd");
     const task = judgmentTask();
     const report = await runBackend(
@@ -807,7 +831,7 @@ describe("ClaudeSdkTstWorker", () => {
       cwd: "/second-hub-cwd",
       preparedStartUsed: false,
     });
-    backend.stop();
+    await backend.stop();
   });
 
   it("starts a schema-bound fast-trigger pool from invocation admission", async () => {
@@ -851,43 +875,61 @@ describe("ClaudeSdkTstWorker", () => {
         semantic: { judgments: { "judge:1": true } },
       },
     });
-    const warmQuery = vi.fn((_prompt: string) => semanticMessages(true));
-    const close = vi.fn();
-    const startup = vi.fn(async () => ({ query: warmQuery, close }));
+    const prepared = warmQueryReturning();
+    const replacement = warmQueryReturning();
+    const warmQuery = prepared.query;
+    const startup = vi
+      .fn()
+      .mockResolvedValueOnce(prepared)
+      .mockResolvedValueOnce(replacement);
     const backend = new ClaudeSdkTstWorker({
       query: query as unknown as ClaudeSdkTstQueryFn,
       startup: startup as unknown as ClaudeSdkTstStartupFn,
       fastStarts: { enabled: true, maxPreparedStarts: 1 },
     });
-    await primePoolByRunning(backend);
-    await flushMicrotasks();
-    const task = judgmentTask();
-    const ctx = context();
-    const routine = semanticRoutine(task);
+    try {
+      await primePoolByRunning(backend);
+      await untilOwnership(
+        () => probeRetention(backend).ready,
+        1,
+        "warm start ready",
+      );
+      expect(startup).toHaveBeenCalledTimes(1);
+      const task = judgmentTask();
+      const ctx = context();
+      const routine = semanticRoutine(task);
 
-    const report = await runBackend(
-      backend,
-      routine,
-      ctx,
-      noopRoutineEffects(),
-      noopDiagnostics,
-    );
-    expect(report).toMatchObject({
-      outcome: "completed",
-      semantic: { judgments: { "judge:1": true } },
-    });
+      const report = await runBackend(
+        backend,
+        routine,
+        ctx,
+        noopRoutineEffects(),
+        noopDiagnostics,
+      );
+      expect(report).toMatchObject({
+        outcome: "completed",
+        semantic: { judgments: { "judge:1": true } },
+      });
 
-    expect(startup.mock.calls.length).toBeGreaterThanOrEqual(1);
-    expect(warmQuery).toHaveBeenCalledTimes(1);
-    expect(warmQuery.mock.calls[0]![0]).toContain("<semantic-requests>");
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(report.backendDetails).toMatchObject({
-      backend: "claude-sdk-tst",
-      preparedStartUsed: true,
-    });
-    await delay(0);
-    expect(startup.mock.calls.length).toBeGreaterThanOrEqual(2);
-    backend.stop();
+      expect(warmQuery).toHaveBeenCalledTimes(1);
+      expect(warmQuery.mock.calls[0]![0]).toContain("<semantic-requests>");
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(report.backendDetails).toMatchObject({
+        backend: "claude-sdk-tst",
+        preparedStartUsed: true,
+      });
+      await untilOwnership(
+        () => probeRetention(backend).ready,
+        1,
+        "replacement ready",
+      );
+      expect(startup).toHaveBeenCalledTimes(2);
+      expect(replacement.query).not.toHaveBeenCalled();
+      expect(replacement.close).not.toHaveBeenCalled();
+    } finally {
+      await backend.stop();
+    }
+    expect(replacement.close).toHaveBeenCalledOnce();
   });
 
   it("falls back to cold query when warm starts are only in flight", async () => {
@@ -897,11 +939,13 @@ describe("ClaudeSdkTstWorker", () => {
         semantic: { judgments: { "judge:1": true } },
       },
     });
-    let resolveStartup!: (value: ReturnType<typeof warmQueryReturning>) => void;
+    const pendingStarts: Array<
+      (value: ReturnType<typeof warmQueryReturning>) => void
+    > = [];
     const startup = vi.fn(
       () =>
         new Promise<ReturnType<typeof warmQueryReturning>>((resolve) => {
-          resolveStartup = resolve;
+          pendingStarts.push(resolve);
         }),
     );
     const backend = new ClaudeSdkTstWorker({
@@ -931,9 +975,13 @@ describe("ClaudeSdkTstWorker", () => {
       backend: "claude-sdk-tst",
       preparedStartUsed: false,
     });
-    resolveStartup(warmQueryReturning());
-    await flushMicrotasks();
-    backend.stop();
+    for (const resolve of pendingStarts) resolve(warmQueryReturning());
+    await untilOwnership(
+      () => probeRetention(backend).ready,
+      2,
+      "both warm starts",
+    );
+    await backend.stop();
   });
 
   it("falls back to cold query when warm startup fails", async () => {
@@ -952,7 +1000,11 @@ describe("ClaudeSdkTstWorker", () => {
       fastStarts: { enabled: true, maxPreparedStarts: 1 },
     });
     await primePoolByRunning(backend);
-    await flushMicrotasks();
+    await untilOwnership(
+      () => probeRetention(backend).reserved,
+      0,
+      "warm start reserved",
+    );
     const task = judgmentTask();
     const routine = semanticRoutine(task);
 
@@ -973,7 +1025,7 @@ describe("ClaudeSdkTstWorker", () => {
       backend: "claude-sdk-tst",
       preparedStartUsed: false,
     });
-    backend.stop();
+    await backend.stop();
   });
 
   it("expires unused fast-trigger starts without refreshing an idle pool", async () => {
@@ -1022,10 +1074,13 @@ describe("ClaudeSdkTstWorker", () => {
       fastStarts: { enabled: true, maxPreparedStarts: 1 },
     });
     await primePoolByRunning(backend);
-    await flushMicrotasks();
+    await untilOwnership(
+      () => probeRetention(backend).ready,
+      "positive",
+      "warm start ready",
+    );
 
-    backend.stop();
-    await delay(0);
+    await backend.stop();
 
     expect(close).toHaveBeenCalledTimes(1);
     expect(startup).toHaveBeenCalledTimes(1);
@@ -1086,15 +1141,6 @@ function warmQueryReturning() {
     query: vi.fn((_prompt: string) => semanticMessages(true)),
     close: vi.fn(),
   };
-}
-
-async function flushMicrotasks(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function judgmentTask(): SemanticTask {

@@ -1,4 +1,3 @@
-import { userMessage } from "./work-event-fixtures.js";
 /**
  * Shared harness for the Arc host suites: step-shape narrowing, a thin driver
  * over an action step, and the begin/advance wrappers the area files drive.
@@ -22,6 +21,7 @@ import { ALICE_OWNER } from "./helpers.js";
 import {
   retainModuleEffects,
   takeModuleEffects,
+  userMessage,
 } from "./work-event-fixtures.js";
 
 export type ActionStep = Extract<ArcHostStep, { kind: "action" }>;

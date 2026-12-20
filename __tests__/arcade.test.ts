@@ -1,10 +1,8 @@
+import { hmd } from "@elem-app/arc/host-utils";
+import { parse } from "@elem-app/arc/parser";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { userMessage } from "./work-event-fixtures.js";
-
-import { hmd } from "@elem-app/arc/host-utils";
-import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
 
 import { startApp, type AppOptions } from "../src/app.js";
@@ -24,8 +22,13 @@ import {
   WorkEventService,
 } from "../src/testing.js";
 import type { Connector } from "../src/types/connector.js";
-import { deferred, hostModule, waitFor, WATCH_SOURCE } from "./helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { deferred, hostModule, WATCH_SOURCE } from "./helpers.js";
+import { trackCalls, untilOwnership } from "./signals.js";
+import {
+  createTestArcHost,
+  uponPublication,
+  userMessage,
+} from "./work-event-fixtures.js";
 import { submitActivation } from "./worker-hub-helpers.js";
 
 describe("Arcade and internal App lifecycle", () => {
@@ -136,8 +139,15 @@ describe("Arcade and internal App lifecycle", () => {
         release.resolve();
         await app.stop();
       }
-      await Promise.resolve();
-      await Promise.resolve();
+      const service = close.mock.contexts[0];
+      if (!(service instanceof WorkEventService))
+        throw new Error("Missing closed WorkEventService");
+      await untilOwnership(
+        () => probeRetention(service).publications,
+        0,
+        "restart publication",
+      );
+      if (boundary === "observer-held") await handler.mock.results[0]!.value;
       expect(handler).toHaveBeenCalledTimes(
         boundary === "observer-held" ? 1 : 0,
       );
@@ -311,7 +321,7 @@ describe("Arcade and internal App lifecycle", () => {
     });
     await arcade.arcHost.registerArc("watch", parse(WATCH_SOURCE));
     const arcRunId = await submitActivation(arcade.workerHub, "start");
-    await waitFor(async () =>
+    await uponPublication(arcade.workerHub, async () =>
       (await arcade.workerHub.listWorkEvents(arcRunId)).some(
         (event) =>
           event.kind === "routine:finished" && event.outcome === "completed",
@@ -484,10 +494,12 @@ describe("Arcade and internal App lifecycle", () => {
       const workerFailure = new Error(
         "worker stop failed alongside host release",
       );
-      const workerStop = vi.fn(async () => {
-        finishWork.resolve();
-        if (workerFails) throw workerFailure;
-      });
+      const workerStop = trackCalls(
+        vi.fn(async () => {
+          finishWork.resolve();
+          if (workerFails) throw workerFailure;
+        }),
+      );
       const startup = await options(
         root,
         {
@@ -550,7 +562,7 @@ describe("Arcade and internal App lifecycle", () => {
           (error: unknown) => error,
         );
         await releasing.promise;
-        await waitFor(() => workerStop.mock.calls.length === 1);
+        await workerStop.reached(1);
         expect(done).toBe(false);
         expect(hostStop).not.toHaveBeenCalled();
         expect(probeRetention(arcade.workerHub).transient.scopeReleases).toBe(

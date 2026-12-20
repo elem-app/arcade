@@ -1,14 +1,7 @@
+import { parse } from "@elem-app/arc/parser";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  executionControlFor,
-  historyFor,
-  workEventsFor,
-} from "./work-event-fixtures.js";
-
 import { describe, expect, it, vi } from "vitest";
-
-import { parse } from "@elem-app/arc/parser";
 
 import { emitWorkerQuestion } from "../src/backends/managed-worker-tools.js";
 import type { Backend, RoutineInput, RoutineReport } from "../src/index.js";
@@ -23,18 +16,29 @@ import {
 import {
   ALICE_OWNER,
   collectAsync,
+  deferred,
   makeArcHostWithSource,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
-import { drainLifecycle, submitActivation } from "./worker-hub-helpers.js";
+import { CallLog } from "./signals.js";
+import {
+  executionControlFor,
+  historyFor,
+  uponPublication,
+  workEventsFor,
+} from "./work-event-fixtures.js";
+import {
+  drainLifecycle,
+  observeCommits,
+  submitActivation,
+} from "./worker-hub-helpers.js";
 
 describe("backend ask correlation", () => {
   it.each(["single", "group"] as const)(
     "routes a %s observation question and answer to its overriding worker role",
     async (mode) => {
-      const messages: OutboundMessage[] = [];
-      const tasks: RoutineInput["routine"]["task"][] = [];
+      const messages = new CallLog<OutboundMessage>();
+      const tasks = new CallLog<RoutineInput["routine"]["task"]>();
       const { workerHub, start, historyStore } = await makeAskHub(
         async ({ routine, effects }) => {
           const task = routine.task;
@@ -74,9 +78,9 @@ describe("backend ask correlation", () => {
       captureAsks(workerHub, messages);
       try {
         const { arcRunId } = await start();
-        await waitFor(() => messages.length === 1);
+        await messages.reached(1);
         await answer(workerHub, arcRunId, readAskId(messages[0]!), "private");
-        await waitFor(() => tasks.length === 3);
+        await tasks.reached(3);
         expect(tasks.map((task) => task.role)).toEqual([
           "researcher",
           "researcher",
@@ -97,7 +101,7 @@ describe("backend ask correlation", () => {
   );
 
   it("routes worker question adapters through hub-owned ask ids", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let received: string | undefined;
     const { workerHub, start } = await makeAskHub(async ({ effects }) => {
       received = await emitWorkerQuestion(effects.emit, "provider-question", {
@@ -109,7 +113,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const message = messages[0]!;
     const askId = readAskId(message);
     expect(askId).not.toBe("provider-question");
@@ -121,7 +125,7 @@ describe("backend ask correlation", () => {
   });
 
   it("allocates internal ask ids for question and permission waits", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let invocation = 0;
     const { workerHub, startAll } = await makeAskHub(async ({ effects }) => {
       invocation += 1;
@@ -143,7 +147,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const [first, second] = await startAll();
-    await waitFor(() => messages.length === 2);
+    await messages.reached(2);
     const question = messages.find(
       (message) => message.situation.cause === "question",
     );
@@ -171,7 +175,7 @@ describe("backend ask correlation", () => {
   });
 
   it("resolves identical provider tool call ids independently across concurrent routines", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     const received: string[] = [];
     const { workerHub, startAll } = await makeAskHub(async ({ effects }) => {
       const answer = await effects.emit({
@@ -185,7 +189,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const [first, second] = await startAll();
-    await waitFor(() => messages.length === 2);
+    await messages.reached(2);
     expect(messages.map((message) => message.metadata?.toolCallId)).toEqual([
       "provider:same",
       "provider:same",
@@ -200,7 +204,7 @@ describe("backend ask correlation", () => {
   });
 
   it("disposes only asks allocated by the completed routine", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let invocation = 0;
     let secondAnswer: string | undefined;
     const { workerHub, start, routineStore } = await makeAskHub(
@@ -227,12 +231,13 @@ describe("backend ask correlation", () => {
       },
       TWO_STEP_SOURCE,
     );
+    const commits = observeCommits(routineStore);
     captureAsks(workerHub, messages);
 
     // The first routine completes while its question is unanswered; the second
     // routine of the run then asks its own.
     const { arcRunId } = await start();
-    await waitFor(() => messages.length === 2);
+    await messages.reached(2);
     const live = messages.find(
       (message) => message.content === "Live question",
     );
@@ -246,10 +251,12 @@ describe("backend ask correlation", () => {
     ).resolves.toEqual([expect.objectContaining({ kind: "rejected" })]);
 
     await answer(workerHub, arcRunId, readAskId(live), "still live");
-    await waitFor(async () =>
-      (await collectAsync(routineStore.listRoutines(arcRunId))).every(
-        (routine) => routine.status === "finished",
-      ),
+    await commits.until(
+      async () =>
+        (await collectAsync(routineStore.listRoutines(arcRunId))).every(
+          (routine) => routine.status === "finished",
+        ),
+      "routine write",
     );
     expect(secondAnswer).toBe("still live");
   });
@@ -275,7 +282,7 @@ describe("backend ask correlation", () => {
   });
 
   it("stamps internal ask and provider tool call ids separately on question blocked events", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     const { workerHub, start } = await makeAskHub(async ({ effects }) => {
       await effects.emit({
         situation: { cause: "question" },
@@ -287,9 +294,9 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "blocked:question",
       ),
@@ -309,7 +316,7 @@ describe("backend ask correlation", () => {
   });
 
   it("routes custom question content through the standard blocked event", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let received: string | undefined;
     const { workerHub, start } = await makeAskHub(async ({ effects }) => {
       received = String(
@@ -336,9 +343,9 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "blocked:question",
       ),
@@ -361,7 +368,7 @@ describe("backend ask correlation", () => {
   });
 
   it("routes sequential freeform and structured answers into the same routine history", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     const received: string[] = [];
     const { workerHub, start, historyStore } = await makeAskHub(
       async ({ effects }) => {
@@ -403,10 +410,10 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const firstAskId = readAskId(messages[0]!);
     await answer(workerHub, arcRunId, firstAskId, "Change the API");
-    await waitFor(() => messages.length === 2);
+    await messages.reached(2);
     const secondAskId = readAskId(messages[1]!);
     await answer(workerHub, arcRunId, secondAskId, "Approve");
 
@@ -453,7 +460,7 @@ describe("backend ask correlation", () => {
   });
 
   it("stamps internal ask and provider tool call ids separately on permission blocked events", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     const { workerHub, start } = await makeAskHub(async ({ effects }) => {
       await effects.requestPermission({
         toolCallId: "provider-permission",
@@ -465,9 +472,9 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "blocked:permission",
       ),
@@ -556,7 +563,7 @@ describe("backend ask correlation", () => {
   });
 
   it("rejects wrong-run answers without consuming the matching live ask", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let received: string | undefined;
     const { workerHub, start } = await makeAskHub(async ({ effects }) => {
       received = String(
@@ -570,7 +577,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
 
     await expect(
@@ -583,7 +590,8 @@ describe("backend ask correlation", () => {
   });
 
   it("rejects live asks when worker hub stops", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
+    const rejected = deferred<string>();
     let rejection: string | undefined;
     const { workerHub, start } = await makeAskHub(async ({ effects }) => {
       try {
@@ -593,21 +601,22 @@ describe("backend ask correlation", () => {
         });
       } catch (error) {
         rejection = error instanceof Error ? error.message : String(error);
+        rejected.resolve(rejection);
       }
       return { outcome: "completed" };
     });
     captureAsks(workerHub, messages);
 
     await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
 
     await workerHub.stop();
-    await waitFor(() => rejection !== undefined);
+    await rejected.promise;
     expect(rejection).toBe("Worker hub stopped before the ask resolved.");
   });
 
   it("uses the ask-captured non-originator audience when answers omit or forge audience", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     const { workerHub, start, historyStore } = await makeAskHub(
       async ({ effects }) => {
         await effects.emit({
@@ -624,7 +633,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     await drainLifecycle(
       workerHub.submitInbound({
         arcRunId: arcRunId,
@@ -632,7 +641,7 @@ describe("backend ask correlation", () => {
         metadata: { askId: readAskId(messages[0]!) },
       }),
     );
-    await waitFor(() => messages.length === 2);
+    await messages.reached(2);
     await drainLifecycle(
       workerHub.submitInbound({
         arcRunId: arcRunId,
@@ -669,7 +678,7 @@ describe("backend ask correlation", () => {
   });
 
   it("strictly validates permission decisions and preserves updated input", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let verdict:
       | {
           decision: "allow" | "deny" | "allow_this_run";
@@ -689,7 +698,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
 
     for (const metadata of [
@@ -730,7 +739,7 @@ describe("backend ask correlation", () => {
   });
 
   it("lets exactly one concurrent valid answer claim an ask", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let received: string | undefined;
     const { workerHub, start, historyStore } = await makeAskHub(
       async ({ effects }) => {
@@ -746,7 +755,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
     const outcomes = await Promise.all([
       answer(workerHub, arcRunId, askId, "first"),
@@ -767,7 +776,7 @@ describe("backend ask correlation", () => {
   });
 
   it("restores the same live ask after question history append fails", async () => {
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     let received: string | undefined;
     const { workerHub, start, historyStore } = await makeAskHub(
       async ({ effects }) => {
@@ -783,7 +792,7 @@ describe("backend ask correlation", () => {
     captureAsks(workerHub, messages);
 
     const { arcRunId, settle } = await start();
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
     const askId = readAskId(messages[0]!);
     const append = historyStore.appendEntry.bind(historyStore);
     const appendSpy = vi
@@ -833,6 +842,7 @@ async function makeAskHub(
   const arcHost = await makeArcHostWithSource("watch", source);
   const historyStore = historyFor(arcHost);
   const routineStore = executionControlFor(arcHost);
+  const commits = observeCommits(routineStore);
   const workerHub = new WorkerHubService({
     arcHost,
     routineStore,
@@ -862,10 +872,10 @@ async function makeAskHub(
     arcRunId,
     async settle() {
       let routine: RoutineState | undefined;
-      await waitFor(async () => {
+      await commits.until(async () => {
         [routine] = await collectAsync(routineStore.listRoutines(arcRunId));
         return routine !== undefined && routine.status !== "running";
-      });
+      }, "routine write");
       return routine!;
     },
   });

@@ -1,12 +1,11 @@
 import { parse } from "@elem-app/arc/parser";
 import { describe, expect, it, vi } from "vitest";
-import { historyFor } from "./work-event-fixtures.js";
 
 import {
   InMemoryArcHostStore,
+  probeRetention,
   type OutboundMessage,
   type RoleWorker,
-  probeRetention,
 } from "../src/testing.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {
@@ -14,9 +13,15 @@ import {
   deferred,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
+  observeHubProgress,
 } from "./helpers.js";
-import { createTestArcHost } from "./work-event-fixtures.js";
+import { CallLog, trackCalls } from "./signals.js";
+import {
+  createTestArcHost,
+  historyFor,
+  observeRuns,
+  uponPublication,
+} from "./work-event-fixtures.js";
 import { drainLifecycle, submitActivation } from "./worker-hub-helpers.js";
 
 describe("Outbound situations and delivery", () => {
@@ -68,7 +73,7 @@ describe("Outbound situations and delivery", () => {
 
   it("stamps situation.role from the task and defaults audience to originator", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const emitted: OutboundMessage[] = [];
+    const emitted = new CallLog<OutboundMessage>();
     const worker: RoleWorker = async (_task, _context, effects) => {
       // Worker tries to forge `role: "intruder"`; expect host to overwrite it.
       await effects.emit({
@@ -93,7 +98,7 @@ describe("Outbound situations and delivery", () => {
 
     await submitActivation(workerHub, "go");
 
-    await waitFor(() => emitted.length === 1);
+    await emitted.reached(1);
     expect(emitted[0]?.situation).toEqual({
       role: "researcher",
       audience: "originator",
@@ -103,7 +108,7 @@ describe("Outbound situations and delivery", () => {
 
   it("preserves worker-supplied audience when stamping outbound situations", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const emitted: OutboundMessage[] = [];
+    const emitted = new CallLog<OutboundMessage>();
     const worker: RoleWorker = async (_task, _context, effects) => {
       await effects.emit({
         situation: { audience: "supervisor", cause: "reply" },
@@ -124,7 +129,7 @@ describe("Outbound situations and delivery", () => {
 
     await submitActivation(workerHub, "go");
 
-    await waitFor(() => emitted.length === 1);
+    await emitted.reached(1);
     expect(emitted[0]?.situation).toEqual({
       role: "researcher",
       audience: "supervisor",
@@ -135,7 +140,7 @@ describe("Outbound situations and delivery", () => {
   it("lets role workers emit outbound messages without creating self replies", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const historyStore = historyFor(arcHost);
-    const emitted: OutboundMessage[] = [];
+    const emitted = new CallLog<OutboundMessage>();
     const worker = vi.fn<RoleWorker>(async (_task, _context, effects) => {
       await effects.emit({
         situation: { cause: "reply" },
@@ -156,7 +161,7 @@ describe("Outbound situations and delivery", () => {
 
     const arcRunId = await submitActivation(workerHub, "watch this");
 
-    await waitFor(() => emitted.length === 1);
+    await emitted.reached(1);
     expect(worker).toHaveBeenCalledTimes(1);
     expect(emitted).toEqual([
       {
@@ -186,7 +191,7 @@ describe("Outbound situations and delivery", () => {
 describe("WorkerHubService outbound handler tree", () => {
   it("fires a fully-exact handler only on an exact situation match", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const handler = vi.fn();
+    const handler = trackCalls(vi.fn());
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -206,7 +211,7 @@ describe("WorkerHubService outbound handler tree", () => {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(() => handler.mock.calls.length === 1);
+    await handler.reached(1);
     expect(handler.mock.calls[0]![0]!.situation).toEqual({
       role: "researcher",
       audience: "supervisor",
@@ -216,7 +221,7 @@ describe("WorkerHubService outbound handler tree", () => {
 
   it("fires a wildcard-audience handler regardless of the emitted audience", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const handler = vi.fn();
+    const handler = trackCalls(vi.fn());
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -236,14 +241,14 @@ describe("WorkerHubService outbound handler tree", () => {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(() => handler.mock.calls.length === 1);
+    await handler.reached(1);
     expect(handler.mock.calls[0]![0]!.situation.audience).toBe("approver");
   });
 
   it("fires both an exact-audience and a wildcard-audience handler when both match", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const exactHandler = vi.fn();
-    const wildcardHandler = vi.fn();
+    const exactHandler = trackCalls(vi.fn());
+    const wildcardHandler = trackCalls(vi.fn());
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -267,11 +272,7 @@ describe("WorkerHubService outbound handler tree", () => {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(
-      () =>
-        exactHandler.mock.calls.length === 1 &&
-        wildcardHandler.mock.calls.length === 1,
-    );
+    await Promise.all([exactHandler.reached(1), wildcardHandler.reached(1)]);
   });
 
   it("does not let one rule mask another when both have wildcards on different dimensions", async () => {
@@ -283,7 +284,7 @@ describe("WorkerHubService outbound handler tree", () => {
     // audience:originator child there.
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const everyRoleOriginator = vi.fn();
-    const writerEveryAudience = vi.fn();
+    const writerEveryAudience = trackCalls(vi.fn());
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -307,21 +308,24 @@ describe("WorkerHubService outbound handler tree", () => {
 
     await submitActivation(workerHub, "hi");
 
-    await waitFor(() => writerEveryAudience.mock.calls.length === 1);
+    await writerEveryAudience.reached(1);
     expect(everyRoleOriginator).not.toHaveBeenCalled();
   });
 
   it("dispatches nothing when no registered handler matches", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const handler = vi.fn();
+    const delivered = deferred<void>();
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
         researcher: async (_task, _context, effects) => {
-          await effects.emit({
+          const delivery = effects.emit({
             situation: { audience: "originator", cause: "reply" },
             content: "x",
           });
+          void delivery.then(() => delivered.resolve(), delivered.reject);
+          await delivery;
           return { outcome: "completed" };
         },
       },
@@ -333,22 +337,24 @@ describe("WorkerHubService outbound handler tree", () => {
 
     await submitActivation(workerHub, "hi");
 
-    // Give the turn a chance to complete; handler should still not have fired.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await delivered.promise;
     expect(handler).not.toHaveBeenCalled();
   });
 
   it("stops dispatching to a handler after its unregister function is called", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
     const handler = vi.fn();
+    const delivered = deferred<void>();
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
         researcher: async (_task, _context, effects) => {
-          await effects.emit({
+          const delivery = effects.emit({
             situation: { audience: "originator", cause: "reply" },
             content: "x",
           });
+          void delivery.then(() => delivered.resolve(), delivered.reject);
+          await delivery;
           return { outcome: "completed" };
         },
       },
@@ -361,7 +367,7 @@ describe("WorkerHubService outbound handler tree", () => {
 
     await submitActivation(workerHub, "hi");
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await delivered.promise;
     expect(handler).not.toHaveBeenCalled();
   });
 });
@@ -371,9 +377,10 @@ describe("WorkerHubService live ask listing", () => {
 
   it("out.handler-settlement publishes both blocked asks after delivery acceptance and settles their answers independently", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
+    const runWrites = observeRuns(arcHost);
     const accepted = deferred();
-    const delivered: OutboundMessage[] = [];
-    const questionAnswered = vi.fn();
+    const delivered = new CallLog<OutboundMessage>();
+    const questionAnswered = trackCalls(vi.fn());
     const permissionAnswered = vi.fn();
     const { workerHub } = makeWorkerHub({
       arcHost,
@@ -405,7 +412,7 @@ describe("WorkerHubService live ask listing", () => {
 
     try {
       const arcRunId = await submitActivation(workerHub, "review the draft");
-      await waitFor(() => delivered.length === 2);
+      await delivered.reached(2);
       expect(workerHub.listAsks(arcRunId, ALL)).toEqual(delivered);
       expect(
         (await workerHub.listWorkEvents(arcRunId)).filter((event) =>
@@ -414,7 +421,8 @@ describe("WorkerHubService live ask listing", () => {
       ).toEqual([]);
 
       accepted.resolve();
-      await waitFor(
+      await uponPublication(
+        workerHub,
         async () =>
           (await workerHub.listWorkEvents(arcRunId)).filter((event) =>
             event.kind.startsWith("blocked:"),
@@ -451,7 +459,7 @@ describe("WorkerHubService live ask listing", () => {
           }),
         ),
       ).resolves.toEqual([{ kind: "continued", arcRunId }]);
-      await waitFor(() => questionAnswered.mock.calls.length === 1);
+      await questionAnswered.reached(1);
       expect(questionAnswered).toHaveBeenCalledWith("approved");
       expect(permissionAnswered).not.toHaveBeenCalled();
       expect(workerHub.listAsks(arcRunId, ALL)).toEqual([permission]);
@@ -468,10 +476,10 @@ describe("WorkerHubService live ask listing", () => {
           }),
         ),
       ).resolves.toEqual([{ kind: "continued", arcRunId }]);
-      await waitFor(async () => {
+      await runWrites.until(async () => {
         const view = await arcHost.getRunView(arcRunId);
         return view?.stage === "actioning" && view.lifecycle === "completed";
-      });
+      }, "run state");
       expect(permissionAnswered).toHaveBeenCalledWith({
         decision: "allow",
         message: "allow writing",
@@ -487,7 +495,7 @@ describe("WorkerHubService live ask listing", () => {
   /** A researcher run whose worker holds one question and one permission ask. */
   async function hubWithTwoAsks() {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const dispatched: OutboundMessage[] = [];
+    const dispatched = new CallLog<OutboundMessage>();
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -511,7 +519,7 @@ describe("WorkerHubService live ask listing", () => {
       dispatched.push(message);
     });
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(() => dispatched.length === 2);
+    await dispatched.reached(2);
     return { workerHub, arcRunId, dispatched };
   }
 
@@ -567,7 +575,7 @@ function Watch() {
   $instruct(\`Ask and leave.\`);
 }`,
     );
-    const dispatched: OutboundMessage[] = [];
+    const dispatched = new CallLog<OutboundMessage>();
     let invocation = 0;
     const { workerHub } = makeWorkerHub({
       arcHost,
@@ -588,7 +596,7 @@ function Watch() {
       dispatched.push(message);
     });
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(() => dispatched.length === 1);
+    await dispatched.reached(1);
     expect(workerHub.listAsks(arcRunId, ALL)).toHaveLength(1);
     expect(workerHub.listAsks("arc-run:other", ALL)).toEqual([]);
 
@@ -601,7 +609,7 @@ function Watch() {
         metadata: { askId: dispatched[0]!.metadata?.askId },
       }),
     );
-    await waitFor(async () =>
+    await uponPublication(workerHub, async () =>
       (await workerHub.listWorkEvents(arcRunId)).some(
         (event) => event.kind === "run:completed",
       ),
@@ -627,8 +635,10 @@ function Watch() {
   $instruct(\`Ask and wait.\`);
 }`),
     );
-    const dispatched: OutboundMessage[] = [];
+    const dispatched = new CallLog<OutboundMessage>();
+    const progress = observeHubProgress();
     const { workerHub } = makeWorkerHub({
+      logger: progress.logger,
       arcHost,
       workers: {
         researcher: async (_task, _context, effects) => {
@@ -643,21 +653,23 @@ function Watch() {
       dispatched.push(message);
     });
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(() => dispatched.length === 1);
+    await dispatched.reached(1);
     expect(workerHub.listAsks(arcRunId, ALL)).toHaveLength(1);
 
     time.advanceTo(1025);
     time.fireDue();
-    await waitFor(
+    await progress.records.until(
       async () =>
         (await workerHub.getExecutionControlView(arcRunId)).status ===
         "uncaught-interruption",
+      "execution control view",
     );
     expect(workerHub.listAsks(arcRunId, ALL)).toEqual([]);
   });
 
   it("out.handler-settlement rejects an ask whose handler rejects delivery", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
+    const rejected = deferred<string>();
     let rejection: string | undefined;
     let askId: unknown;
     const { workerHub } = makeWorkerHub({
@@ -669,6 +681,7 @@ function Watch() {
             .catch((error: unknown) => {
               rejection =
                 error instanceof Error ? error.message : String(error);
+              rejected.resolve(rejection);
             });
           return { outcome: "completed" };
         },
@@ -680,7 +693,7 @@ function Watch() {
     });
 
     const arcRunId = await submitActivation(workerHub, "start");
-    await waitFor(() => rejection !== undefined);
+    await rejected.promise;
     expect(rejection).toBe("delivery failed");
     expect(workerHub.listAsks(arcRunId, ALL)).toEqual([]);
     await expect(

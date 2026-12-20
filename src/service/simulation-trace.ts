@@ -24,7 +24,7 @@ import type {
   SimulationPathId,
   SimulationStep,
 } from "../types/simulation.js";
-
+import { eligibleWork } from "./eligible-work.js";
 import { captureCalls } from "./host-call-recording.js";
 import { advanceHostModuleState } from "./replay-state.js";
 
@@ -52,11 +52,13 @@ export function captureState(
   brief: TapeState["brief"],
   previous: HostModuleState,
   effect?: HostModuleEffect,
+  deflectedNode?: NodeRef,
 ): TapeState {
   const { hostModules: host, effectAdmitted } = advanceHostModuleState(
     previous,
     brief,
     effect,
+    { deflectedNode },
   );
   if (effect && !effectAdmitted)
     throw new Error("Simulator host resolution was rejected.");
@@ -66,7 +68,7 @@ export function captureState(
       ...captureCalls(
         "canProgress" in brief ? "action" : "trigger",
         host,
-        brief.hostCalls,
+        eligibleWork(brief).hostCalls,
         brief.traversals,
         { arcRef },
         () => `sim-call-${++sequence}`,
@@ -87,15 +89,17 @@ export function progressTape(
   const { runtime } = execution;
   execution.dialog = step.dialog;
   let next: TapeState["brief"];
+  let deflectedNode: NodeRef | undefined;
   if (step.kind === "trigger-report" && !("canProgress" in state.brief))
     next = runtime.progressTrigger(state.brief, step.report);
   else if (
     step.kind === "action-report" &&
     "canProgress" in state.brief &&
     state.brief.canProgress
-  )
+  ) {
+    if (step.report.move === "deflect") deflectedNode = state.brief.active;
     next = runtime.progress(state.brief, step.report);
-  else throw new Error("Report does not belong to the current frontier.");
+  } else throw new Error("Report does not belong to the current frontier.");
   const invalid = next.issues.find(
     (i) => i.kind === "invalid-item" || i.kind === "invalid-report",
   );
@@ -103,7 +107,13 @@ export function progressTape(
     throw new TypeError(
       `Invalid simulation report at ${step.position.stage}:${step.position.index}: ${JSON.stringify(invalid)}`,
     );
-  return captureState(arcRef, next, state.host, step.moduleEffect);
+  return captureState(
+    arcRef,
+    next,
+    state.host,
+    step.moduleEffect,
+    deflectedNode,
+  );
 }
 
 /** One shared prefix ending at an actual runtime output. */

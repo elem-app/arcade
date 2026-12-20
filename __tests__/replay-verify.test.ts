@@ -1,21 +1,23 @@
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toArcRef } from "@elem-app/arc/runtime";
-import type {
-  ArcTraversal,
-  ArcTraversalSet,
-  BriefId,
-  ElementId,
-  NodeRef,
-  PinTape,
-  SegKey,
+import {
+  catchSegKey,
+  type ArcTraversal,
+  type ArcTraversalSet,
+  type BriefId,
+  type ElementId,
+  type NodeRef,
+  type PinTape,
+  type SegKey,
 } from "@elem-app/arc/types";
-import { catchSegKey } from "@elem-app/arc/types";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
-import { userMessage } from "./work-event-fixtures.js";
 
+import { captureCalls } from "../src/service/host-call-recording.js";
+import { timeDeclaration } from "../src/service/host-module-declarations.js";
+import { advanceHostModuleState } from "../src/service/replay-state.js";
 import {
   alignActionReplay,
   assertShapePreserved,
@@ -46,7 +48,7 @@ import {
   userDialog,
   type ReplayHost,
 } from "./replay-helpers.js";
-import { moduleHubFor } from "./work-event-fixtures.js";
+import { moduleHubFor, userMessage } from "./work-event-fixtures.js";
 
 const GREET_ARC = "arc:greet:Greet" as ArcRef;
 
@@ -1510,3 +1512,256 @@ describe("assertShapePreserved (rewrite guardrail)", () => {
     ).toThrow(/changed value type at root\.0/);
   });
 });
+
+it("replays mixed batch laps with distinct check associations", async () => {
+  const { host } = await makeReplayHost();
+  const source = `"arc";function Main(){this.trigger=()=>true;batch($instructLoop("A",{resolveWhen:"A?"}),$instructLoop("B",{resolveWhen:"B?"}));}`;
+  try {
+    await host.registerArc("mixed", parse(source));
+    const [first] = await host.begin({
+      principal: REPLAY_OWNER,
+      message: userMessage("go"),
+    });
+    if (first?.kind !== "action") throw Error();
+    const { arcRunId, frontier } = first;
+    const [a, b] = frontier.briefs.instructions;
+    const checks = await host.advanceAction(arcRunId, frontier.frontierId, {
+      reports: [],
+      instructionCoverage: { [a!.id]: "applied", [b!.id]: "applied" },
+    });
+    if (checks.kind !== "action") throw Error();
+    const next = await host.advanceAction(
+      arcRunId,
+      checks.frontier.frontierId,
+      {
+        reports: [
+          {
+            outcome: "completed",
+            semantic: {
+              judgments: { [checks.frontier.briefs.judgments[0]!.id]: false },
+            },
+          },
+        ],
+        instructionCoverage: {},
+      },
+    );
+    if (next.kind !== "action") throw Error();
+    expect(next.frontier.briefs.instructions.map((i) => i.phase)).toEqual([
+      "apply",
+      "postcheck",
+    ]);
+    expect(
+      await host.verifyReplay(arcRunId, toArcRef("mixed", "Main")),
+    ).toMatchObject({ status: "compatible", handoff: "reproduced" });
+  } finally {
+    await host.stop();
+  }
+});
+
+it("keeps hidden checks distinct from an identical interruption catch on restart", () => {
+  const runtime = new Runtime({
+    hostModules: new Map([["gate", timeDeclaration]]),
+  })
+    .add(
+      "checks",
+      parse(`"arc"; import Gate from "host:gate";
+        function Main() {
+          this.catchInterruption = () => Gate.nowMillis() > 0;
+          batch(
+            $instructLoop("A", { resolveWhen: () => Gate.nowMillis() > 0 }),
+            $instructLoop("B", { resolveWhen: () => Gate.nowMillis() > 0 }),
+          );
+        }`),
+    )
+    .init();
+  const dialog = () => userDialog("go");
+  const first = runtime.enterArc(toArcRef("checks", "Main"), dialog);
+  assert(first.canProgress);
+  let serial = 0;
+  const capture = (brief: typeof first) =>
+    captureCalls(
+      "action",
+      { calls: [] },
+      brief.hostCalls,
+      brief.traversals,
+      {},
+      () => String(++serial),
+      true,
+    );
+  const checks = runtime.progress(first, {
+    move: "proceed",
+    instructions: Object.fromEntries(
+      first.instructions.map((i) => [i.id, { status: "applied" as const }]),
+    ),
+  });
+  assert(checks.canProgress);
+  const hidden = capture(checks);
+  const caught = runtime.progress(checks, {
+    move: "interrupt",
+    interruption: { id: "pause" },
+  });
+  assert(caught.canProgress);
+  const restored = runtime.start(caught.traversals, dialog);
+  expect(hidden).toHaveLength(2);
+  expect(caught.hostCalls).toHaveLength(1);
+  for (const calls of [hidden, [...hidden, ...capture(caught)]]) {
+    const { hostModules } = advanceHostModuleState(
+      { calls },
+      restored,
+      undefined,
+      { reconstruct: true },
+    );
+    expect(hostModules.calls).toEqual(calls);
+  }
+});
+
+it.each([
+  { mode: "standalone", count: 1 },
+  { mode: "batch", count: 2 },
+  { mode: "reactivation", count: 1 },
+])(
+  "retires pending node calls across deflection and replay in $mode",
+  async ({ mode, count }) => {
+    const { host, store } = await makeReplayHost();
+    const submitted: string[] = [];
+    try {
+      await host.registerHostModule("gate", {
+        declaration: timeDeclaration,
+        submit: async (calls) =>
+          calls.map(({ call }) => {
+            submitted.push(call.hostCallId);
+            return { hostCallId: call.hostCallId };
+          }),
+      });
+      const a =
+        '$instructLoop("A", { resolveWhen: () => Gate.nowMillis() > 0, deflectWhen: "Leave?" })';
+      const b =
+        '$instructLoop("B", { resolveWhen: () => Gate.nowMillis() > 0 })';
+      await host.registerArc(
+        "checks",
+        parse(`"arc";
+      import Gate from "host:gate";
+      function Main() {
+        this.trigger = () => true;
+        this.catchInterruption = () => true;
+        this.catchDeflection = () => ${mode !== "reactivation"};
+        ${count === 2 ? `batch(${a}, ${b})` : a};
+        $instruct("Done");
+      }`),
+      );
+      const begin = async (message: string) =>
+        (
+          await host.begin({
+            principal: REPLAY_OWNER,
+            message: userMessage(message),
+          })
+        )[0];
+      const first = await begin("go");
+      assert(first?.kind === "action");
+      const { arcRunId } = first;
+      type Action = Extract<ArcHostStep, { kind: "action" }>;
+      const advance = async (
+        step: Action,
+        input: Parameters<typeof host.advanceAction>[2],
+      ) => {
+        const next = await host.advanceAction(
+          arcRunId,
+          step.frontier.frontierId,
+          input,
+        );
+        assert(next.kind === "action");
+        return next;
+      };
+      const apply = (step: Action) =>
+        advance(step, {
+          reports: [],
+          instructionCoverage: Object.fromEntries(
+            step.frontier.briefs.instructions.map((i) => [
+              i.id,
+              "applied" as const,
+            ]),
+          ),
+        });
+      const leave = (step: Action, answer: boolean) =>
+        advance(step, {
+          reports: [
+            {
+              outcome: "completed",
+              semantic: {
+                judgments: { [step.frontier.briefs.judgments[0]!.id]: answer },
+              },
+            },
+          ],
+          instructionCoverage: {},
+        });
+      expect(submitted).toEqual([]);
+      const checks = await apply(first);
+      expect(submitted).toHaveLength(count);
+      const interrupted = await advance(checks, {
+        hostCallId: submitted[0]!,
+        hostCallOutcome: {
+          kind: "interruption",
+          interruption: { id: "pause" },
+        },
+      });
+      expect(interrupted.frontier.briefs.instructions).toEqual(
+        checks.frontier.briefs.instructions,
+      );
+      expect(submitted).toHaveLength(count);
+      let restarted = await leave(interrupted, true);
+      if (mode === "reactivation") {
+        const choice = await begin("again");
+        assert(choice?.kind === "handshake");
+        const resumed = await host.resolveHandshake(choice.handshakeId, {
+          runChoice: { action: "join", arcRunId },
+        });
+        assert(resumed.status === "ok" && resumed.step.kind === "action");
+        restarted = resumed.step;
+        expect(restarted.arcRunId).toBe(arcRunId);
+      }
+      expect(restarted.frontier.briefs.instructions).toEqual(
+        first.frontier.briefs.instructions,
+      );
+      expect(submitted).toHaveLength(count);
+      const reapplied = await apply(restarted);
+      expect(submitted).toHaveLength(count * 2);
+      expect(new Set(submitted).size).toBe(count * 2);
+      const records = (await store.getState(arcRunKey(arcRunId)))!.hostModules
+        .calls;
+      expect(
+        records.slice(0, count).every((r) => r.runtimeCallId === undefined),
+      ).toBe(true);
+      expect(records.slice(count).map((r) => r.runtimeCallId)).toEqual(
+        first.frontier.briefs.instructions.flatMap(
+          (i) => i.postcheck!.hostCallIds,
+        ),
+      );
+      let waiting = await leave(reapplied, false);
+      for (const hostCallId of submitted.slice(0, count)) {
+        for (const hostCallOutcome of [
+          { kind: "resolution", value: 1 },
+          { kind: "failure", reason: "late" },
+          { kind: "interruption", interruption: { id: "late" } },
+        ] as const) {
+          const late = await advance(waiting, { hostCallId, hostCallOutcome });
+          expect(late.frontier.frontierId).toBe(waiting.frontier.frontierId);
+        }
+      }
+      for (const hostCallId of submitted.slice(count)) {
+        waiting = await advance(waiting, {
+          hostCallId,
+          hostCallOutcome: { kind: "resolution", value: 1 },
+        });
+      }
+      expect(waiting.frontier.briefs.instructions.map((i) => i.text)).toEqual([
+        "Done",
+      ]);
+      expect(
+        await host.verifyReplay(arcRunId, toArcRef("checks", "Main")),
+      ).toMatchObject({ status: "compatible", handoff: "reproduced" });
+      expect(submitted).toHaveLength(count * 2);
+    } finally {
+      await host.stop();
+    }
+  },
+);

@@ -102,6 +102,19 @@ pnpm eval --dry-run --targets=all --cases=union-observation,union-container-obse
 pnpm eval --targets=all --cases=union-observation,union-container-observation,union-unknown-observation,union-observe-or-ask,union-trigger-observation,union-container-trigger-observation
 ```
 
+### Batch evals
+
+Both general SDKs run three extended cases with synthetic account, shipment and order details.
+
+- `batch-concurrent-workers` waits for shipping and billing to have live questions at the same time. Billing must confirm its own code while shipping is still waiting. The coordinator confirms completion after both workers reply.
+- `batch-consolidated-instructions` checks three deliveries in any order. The writer sends tracking details to the originator and a reconciliation reference to the supervisor. The dispatcher sends the warehouse to the originator. The deterministic counterpart verifies that the two writer instructions reached one task.
+- `batch-independent-loop` declines release once and approves it on the next application. The refusal and the directly observed quantity must be committed when the reviewer asks again. The writer sends one receipt and the coordinator confirms the observed quantity after approval.
+
+```sh
+pnpm eval --dry-run --targets=claude-sdk,openai-sdk --cases=batch-concurrent-workers,batch-consolidated-instructions,batch-independent-loop
+pnpm eval --targets=claude-sdk,openai-sdk --cases=batch-concurrent-workers,batch-consolidated-instructions,batch-independent-loop --keep
+```
+
 ### Behavioral eval rules
 
 Live evals are black-box behavioral checks. Every fact that distinguishes success lives in exactly one source — the inbound message, the Arc instruction, standing guidance, or an output artifact — and the Arc source never repeats an inbound-only fact. A worker that reaches for a missing fact by asking a question is answered with a fixed non-secret answer (`FIXED_UNEXPECTED_QUESTION_ANSWER` in `eval/eval-config.ts`) that carries no task fact, so the run terminates; `trackUnexpectedQuestions` records the question and the case fails afterward. Permission asks are not questions and do not count against a case's zero-question requirement.

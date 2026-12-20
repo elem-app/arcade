@@ -1,19 +1,11 @@
+import { parse } from "@elem-app/arc/parser";
+import { Runtime, toNodeRef } from "@elem-app/arc/runtime";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { historyFor, userMessage } from "./work-event-fixtures.js";
-
-import { parse } from "@elem-app/arc/parser";
-import { Runtime, toNodeRef } from "@elem-app/arc/runtime";
 import { describe, expect, it, vi } from "vitest";
-import { modelReportContract } from "../src/service/semantic-schema.js";
-import type { HostCall } from "../src/types/host-module.js";
-import {
-  createTestArcHost,
-  moduleHubFor,
-  workEventsFor,
-} from "./work-event-fixtures.js";
 
+import { modelReportContract } from "../src/service/semantic-schema.js";
 import {
   InMemoryArcHostStore,
   JsonFileArcHostStore,
@@ -23,6 +15,7 @@ import {
   type ArcRunId,
   type Dialog,
 } from "../src/testing.js";
+import type { HostCall } from "../src/types/host-module.js";
 import {
   StepDriver,
   advanceView,
@@ -44,8 +37,15 @@ import {
   hostModule,
   makeArcHost,
   makeArcHostWithSource,
-  waitFor,
 } from "./helpers.js";
+import {
+  createTestArcHost,
+  historyFor,
+  moduleHubFor,
+  uponPublication,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 const snapshotDialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
 const snapshotManifest = {
@@ -706,7 +706,8 @@ function Third() {
         workspacePath: "/tmp/preparing-view",
       });
       expect(await host.getRunView(id)).not.toHaveProperty("reactivationCount");
-      await waitFor(
+      await uponPublication(
+        workEventsFor(host),
         async () => (await workEventsFor(host).list(id)).length === 2,
       );
       expect(
@@ -731,7 +732,7 @@ function Third() {
           lifecycle: "active",
           reactivationCount: 0,
         });
-        await waitFor(async () =>
+        await uponPublication(workEventsFor(host), async () =>
           (await workEventsFor(host).list(id)).some(
             (event) => event.kind === "run:started",
           ),
@@ -862,30 +863,47 @@ function Main() {
     },
   );
 
+  it("groups nonadjacent applications by worker and tools while dispatching direct observations", async () => {
+    const host = await makeArcHostWithSource(
+      "mixed",
+      `"arc";function Main(){
+      this.trigger=()=>true;let status=Str();let done=Bool();
+      batch(
+        $instruct("Outline",{hostParams:{workerRole:"writer",tools:["read","edit"]}}),
+        $instruct("Check",{hostParams:{workerRole:"researcher"}}),
+        $instructLoop("Draft",{hostParams:{workerRole:"writer",tools:["read","edit"]},resolveWhen:()=>{$observe(done,"Finished?");return done==true;}}),
+        $observe(status,"Status?",{hostParams:{workerRole:"writer"}}),
+        $instruct("Read",{hostParams:{workerRole:"writer",tools:["edit","read"]}})
+      );
+    }`,
+    );
+    try {
+      const driver = await beginActivatedDriver(host, snapshotDialog);
+      expect(
+        driver.frontier.tasks.map((t) =>
+          t.kind === "semantic"
+            ? [t.role, t.requests.length, t.activeInstruction]
+            : [t.role, t.texts, t.tools],
+        ),
+      ).toEqual([
+        ["writer", 1, undefined],
+        ["writer", ["Outline", "Draft"], ["read", "edit"]],
+        ["researcher", ["Check"], []],
+        ["writer", ["Read"], ["edit", "read"]],
+      ]);
+    } finally {
+      await host.stop();
+    }
+  });
+
   it("forwards only applied IDs from a supplied instruction batch", async () => {
     const host = await makeArcHostWithSource(
       "coverage",
       `"arc"; function Main() {
       this.trigger = () => true;
-      $instruct("Apply.");
+      batch($instruct("Leave pending."),$instruct("Apply."));
     }`,
     );
-    const start = Runtime.prototype.start;
-    const supplied = vi
-      .spyOn(Runtime.prototype, "start")
-      .mockImplementation(function (this: Runtime, ...args) {
-        const next = start.apply(this, args);
-        const item = next.canProgress && next.instructions[0];
-        if (item) {
-          const sibling = {
-            ...item,
-            id: item.id + ":sibling",
-            text: "Leave pending.",
-          };
-          next.instructions.unshift(sibling);
-        }
-        return next;
-      });
     const boundary = vi.spyOn(Runtime.prototype, "progress");
     try {
       const driver = await beginActivatedDriver(host, snapshotDialog);
@@ -905,7 +923,6 @@ function Main() {
         instructions: { [applied]: { status: "applied" } },
       });
     } finally {
-      supplied.mockRestore();
       boundary.mockRestore();
       await host.stop();
     }

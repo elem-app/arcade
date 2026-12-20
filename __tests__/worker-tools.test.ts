@@ -5,9 +5,9 @@ import type { OutboundMessage } from "../src/testing.js";
 import {
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { CallLog } from "./signals.js";
 import { submitActivation } from "./worker-hub-helpers.js";
 
 describe("worker-facing effects", () => {
@@ -25,7 +25,7 @@ describe("worker-facing effects", () => {
 
   it("preserves ordinary backend metadata when askId is absent", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const messages: OutboundMessage[] = [];
+    const messages = new CallLog<OutboundMessage>();
     const { workerHub } = makeWorkerHub({
       arcHost,
       workers: {
@@ -50,7 +50,7 @@ describe("worker-facing effects", () => {
     );
 
     await submitActivation(workerHub, "start");
-    await waitFor(() => messages.length === 1);
+    await messages.reached(1);
 
     expect(messages).toEqual([
       expect.objectContaining({

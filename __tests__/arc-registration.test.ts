@@ -1,22 +1,12 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  createTestArcHost,
-  moduleHubFor,
-  userMessage,
-} from "./work-event-fixtures.js";
-
 import { parse } from "@elem-app/arc/parser";
 import { RuntimeRegistrationError, toArcRef, toNodeRef } from "@elem-app/arc/runtime";
 import type { Document } from "@elem-app/arc/types";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { ArcRegistrationInput } from "../src/service/arc-host.js";
-import type {
-  ArcDocumentRecord,
-  ArcDocumentSnapshot,
-} from "../src/types/host.js";
 
+import type { ArcRegistrationInput } from "../src/service/arc-host.js";
 import {
   DEFAULT_WORKER_ROLE,
   InMemoryArcHostStore,
@@ -26,6 +16,10 @@ import {
   type Dialog,
   type HostModule,
 } from "../src/testing.js";
+import type {
+  ArcDocumentRecord,
+  ArcDocumentSnapshot,
+} from "../src/types/host.js";
 import {
   advanceView,
   beginActivatedDriver,
@@ -47,6 +41,11 @@ import {
   makeArcHostWithSource,
   makeDiscovery,
 } from "./helpers.js";
+import {
+  createTestArcHost,
+  moduleHubFor,
+  userMessage,
+} from "./work-event-fixtures.js";
 
 describe("Arc registration and discovery", () => {
   it("targets selected roots while retaining imported documents and empty admission", async () => {
@@ -1534,6 +1533,7 @@ function Main() {
   });
 
   it("serializes module registration and removal with source transactions", async () => {
+    const order: string[] = [];
     const entered = deferred();
     const release = deferred();
     class DelayedStore extends InMemoryArcHostStore {
@@ -1541,6 +1541,7 @@ function Main() {
         entered.resolve();
         await release.promise;
         await super.putArcDocumentRecord(record);
+        order.push("committed");
       }
     }
     const host = await createTestArcHost({ store: new DelayedStore() });
@@ -1558,16 +1559,15 @@ function Main() {
     );
     const unregister = await registeringModule;
     await entered.promise;
-    let removed = false;
+
     const removing = expect(
       unregister().finally(() => {
-        removed = true;
+        order.push("settled");
       }),
     ).rejects.toThrow(/HOST_MODULE_UNDECLARED/);
-    await Promise.resolve();
-    expect(removed).toBe(false);
     release.resolve();
     await Promise.all([registeringSource, removing]);
+    expect(order).toEqual(["committed", "settled"]);
     await beginActivatedDriver(host, {
       cursor: { user: 0, self: 0 },
       lastTurns: [],

@@ -20,12 +20,16 @@
  * `.resolves` assertion until the test ends. Store hooks are plain method
  * overrides, since spies record every call.
  */
+
 import { setTraceProcessors } from "@openai/agents";
 import { parse } from "@elem-app/arc/parser";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setImmediate as nextMacrotask } from "node:timers/promises";
+import {
+  setImmediate as nextMacrotask,
+  setTimeout as realDelay,
+} from "node:timers/promises";
 import { expect, vi } from "vitest";
 
 import {
@@ -169,6 +173,9 @@ type Bench = {
   rng: Rng;
   trace: Trace;
   hooks: Map<number, SubmissionHooks>;
+  progress: Progress;
+  failedRuns: Set<ArcRunId>;
+  expected: Map<number, ExpectedCalls>;
   /** Matched trigger questions answered per submission. */
   triggerCalls: Map<number, Map<string, number>>;
   /** Action invocations per submission. */
@@ -206,33 +213,50 @@ function gate(bench: Bench): ReturnType<typeof deferred<void>> {
   return held;
 }
 
-/**
- * Poll on real macrotasks. `vi.waitFor` advances fake timers while polling,
- * which would move deadlines outside the scheduler's control.
- */
-async function waitUntil(
-  predicate: () => boolean | Promise<boolean>,
+/** Bound a stall without advancing the simulated clock. */
+async function bounded<T>(
+  promise: Promise<T>,
   what: string | (() => string),
-): Promise<void> {
-  const deadline = performance.now() + STALL_MS;
-  while (!(await predicate())) {
-    if (performance.now() > deadline)
-      throw new Error(
-        `Timed out waiting for ${typeof what === "string" ? what : what()}.`,
-      );
-    await nextMacrotask();
+): Promise<T> {
+  const controller = new AbortController();
+  try {
+    return await Promise.race([
+      promise,
+      realDelay(STALL_MS, undefined, { signal: controller.signal }).then(() => {
+        throw new Error(
+          "Timed out waiting for " + (typeof what === "string" ? what : what()),
+        );
+      }),
+    ]);
+  } finally {
+    controller.abort();
   }
 }
 
-/** Settle a promise within the stall bound, so a hang reports instead of timing out the test. */
-async function bounded<T>(promise: Promise<T>, what: string): Promise<T> {
-  let settled = false;
-  void promise.then(
-    () => (settled = true),
-    () => (settled = true),
-  );
-  await waitUntil(() => settled, what);
-  return promise;
+/** Retain only current listeners. Counters and scheduler state stay with their owners. */
+class Progress {
+  readonly #listeners = new Set<() => void>();
+  changed() {
+    for (const check of this.#listeners) check();
+  }
+
+  async until(ready: () => boolean, label: string | (() => string)) {
+    if (ready()) return;
+    const pending = deferred();
+    const check = () => {
+      try {
+        if (ready()) pending.resolve();
+      } catch (error) {
+        pending.reject(error);
+      }
+    };
+    this.#listeners.add(check);
+    try {
+      await bounded(pending.promise, label);
+    } finally {
+      this.#listeners.delete(check);
+    }
+  }
 }
 
 /** Scheduler handle given to each scenario script. */
@@ -334,27 +358,38 @@ class StreamProbe {
   }
 }
 
-function expectCalls(
-  bench: Bench,
-  sid: number,
-  expected: { trigger: Record<string, number>; action: number },
-): Promise<void> {
-  const observed = () => ({
-    trigger: Object.fromEntries(bench.triggerCalls.get(sid) ?? []),
-    action: bench.actionCalls.get(sid) ?? 0,
-  });
-  return waitUntil(
-    () => {
-      const { trigger, action } = observed();
-      return (
-        action === expected.action &&
-        Object.entries(expected.trigger).every(
-          ([question, count]) => (trigger[question] ?? 0) === count,
-        )
+type ExpectedCalls = { trigger: Record<string, number>; action: number };
+
+function callsMatch(bench: Bench, sid: number, expected: ExpectedCalls) {
+  const actual = bench.triggerCalls.get(sid);
+  const action = bench.actionCalls.get(sid) ?? 0;
+  if (action > expected.action)
+    throw new Error(
+      "Unexpected action count for submission " + sid + ": " + action,
+    );
+  let matches = action === expected.action;
+  for (const [question, target] of Object.entries(expected.trigger)) {
+    const count = actual?.get(question) ?? 0;
+    if (count > target)
+      throw new Error(
+        "Unexpected " +
+          question +
+          " count for submission " +
+          sid +
+          ": " +
+          count,
       );
-    },
+    if (count !== target) matches = false;
+  }
+  return matches;
+}
+
+function expectCalls(bench: Bench, sid: number, expected: ExpectedCalls) {
+  bench.expected.set(sid, expected);
+  return bench.progress.until(
+    () => callsMatch(bench, sid, expected),
     () =>
-      `submission ${sid} invocations ${JSON.stringify(expected)}; observed ${JSON.stringify(observed())}`,
+      `submission ${sid} invocations ${JSON.stringify(expected)}; observed ${JSON.stringify({ trigger: Object.fromEntries(bench.triggerCalls.get(sid) ?? []), action: bench.actionCalls.get(sid) ?? 0 })}`,
   );
 }
 
@@ -787,12 +822,14 @@ const actionFailureScenario: ScenarioFactory = (sid, env) => {
       );
       const activated = await probe.until("activated");
       await probe.drain();
-      await waitUntil(
-        async () =>
-          (await env.workerHub.getExecutionControlView(activated.arcRunId))
-            .status === "internal-error",
-        `internal-error park for submission ${sid}`,
+      await env.bench.progress.until(
+        () => env.bench.failedRuns.has(activated.arcRunId),
+        `failed lap for submission ${sid}`,
       );
+      const control = await env.workerHub.getExecutionControlView(
+        activated.arcRunId,
+      );
+      expect(control.status).toBe("internal-error");
       await turns.turn("resume");
       const resumed = await env.workerHub.resume(activated.arcRunId);
       expect(resumed).toMatchObject({ outcome: "resumed" });
@@ -854,7 +891,10 @@ const SCENARIOS: readonly ScenarioFactory[] = [
 ];
 
 async function waitForAsk(bench: Bench, sid: number): Promise<OutboundMessage> {
-  await waitUntil(() => bench.asks.has(sid), `ask for submission ${sid}`);
+  await bench.progress.until(
+    () => bench.asks.has(sid),
+    `ask for submission ${sid}`,
+  );
   return bench.asks.get(sid)!;
 }
 
@@ -865,6 +905,7 @@ async function waitForAsk(bench: Bench, sid: number): Promise<OutboundMessage> {
  */
 async function settle(scenarios: Scenario[], bench: Bench): Promise<void> {
   const states = new Map<Scenario, ScriptState>();
+  const scheduler = new Progress();
   const failures: unknown[] = [];
   const label = (scenario: Scenario) => `${scenario.name}#${scenario.sid}`;
   const running = scenarios.map(async (scenario) => {
@@ -874,11 +915,13 @@ async function settle(scenarios: Scenario[], bench: Bench): Promise<void> {
         new Promise<void>((resume) => {
           bench.trace.add(label(scenario), `wait ${step}`);
           states.set(scenario, { kind: "turn", resume });
+          scheduler.changed();
         }),
       expiry: (step, race) =>
         new Promise<void>((resume) => {
           bench.trace.add(label(scenario), `wait ${step}`);
           states.set(scenario, { kind: "expiry", resume, race });
+          scheduler.changed();
         }),
     };
     try {
@@ -889,13 +932,14 @@ async function settle(scenarios: Scenario[], bench: Bench): Promise<void> {
       );
     } finally {
       states.set(scenario, { kind: "done" });
+      scheduler.changed();
     }
   });
 
   const inState = <K extends ScriptState["kind"]>(kind: K) =>
     scenarios.filter((scenario) => states.get(scenario)?.kind === kind);
   for (;;) {
-    await waitUntil(
+    await scheduler.until(
       () => failures.length > 0 || inState("running").length === 0,
       () =>
         `every scenario to reach a turn, an expiry, or completion; running: ${inState("running").map(label).join(", ")}`,
@@ -1005,6 +1049,9 @@ export async function runRetentionDriver(
     rng: createRng(options.seed),
     trace: new Trace(),
     hooks: new Map(),
+    progress: new Progress(),
+    expected: new Map(),
+    failedRuns: new Set(),
     triggerCalls: new Map(),
     actionCalls: new Map(),
     runSubmissions: new Map(),
@@ -1033,6 +1080,7 @@ export async function runRetentionDriver(
         const calls = bench.triggerCalls.get(sid) ?? new Map<string, number>();
         bench.triggerCalls.set(sid, calls);
         increment(calls, question);
+        bench.progress.changed();
         const report = await bench.hooks
           .get(sid)
           ?.onTrigger?.(question, effects);
@@ -1050,6 +1098,7 @@ export async function runRetentionDriver(
       if (sid !== undefined) {
         bench.runSubmissions.set(task.arcRunId, sid);
         increment(bench.actionCalls, sid);
+        bench.progress.changed();
       }
       await behavior?.(effects);
       return { outcome: "completed" };
@@ -1058,6 +1107,19 @@ export async function runRetentionDriver(
   const { workerHub, historyStore } = makeWorkerHub({
     arcHost: host,
     routineDiagnosticsDir: join(dir, "diagnostics"),
+    logger: {
+      ...logger,
+      info(event, fields) {
+        if (
+          event === "worker_hub.lap.failed" &&
+          typeof fields?.arcRunId === "string"
+        ) {
+          bench.failedRuns.add(fields.arcRunId);
+          bench.progress.changed();
+        }
+        logger.info(event, fields);
+      },
+    },
     submissionQueue: { maxBytes: SUBMISSION_QUEUE_BYTES },
     workers: {
       [DEFAULT_WORKER_ROLE]: worker(),
@@ -1083,8 +1145,10 @@ export async function runRetentionDriver(
     { role: "*", audience: "*", cause: "*" },
     (message) => {
       const sid = bench.runSubmissions.get(message.arcRunId);
-      if (sid !== undefined && message.metadata?.askId)
+      if (sid !== undefined && message.metadata?.askId) {
         bench.asks.set(sid, message);
+        bench.progress.changed();
+      }
     },
   );
   // Fault and hold hooks wrap the driver-owned store instances. Plain
@@ -1145,11 +1209,22 @@ export async function runRetentionDriver(
             );
           }
         }
-        await waitUntil(
-          () => Object.keys(nonZero(transient())).length === 0,
-          () =>
-            `transient owners to reach zero; remaining ${JSON.stringify(nonZero(transient()))}`,
-        );
+        // Private ownership counts have no publication hook. Bound their checks on real time.
+        const deadline = performance.now() + STALL_MS;
+        for (
+          let ms = 1;
+          Object.keys(nonZero(transient())).length;
+          ms = Math.min(16, ms * 2)
+        ) {
+          if (performance.now() >= deadline)
+            throw new Error(
+              "Remaining transient owners " +
+                JSON.stringify(nonZero(transient())),
+            );
+          await realDelay(ms);
+        }
+        for (const [id, expected] of bench.expected)
+          expect(callsMatch(bench, id, expected)).toBe(true);
       } catch (error) {
         throw new Error(
           `${String(error)}\nSeed ${options.seed}, batch ${batch}.\nScenarios: ${scenarios
@@ -1160,6 +1235,8 @@ export async function runRetentionDriver(
 
       // Drop every reference the driver holds to this batch's work.
       bench.hooks.clear();
+      bench.failedRuns.clear();
+      bench.expected.clear();
       bench.triggerCalls.clear();
       bench.actionCalls.clear();
       bench.runSubmissions.clear();

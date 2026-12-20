@@ -1,15 +1,8 @@
+import { parse } from "@elem-app/arc/parser";
+import { toArcRef } from "@elem-app/arc/runtime";
 import { mkdtemp, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  beforeNextHistoryRead,
-  createTestArcHost,
-  userMessage,
-  workEventsFor,
-} from "./work-event-fixtures.js";
-
-import { parse } from "@elem-app/arc/parser";
-import { toArcRef } from "@elem-app/arc/runtime";
 import { assert, describe, expect, it, vi } from "vitest";
 
 import {
@@ -42,6 +35,12 @@ import {
   deferred,
   makeArcHostWithSource,
 } from "./helpers.js";
+import {
+  beforeNextHistoryRead,
+  createTestArcHost,
+  userMessage,
+  workEventsFor,
+} from "./work-event-fixtures.js";
 
 describe("Activation handshakes", () => {
   it.each(["workspace", "active", "deflected"] as const)(

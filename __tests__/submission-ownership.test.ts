@@ -1,11 +1,12 @@
 import { parse } from "@elem-app/arc/parser";
 import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+
 import {
   DEFAULT_WORKER_ROLE,
   InMemoryArcHostStore,
-  type OutboundMessage,
   probeRetention,
+  type OutboundMessage,
 } from "../src/testing.js";
 import {
   ALICE_OWNER,
@@ -15,9 +16,9 @@ import {
   makeArcHost,
   makeArcHostWithSource,
   makeWorkerHub,
-  waitFor,
   WATCH_SOURCE,
 } from "./helpers.js";
+import { trackCalls, untilOwnership } from "./signals.js";
 import { createTestArcHost } from "./work-event-fixtures.js";
 
 const inbound = { content: "start", metadata: { principal: ALICE_OWNER } };
@@ -121,8 +122,10 @@ describe("Owned inbound submissions", () => {
         expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
         if (ending === "abort") controller.abort();
         if (ending === "shutdown") await workerHub.stop();
-        await waitFor(
-          () => probeRetention(workerHub).transient.submissions === 0,
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.submissions,
+          0,
+          "workerHub.submissions",
         );
         expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
         if (ending === "failure")
@@ -152,8 +155,10 @@ describe("Owned inbound submissions", () => {
       const streams = [0, 1].map(() =>
         workerHub.submitInbound(inbound, { signal: controller.signal }),
       );
-      await waitFor(
-        () => probeRetention(workerHub).transient.handshakeCorrelations === 2,
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.handshakeCorrelations,
+        2,
+        "workerHub.handshakeCorrelations",
       );
       expect(getEventListeners(controller.signal, "abort")).toHaveLength(2);
       controller.abort();
@@ -198,12 +203,16 @@ describe("Owned inbound submissions", () => {
         },
         { signal: submissionAbort.signal },
       );
-      await waitFor(
-        () => probeRetention(workerHub).transient.handshakeCorrelations === 2,
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.handshakeCorrelations,
+        2,
+        "workerHub.handshakeCorrelations",
       );
       submissionAbort.abort();
-      await waitFor(
-        () => probeRetention(workerHub).transient.submissions === 0,
+      await untilOwnership(
+        () => probeRetention(workerHub).transient.submissions,
+        0,
+        "workerHub.submissions",
       );
       await expect(collectAsync(submission)).rejects.toThrow(
         "retention budget",
@@ -225,6 +234,7 @@ describe("Owned inbound submissions", () => {
       "probe-cancel",
       `"arc"; function Main() { this.trigger = () => judge("start"); $instruct("Work"); }`,
     );
+    const order: string[] = [];
     const entered = deferred();
     const release = deferred();
     const { workerHub } = makeWorkerHub({
@@ -233,6 +243,7 @@ describe("Owned inbound submissions", () => {
         [DEFAULT_WORKER_ROLE]: async (task) => {
           entered.resolve();
           await release.promise;
+          order.push("worker");
           return task.kind === "semantic"
             ? {
                 outcome: "completed",
@@ -252,16 +263,15 @@ describe("Owned inbound submissions", () => {
         signal: submissionAbort.signal,
       });
       await entered.promise;
-      let done = false;
+
       const events = collectAsync(submission).then((events) => {
-        done = true;
+        order.push("settled");
         return events;
       });
       submissionAbort.abort();
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(done).toBe(false);
       release.resolve();
       expect(await events).toEqual([]);
+      expect(order).toEqual(["worker", "settled"]);
       expect(await arcHost.listRunViews()).toEqual([]);
       expect(probeRetention(workerHub).transient).toMatchObject({
         laps: 0,
@@ -282,6 +292,7 @@ describe("Owned inbound submissions", () => {
       "claimed-activation",
       WATCH_SOURCE,
     );
+    const order: string[] = [];
     const entered = deferred();
     const release = deferred();
     const working = deferred();
@@ -299,7 +310,8 @@ describe("Owned inbound submissions", () => {
       async (...args) => {
         entered.resolve();
         await release.promise;
-        return append(...args);
+        await append(...args);
+        order.push("append");
       },
     );
     try {
@@ -308,18 +320,17 @@ describe("Owned inbound submissions", () => {
         signal: submissionAbort.signal,
       });
       await entered.promise;
-      let done = false;
+
       const events = collectAsync(submission).then((events) => {
-        done = true;
+        order.push("settled");
         return events;
       });
       void submissionAbort.abort();
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(done).toBe(false);
       release.resolve();
       expect(await events).toEqual([
         expect.objectContaining({ kind: "activated" }),
       ]);
+      expect(order).toEqual(["append", "settled"]);
       expect(
         (await arcHost.listRunViews()).some(
           (view) => view.stage === "actioning",
@@ -345,10 +356,12 @@ describe("Owned inbound submissions", () => {
     const entered = deferred();
     const release = deferred();
     const finishWork = deferred();
-    const run = vi.fn(async () => {
-      await finishWork.promise;
-      return { outcome: "completed" as const };
-    });
+    const run = trackCalls(
+      vi.fn(async () => {
+        await finishWork.promise;
+        return { outcome: "completed" as const };
+      }),
+    );
     const { workerHub, historyStore } = makeWorkerHub({
       arcHost,
       workers: { [DEFAULT_WORKER_ROLE]: run },
@@ -388,7 +401,7 @@ describe("Owned inbound submissions", () => {
       const activation = events[0]!;
       if (activation.kind !== "activated")
         throw new Error("Expected activation");
-      await waitFor(() => run.mock.calls.length === 1);
+      await run.reached(1);
       expect(await historyStore.listEntries(activation.arcRunId)).toEqual([
         expect.objectContaining({ content: inbound.content }),
       ]);
@@ -401,7 +414,11 @@ describe("Owned inbound submissions", () => {
       });
       expect(probeRetention(workerHub).transient.submissions).toBe(0);
       finishWork.resolve();
-      await waitFor(() => probeRetention(arcHost).transient.actioning === 0);
+      await untilOwnership(
+        () => probeRetention(arcHost).transient.actioning,
+        0,
+        "arcHost.actioning",
+      );
       expect(run).toHaveBeenCalledTimes(1);
     } finally {
       controller.abort();
@@ -500,6 +517,7 @@ describe("Owned inbound submissions", () => {
     "holds a claimed question through cancellation and history %s",
     async (outcome) => {
       const setup = await askFixture();
+      const order: string[] = [];
       const entered = deferred();
       const release = deferred();
       const append = setup.historyStore.appendEntry.bind(setup.historyStore);
@@ -507,8 +525,13 @@ describe("Owned inbound submissions", () => {
         async (...args) => {
           entered.resolve();
           await release.promise;
-          if (outcome === "failure") throw new Error("Answer history failed.");
-          await append(...args);
+          try {
+            if (outcome === "failure")
+              throw new Error("Answer history failed.");
+            await append(...args);
+          } finally {
+            order.push("history");
+          }
         },
       );
       try {
@@ -516,24 +539,23 @@ describe("Owned inbound submissions", () => {
         const submission = setup.workerHub.submitInbound(setup.answer, {
           signal: submissionAbort.signal,
         });
-        const events = collectAsync(submission).then(
-          (events) => ({ events }),
-          (error: unknown) => ({ error }),
-        );
+        const events = collectAsync(submission)
+          .then(
+            (events) => ({ events }),
+            (error: unknown) => ({ error }),
+          )
+          .finally(() => {
+            order.push("settled");
+          });
         await entered.promise;
-        let done = false;
-        void events.then(() => {
-          done = true;
-        });
         void submissionAbort.abort();
         void submissionAbort.abort();
-        await new Promise((resolve) => setImmediate(resolve));
-        expect(done).toBe(false);
         expect(probeRetention(setup.workerHub).transient.answerDeliveries).toBe(
           1,
         );
         release.resolve();
         const result = await events;
+        expect(order).toEqual(["history", "settled"]);
         expect(setup.accepted()).toBe(outcome === "success");
         expect(probeRetention(setup.workerHub).transient).toMatchObject({
           submissions: 0,
@@ -579,13 +601,27 @@ describe("Owned inbound submissions", () => {
     "tracks claimed question delivery through stop and history %s",
     async (outcome) => {
       const setup = await askFixture();
+      const order: string[] = [];
+      const released = deferred();
+      const releaseAction = setup.arcHost.releaseAction.bind(setup.arcHost);
+      vi.spyOn(setup.arcHost, "releaseAction").mockImplementation(
+        async (...args) => {
+          const result = await releaseAction(...args);
+          if (args[0] === setup.id) released.resolve();
+          return result;
+        },
+      );
       const entered = deferred();
       const release = deferred();
       vi.spyOn(setup.historyStore, "appendEntry").mockImplementationOnce(
         async () => {
           entered.resolve();
           await release.promise;
-          if (outcome === "failure") throw new Error("History stopped.");
+          try {
+            if (outcome === "failure") throw new Error("History stopped.");
+          } finally {
+            order.push("history");
+          }
         },
       );
       try {
@@ -594,14 +630,18 @@ describe("Owned inbound submissions", () => {
           (error: unknown) => error,
         );
         await entered.promise;
-        let stopped = false;
+
         const stop = setup.workerHub.stop().then(() => {
-          stopped = true;
+          order.push("settled");
         });
-        await new Promise((resolve) => setImmediate(resolve));
-        expect(stopped).toBe(false);
+        // Keep answer history held until shutdown has released the active host action.
+        await released.promise;
+        expect(probeRetention(setup.workerHub).transient.answerDeliveries).toBe(
+          1,
+        );
         release.resolve();
         await stop;
+        expect(order).toEqual(["history", "settled"]);
         expect(await events).toBeInstanceOf(Error);
         expect(setup.accepted()).toBe(false);
         expect(probeRetention(setup.workerHub).transient).toMatchObject({
@@ -639,8 +679,10 @@ describe("Owned inbound submissions", () => {
           metadata: { ...inbound.metadata, activationPolicy: "all" },
         });
         // Let the unread queue overflow before attaching its consumer.
-        await waitFor(
-          () => probeRetention(workerHub).transient.submissions === 0,
+        await untilOwnership(
+          () => probeRetention(workerHub).transient.submissions,
+          0,
+          "workerHub.submissions",
         );
         await expect(collectAsync(submission)).rejects.toThrow(
           "retention budget",

@@ -1,6 +1,5 @@
-import { tmpdir } from "node:os";
-
 import { Agent, Runner, type Model } from "@openai/agents";
+import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 
 import {

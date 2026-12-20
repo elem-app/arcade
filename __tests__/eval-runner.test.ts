@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import "../eval/cases/index.js";
@@ -183,6 +182,9 @@ console.log(JSON.stringify(summary));
     const cases = listEvalCases();
     expect(new Set(cases.map((item) => item.id)).size).toBe(cases.length);
     for (const id of [
+      "batch-concurrent-workers",
+      "batch-consolidated-instructions",
+      "batch-independent-loop",
       "command-action-result",
       "command-between-routines",
       "command-waits-for-routine",

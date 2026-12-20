@@ -1,6 +1,7 @@
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toArcRef } from "@elem-app/arc/runtime";
 import { expect, it } from "vitest";
+
 import { bindDialogSnapshot } from "../src/service/dialog-projection.js";
 import { RecordingRuntime } from "../src/service/replay-recorder.js";
 import {

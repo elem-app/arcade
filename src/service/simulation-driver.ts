@@ -45,6 +45,7 @@ import type {
   SimulationWitnessAnswer,
 } from "../types/simulation.js";
 import { createDocumentRuntime } from "./document-runtime.js";
+import { eligibleWork } from "./eligible-work.js";
 import { recordActionOutput, recordTriggerOutput } from "./replay-recording.js";
 import {
   behaviorSignature,
@@ -149,12 +150,21 @@ function resolvedObservation(
   return observation.status === "resolved" ? observation.value : undefined;
 }
 
+function applications(brief: ActionBrief) {
+  return Object.fromEntries(
+    brief.instructions
+      .filter((i) => i.phase === "apply")
+      .map((i) => [i.id, { status: "applied" as const }]),
+  );
+}
+
 function inputs(
   brief: TriggerBrief | ActionBrief,
   snapshot: ResolvedDocumentSnapshot,
 ): SimulationInput[] {
-  if (brief.hostCalls.length) {
-    const call = brief.hostCalls[0]!;
+  const eligible = eligibleWork(brief);
+  if (eligible.hostCalls.length) {
+    const call = eligible.hostCalls[0]!;
     return [
       {
         kind: "host-call",
@@ -169,12 +179,12 @@ function inputs(
       },
     ];
   }
-  const result: SimulationInput[] = brief.judgments.map((item) => ({
+  const result: SimulationInput[] = eligible.judgments.map((item) => ({
     kind: "judgment",
     brief: item,
     site: { sourceRef: item.sourceRef, briefId: item.id },
   }));
-  for (const item of brief.observations) {
+  for (const item of eligible.observations) {
     for (const field of item.kind === "observation" ? [item] : item.fields)
       result.push({
         kind: "observation",
@@ -252,6 +262,11 @@ function handback(cursor: Cursor, records: AnswerRecord[]): Handback {
       }
     }
   }
+  if ("instructions" in cursor.brief) {
+    const applied = applications(cursor.brief);
+    if (Object.keys(applied).length)
+      (report as ActionReport).instructions = applied;
+  }
   return { report, origin: "worker" };
 }
 
@@ -267,17 +282,16 @@ function automatic(
     return { report: { move: "proceed" }, origin: "host-transition" };
   if (brief.deflection && brief.allowedMoves.includes("deflect"))
     return { report: { move: "deflect" }, origin: "host-deflection" };
-  const apply = brief.instructions.filter((item) => item.phase === "apply");
-  if (apply.length)
-    return {
-      report: {
-        move: "proceed",
-        instructions: Object.fromEntries(
-          apply.map((i) => [i.id, { status: "applied" }]),
-        ),
-      },
-      origin: "worker",
-    };
+  const eligible = eligibleWork(brief);
+  if (
+    eligible.judgments.length ||
+    eligible.observations.length ||
+    eligible.hostCalls.length
+  )
+    return;
+  const instructions = applications(brief);
+  if (Object.keys(instructions).length)
+    return { report: { move: "proceed", instructions }, origin: "worker" };
   if (
     !brief.hostCalls.length &&
     !brief.judgments.length &&
@@ -498,6 +512,7 @@ export class SimulationDriver {
   #workRoute(
     prior: readonly number[],
     brief: Brief,
+    hostCalls: ActionBrief["hostCalls"],
     stage: ReplayPosition["stage"],
   ) {
     if (this.options.exploration === "exhaustive" || !("hostCalls" in brief))
@@ -507,7 +522,7 @@ export class SimulationDriver {
         ? brief.instructions.filter((item) => item.phase === "apply")
         : [];
     let route = prior;
-    for (const { id: _id, ...request } of [...applied, ...brief.hostCalls]) {
+    for (const { id: _id, ...request } of [...applied, ...hostCalls]) {
       const key = encodeLine({ stage, request });
       let id = this.#workIds.get(key);
       if (id === undefined) {
@@ -539,15 +554,24 @@ export class SimulationDriver {
             parent.position,
           )
         : priorAnswers;
-    const work = this.#workRoute(parent?.work ?? [], brief, position.stage);
+    const hostCalls =
+      "hostCalls" in brief && brief.hostCalls.length
+        ? eligibleWork(brief).hostCalls
+        : [];
+    const work = this.#workRoute(
+      parent?.work ?? [],
+      brief,
+      hostCalls,
+      position.stage,
+    );
     const checkpoint = (position.index - 1) % 32 === 0 ? state : undefined;
     let hostCallIds: Record<string, string> | undefined;
     if ("canProgress" in brief && position.stage === "action") {
       steps.push({ ...recordActionOutput(position, brief), dialog });
-      if (brief.canProgress && brief.hostCalls.length) {
+      if (hostCalls.length) {
         const calls = [...host.calls].reverse();
         hostCallIds = Object.fromEntries(
-          brief.hostCalls.map((item) => [
+          hostCalls.map((item) => [
             item.id,
             calls.find((r) => r.runtimeCallId === item.id)!.call.hostCallId,
           ]),
