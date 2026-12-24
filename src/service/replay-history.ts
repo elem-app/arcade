@@ -1,4 +1,4 @@
-import { structurallyEqual } from "../storage/base.js";
+import { isEqualRecord } from "../storage/base.js";
 import {
   assertHostModuleState,
   assertModuleEffect,
@@ -113,7 +113,7 @@ export function validateReplayPrefix(
     }
     for (const record of state.calls)
       if (
-        !structurallyEqual(
+        !isEqualRecord(
           record.effects,
           admitted.get(record.call.hostCallId) ?? [],
         )

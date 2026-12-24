@@ -7,18 +7,20 @@ import { fromJSONSchema } from "zod/v4";
 
 import type { RoutineDescriptor } from "../src/index.js";
 import {
-  ClaudeSdkTstWorker,
-  DEFAULT_CLAUDE_SDK_TST_MODEL,
   createFileRoutineDiagnostics,
   noopRoutineEffects,
   probeRetention,
   routinePathSegment,
-  type ClaudeSdkTstQueryFn,
-  type ClaudeSdkTstStartupFn,
   type InstructionTask,
   type SemanticTask,
   type Task,
 } from "../src/testing.js";
+import {
+  ClaudeSdkTstWorker,
+  DEFAULT_CLAUDE_SDK_TST_MODEL,
+  type ClaudeSdkTstQueryFn,
+  type ClaudeSdkTstStartupFn,
+} from "../src/testing/backends.js";
 import {
   cwdContext as context,
   noopDiagnostics,

@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  type ClaudeSdkQueryFn,
-  type ClaudeSdkTstQueryFn,
-  type RoutineReport,
-} from "../src/testing.js";
+import type { RoutineReport } from "../src/testing.js";
+import type {
+  ClaudeSdkQueryFn,
+  ClaudeSdkTstQueryFn,
+} from "../src/testing/backends.js";
 import {
   callSdkReport,
   sdkTextMessages as sdkMessages,

@@ -1,5 +1,3 @@
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -7,10 +5,11 @@ import {
   renderAgentSemanticText,
   SemanticTextRenderer,
 } from "../src/service/semantic-text-renderer.js";
+import { makeTestDirectory } from "./test-directory.js";
 
 describe("SemanticTextRenderer", () => {
   it("renders artifact mentions as per-run local file paths", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-artifacts-"));
+    const root = await makeTestDirectory("arcade-artifacts-");
     const workspace = new SemanticTextRenderer();
     const arcRunId = "arc-run:1234";
     const workspacePath = join(root, arcRunId.replaceAll(":", "-"));
@@ -33,9 +32,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("renders artifact mentions under a per-arc workspace root", async () => {
-    const workspacePath = await mkdtemp(
-      join(tmpdir(), "arcade-arc-workspace-"),
-    );
+    const workspacePath = await makeTestDirectory("arcade-arc-workspace-");
     const workspace = new SemanticTextRenderer();
 
     const rendered = workspace.render(
@@ -48,8 +45,8 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("resolves bundle-prefix matches into the bundle directory", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-ws-"));
-    const bundleDir = await mkdtemp(join(tmpdir(), "arcade-bundle-"));
+    const workspacePath = await makeTestDirectory("arcade-ws-");
+    const bundleDir = await makeTestDirectory("arcade-bundle-");
     const workspace = new SemanticTextRenderer();
 
     const rendered = workspace.render(
@@ -71,7 +68,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("renders host variables as explicit semantic markers", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-artifacts-"));
+    const root = await makeTestDirectory("arcade-artifacts-");
     const workspace = new SemanticTextRenderer();
 
     const rendered = workspace.render(
@@ -96,7 +93,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("maps the rendered user entity to the originator audience", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-ws-"));
+    const workspacePath = await makeTestDirectory("arcade-ws-");
     const workspace = new SemanticTextRenderer();
 
     const rendered = workspace.render(
@@ -116,9 +113,9 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("prefers the longest matching bundle prefix", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-ws-"));
-    const outer = await mkdtemp(join(tmpdir(), "arcade-outer-"));
-    const inner = await mkdtemp(join(tmpdir(), "arcade-inner-"));
+    const workspacePath = await makeTestDirectory("arcade-ws-");
+    const outer = await makeTestDirectory("arcade-outer-");
+    const inner = await makeTestDirectory("arcade-inner-");
     const workspace = new SemanticTextRenderer();
 
     const rendered = workspace.render(
@@ -225,7 +222,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("rejects unsafe artifact paths", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-artifacts-"));
+    const root = await makeTestDirectory("arcade-artifacts-");
     const workspace = new SemanticTextRenderer();
     const context = {
       workspacePath: join(root, "run-alice-thread-1"),
@@ -243,7 +240,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("renders agent artifact mentions to host paths by target", async () => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-artifacts-"));
+    const artifactRoot = await makeTestDirectory("arcade-artifacts-");
     const arcRunId = "run:agent";
     const workspacePath = join(artifactRoot, arcRunId.replaceAll(":", "-"));
 
@@ -268,7 +265,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("renders agent artifact mentions to OpenAI sandbox paths", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-ws-"));
+    const workspacePath = await makeTestDirectory("arcade-ws-");
 
     const rendered = renderAgentSemanticText(
       [
@@ -290,7 +287,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("renders bundle-prefix artifact mentions to host paths", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-ws-"));
+    const workspacePath = await makeTestDirectory("arcade-ws-");
     const bundleBase = join(workspacePath, "templates");
 
     const rendered = renderAgentSemanticText(
@@ -316,7 +313,7 @@ describe("SemanticTextRenderer", () => {
   });
 
   it("renders bundle-prefix artifacts to the reserved sandbox bundle path", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-ws-"));
+    const workspacePath = await makeTestDirectory("arcade-ws-");
     const bundleBase = join(workspacePath, "templates");
 
     const rendered = renderAgentSemanticText(

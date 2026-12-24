@@ -28,8 +28,8 @@ import type { BackendName, WorkerSlotKind } from "../types/worker-slot.js";
 import {
   assertHistoryRange,
   historyPosition,
+  isEqualRecord,
   replayStepKey,
-  structurallyEqual,
   type ArcHostStore,
   type ArcRunKey,
   type CreateWorkEventInput,
@@ -217,7 +217,7 @@ export class InMemoryReplayStore implements ReplayStore {
     const key = replayStepKey(step);
     const existing = steps.find((entry) => replayStepKey(entry) === key);
     if (existing) {
-      if (!structurallyEqual(existing, step)) {
+      if (!isEqualRecord(existing, step)) {
         throw new Error(
           `Replay step conflict at ${key} for run ${arcRunId}: differing re-record.`,
         );
@@ -295,7 +295,7 @@ export class InMemoryReplayStore implements ReplayStore {
     const key = positionKey(checkpoint.position);
     const existing = checkpoints.get(key);
     if (existing) {
-      if (!structurallyEqual(existing, checkpoint)) {
+      if (!isEqualRecord(existing, checkpoint)) {
         throw new Error(
           `Replay checkpoint conflict at ${key} for run ${arcRunId}: differing re-record.`,
         );

@@ -6,6 +6,7 @@ import {
 } from "./logging.js";
 import { ArcHostService } from "./service/arc-host.js";
 import { DiscoveryService } from "./service/discovery.js";
+import { IntCtrlModule } from "./service/int-ctrl.js";
 import { SimulatorService } from "./service/simulator.js";
 import { TimeModule, type ScheduleTimeout } from "./service/time.js";
 import { WorkEventService } from "./service/work-events.js";
@@ -100,13 +101,18 @@ export async function startArcade(
     captureSnapshot: (roots) => arcHost.captureDocumentSnapshot(roots),
   });
   const discovery = new DiscoveryService({ arcHost });
-  const workerHub = new WorkerHubService({
+  const workerHub: WorkerHubService = new WorkerHubService({
     arcHost,
     routineStore: options.workerHubStore,
     workEvents,
     routineDiagnosticsStore: options.routineDiagnosticsStore,
     logger,
+    additionalInboundAdmitters: [
+      (message, id, signal) => intCtrl.admitInbound(message, id, signal),
+    ],
   });
+  const intCtrl = new IntCtrlModule(arcHost, workerHub);
+  await arcHost.registerHostModule("int-ctrl", intCtrl.module);
   await arcHost.registerHostModule(
     "time",
     new TimeModule(

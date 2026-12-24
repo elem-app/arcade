@@ -31,6 +31,12 @@ export const timeDeclaration = hmd.define({
   ) => hmd.Str(),
 });
 
+/** Declaration of `host:int-ctrl` for run-scoped interruption subscriptions. */
+export const intCtrlDeclaration = hmd.define({
+  subscribe: (event = hmd.SemanticText(), interruptionId = hmd.Str()) => {},
+  unsubscribe: (event = hmd.SemanticText()) => {},
+});
+
 /** Declaration of `host:audience`, whose member paths are host variables only. */
 export const audienceDeclaration: HostModuleSpec = {
   kind: "namespace",
@@ -43,5 +49,6 @@ export const builtInHostModuleDeclarations: ReadonlyMap<
   HostModuleSpec
 > = new Map([
   ["time", timeDeclaration],
+  ["int-ctrl", intCtrlDeclaration],
   ["audience", audienceDeclaration],
 ]);

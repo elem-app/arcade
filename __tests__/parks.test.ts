@@ -5,11 +5,13 @@ import {
   InMemoryArcHostStore,
   arcRunKey,
   probeRetention,
-  type ClaudeSdkQueryFn,
-  type ClaudeSdkTstQueryFn,
-  type OpenAiSdkRunFn,
   type RoleWorker,
 } from "../src/testing.js";
+import type {
+  ClaudeSdkQueryFn,
+  ClaudeSdkTstQueryFn,
+  OpenAiSdkRunFn,
+} from "../src/testing/backends.js";
 import { callOpenAiTool } from "./backend-helpers.js";
 import {
   ALICE_OWNER,

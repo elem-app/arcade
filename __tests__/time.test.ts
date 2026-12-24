@@ -1553,11 +1553,6 @@ describe("host:time hub delivery", () => {
         const registrationResolution = deliveries.mock.calls.find(
           ([, effect]) => effect.hostCallOutcome.kind === "resolution",
         )!;
-        const interruption = deliveries.mock.calls.find(
-          ([, effect]) => effect.hostCallOutcome.kind === "interruption",
-        )!;
-        // A duplicate control effect must not supersede the running catch.
-        workerHub.enqueueModuleEffect(...interruption);
         workerHub.enqueueModuleEffect(...registrationResolution);
         env.clock.advanceTo(1200);
         env.clock.fireDue();

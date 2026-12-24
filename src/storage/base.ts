@@ -131,9 +131,9 @@ export function assertHistoryRange(
  * isolate stored values from caller mutation.
  *
  * `appendStep` and `putCheckpoint` are idempotent by `(kind, position)`: a
- * duplicate that is structurally equal to the existing entry is ignored, while
- * a duplicate that differs is rejected (throws), surfacing a recording bug
- * rather than silently corrupting the stream.
+ * duplicate equal under the replay storage rules is ignored. A differing
+ * record at the same position throws. Equality ignores object key order,
+ * treats undefined fields as absent and compares signed zeros as equal.
  */
 export interface ReplayStore {
   /** Idempotently delete this store's records for the identified run. */
@@ -291,31 +291,37 @@ export function replayStepKey(step: ReplayStep): string {
 }
 
 /**
- * Structural deep equality used to enforce replay append idempotency.
+ * Compare plain, acyclic record data across in-memory and JSON storage.
+ * Each input is a JSON value or an absent field (`undefined`).
+ * Object fields may also be `undefined` at any depth.
  *
- * Order-insensitive over object keys so a re-recorded structurally-equal entry
- * compares equal even if produced through a different key ordering.
+ * JSON omits undefined object fields and writes -0 as 0. Treat these forms
+ * as equal so a stored document or replay checkpoint still matches its
+ * in-memory counterpart after a restart.
  */
-export function structurallyEqual(left: unknown, right: unknown): boolean {
+export function isEqualRecord(left: unknown, right: unknown): boolean {
   if (left === right) return true;
-  if (typeof left !== typeof right) return false;
-  if (left === null || right === null) return left === right;
-  if (typeof left !== "object") return false;
-  const leftIsArray = Array.isArray(left);
-  const rightIsArray = Array.isArray(right);
-  if (leftIsArray !== rightIsArray) return false;
-  if (leftIsArray && rightIsArray) {
-    if (left.length !== right.length) return false;
-    return left.every((item, index) => structurallyEqual(item, right[index]));
+  if (left === null || right === null) return false;
+  if (typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) {
+      if (!isEqualRecord(left[index], right[index])) return false;
+    }
+    return true;
   }
+  if (Array.isArray(right)) return false;
   const leftRecord = left as Record<string, unknown>;
   const rightRecord = right as Record<string, unknown>;
-  const leftKeys = Object.keys(leftRecord);
-  const rightKeys = Object.keys(rightRecord);
-  if (leftKeys.length !== rightKeys.length) return false;
+  const leftKeys = definedKeys(leftRecord);
+  if (leftKeys.length !== definedKeys(rightRecord).length) return false;
   return leftKeys.every(
     (key) =>
-      Object.prototype.hasOwnProperty.call(rightRecord, key) &&
-      structurallyEqual(leftRecord[key], rightRecord[key]),
+      Object.prototype.propertyIsEnumerable.call(rightRecord, key) &&
+      isEqualRecord(leftRecord[key], rightRecord[key]),
   );
+}
+
+function definedKeys(record: Record<string, unknown>): string[] {
+  return Object.keys(record).filter((key) => record[key] !== undefined);
 }

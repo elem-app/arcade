@@ -2,13 +2,16 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    globalSetup: ["./__tests__/global-setup.ts"],
+    setupFiles: ["./__tests__/worker-setup.ts"],
+    maxWorkers: 4,
     projects: [
       {
         extends: true,
         test: {
           name: "unit",
-          include: ["**/*.{test,spec}.?(c|m)[jt]s?(x)"],
-          exclude: ["**/node_modules/**", "benchmarks/**", "__tests__/leak/**"],
+          include: ["__tests__/**/*.test.ts"],
+          exclude: ["__tests__/leak/**"],
         },
       },
       {

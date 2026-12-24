@@ -20,9 +20,9 @@ import type {
   OpenAiSdkTstBackendOptions,
   PiAgentBackendOptions,
 } from "arcade/backends";
-import * as stock from "arcade/backends";
-import * as testing from "arcade/testing";
+import type { TriggerReplayPosition } from "arcade/testing";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 // @ts-expect-error App belongs to the executable.
 type PrivateApp = api.App;
 // @ts-expect-error ArcadeMachine is outside the application contract.
@@ -70,6 +70,19 @@ assert.deepEqual(
     "validateRoutineReport",
   ].sort(),
 );
+// Load the general testing entry point before either backend entry point.
+const guard = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    assert.doesNotMatch(specifier, /^@(anthropic-ai|openai|earendil-works)\//);
+    return nextResolve(specifier, context);
+  },
+});
+const testing = await import("arcade/testing");
+guard.deregister();
+assert.equal(typeof testing.InMemoryHistoryStore, "function");
+
+const stock = await import("arcade/backends");
+const testBackends = await import("arcade/testing/backends");
 assert.deepEqual(
   Object.keys(stock).sort(),
   [
@@ -83,10 +96,10 @@ assert.deepEqual(
 );
 assert.equal(stock.createSecretResolver(undefined), undefined);
 for (const fn of [
-  testing.createClaudeSdkBackendForTesting,
-  testing.createClaudeSdkTstBackendForTesting,
-  testing.createOpenAiSdkBackendForTesting,
-  testing.createOpenAiSdkTstBackendForTesting,
+  testBackends.createClaudeSdkBackendForTesting,
+  testBackends.createClaudeSdkTstBackendForTesting,
+  testBackends.createOpenAiSdkBackendForTesting,
+  testBackends.createOpenAiSdkTstBackendForTesting,
 ])
   assert.equal(typeof fn, "function");
 const configInput = {
@@ -105,6 +118,12 @@ type Equal<A, B> =
 type Check<T extends true> = T;
 type Host = Arcade["arcHost"];
 type Contract = [
+  Check<
+    Equal<
+      Extract<keyof StartArcadeOptions, "additionalInboundAdmitters">,
+      never
+    >
+  >,
   Check<Equal<StartArcadeOptions["arcHostStore"], api.ArcHostStore>>,
   Check<Equal<StartArcadeOptions["workerHubStore"], api.WorkerHubStore>>,
   Check<Equal<StartArcadeOptions["historyStore"], api.HistoryStore>>,
@@ -204,7 +223,7 @@ function readReplayCheckpoint(store: api.ReplayStore, run: api.ArcRunId) {
     index: 0,
     reactivationCount: 0,
   };
-  const triggerPosition: testing.TriggerReplayPosition = {
+  const triggerPosition: TriggerReplayPosition = {
     ...actionPosition,
     stage: "trigger",
   };
@@ -231,16 +250,16 @@ function checkProviderOptions() {
   stock.createOpenAiSdkBackend({ run: undefined });
   // @ts-expect-error Runner injection belongs to the testing factory.
   stock.createOpenAiSdkTstBackend({ run: undefined });
-  testing.createClaudeSdkBackendForTesting({
+  testBackends.createClaudeSdkBackendForTesting({
     query: undefined,
     startup: undefined,
   });
-  testing.createClaudeSdkTstBackendForTesting({
+  testBackends.createClaudeSdkTstBackendForTesting({
     query: undefined,
     startup: undefined,
   });
-  testing.createOpenAiSdkBackendForTesting({ run: undefined });
-  testing.createOpenAiSdkTstBackendForTesting({ run: undefined });
+  testBackends.createOpenAiSdkBackendForTesting({ run: undefined });
+  testBackends.createOpenAiSdkTstBackendForTesting({ run: undefined });
   return {
     schema: 1,
     provider: "provider",

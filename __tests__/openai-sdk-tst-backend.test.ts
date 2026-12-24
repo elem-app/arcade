@@ -6,16 +6,18 @@ import type { ZodType } from "zod/v4";
 
 import type { RoutineDescriptor } from "../src/index.js";
 import {
-  DEFAULT_OPENAI_SDK_TST_MODEL,
-  OpenAiSdkTstWorker,
   createFileRoutineDiagnostics,
   noopRoutineEffects,
   routinePathSegment,
   type InstructionTask,
-  type OpenAiSdkTstRunFn,
   type SemanticTask,
   type Task,
 } from "../src/testing.js";
+import {
+  DEFAULT_OPENAI_SDK_TST_MODEL,
+  OpenAiSdkTstWorker,
+  type OpenAiSdkTstRunFn,
+} from "../src/testing/backends.js";
 import {
   cwdContext as context,
   noopDiagnostics,

@@ -1,7 +1,6 @@
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
@@ -24,6 +23,7 @@ import {
 import type { Connector } from "../src/types/connector.js";
 import { deferred, hostModule, WATCH_SOURCE } from "./helpers.js";
 import { trackCalls, untilOwnership } from "./signals.js";
+import { makeTestDirectory } from "./test-directory.js";
 import {
   createTestArcHost,
   uponPublication,
@@ -642,7 +642,7 @@ describe("Arcade and internal App lifecycle", () => {
 });
 
 async function arcadeRoot(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "arcade-start-test-"));
+  const root = await makeTestDirectory("arcade-start-test-");
   await mkdir(join(root, "arcs"), { recursive: true });
   return root;
 }

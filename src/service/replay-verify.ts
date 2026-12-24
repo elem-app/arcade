@@ -23,7 +23,7 @@ import {
   validateTriggerReport,
 } from "@elem-app/arc/runtime";
 
-import { structurallyEqual } from "../storage/base.js";
+import { isEqualRecord } from "../storage/base.js";
 import type { HistoryMessage } from "../types/history.js";
 import {
   assertHostModuleState,
@@ -542,7 +542,7 @@ function transferHostModuleSetup(
       (item) => item.call.hostCallId === record.call.hostCallId,
     );
     if (existing) {
-      if (!structurallyEqual(existing.effects, record.effects))
+      if (!isEqualRecord(existing.effects, record.effects))
         throw new Error(
           "Replay checkpoint contains outcomes outside the reused inputs.",
         );
@@ -557,7 +557,7 @@ function transferHostModuleSetup(
     if (
       !call ||
       !candidate ||
-      !structurallyEqual(hostCallFields(call), hostCallFields(record.call))
+      !isEqualRecord(hostCallFields(call), hostCallFields(record.call))
     )
       throw new Error("Replay checkpoint contains an uncaptured host call.");
     if (record.effects.length)
@@ -577,7 +577,7 @@ function assertSeedHostModules(
     retained.calls.some(
       (record, index) =>
         record.call.hostCallId !== source.calls[index]!.call.hostCallId ||
-        !structurallyEqual(record.effects, source.calls[index]!.effects),
+        !isEqualRecord(record.effects, source.calls[index]!.effects),
     )
   )
     throw new Error(
@@ -628,7 +628,7 @@ function matchActionOutput(
     if (recorded.outcome !== generated.outcome) {
       throw new ReplayMismatch("terminal outcome differs from recorded.");
     }
-    if (!structurallyEqual(recorded.returns, generated.returns)) {
+    if (!isEqualRecord(recorded.returns, generated.returns)) {
       throw new ReplayMismatch("terminal returns differ from recorded.");
     }
     return { extra: false };
@@ -665,7 +665,7 @@ function matchActionOutput(
   compareIssues(recorded.issues, generated.issues, iso);
   compareTransitions(recorded.transition, generated.transition, iso);
   compareDeflections(recorded.deflection, generated.deflection, iso);
-  if (!structurallyEqual(recorded.allowedMoves, generated.allowedMoves)) {
+  if (!isEqualRecord(recorded.allowedMoves, generated.allowedMoves)) {
     throw new ReplayMismatch("allowedMoves differ from recorded.");
   }
   if (mapNodeRef(recorded.active, iso) !== generated.active) {
@@ -696,14 +696,14 @@ function compareTransitions(
   const mapRefs = (refs: readonly NodeRef[]): NodeRef[] =>
     refs.map((ref) => mapNodeRef(ref, iso));
   if (
-    !structurallyEqual(mapRefs(recorded.exited), generated.exited) ||
-    !structurallyEqual(mapRefs(recorded.entered), generated.entered)
+    !isEqualRecord(mapRefs(recorded.exited), generated.exited) ||
+    !isEqualRecord(mapRefs(recorded.entered), generated.entered)
   ) {
     throw new ReplayMismatch(
       "transition entered/exited refs differ from recorded modulo iso.",
     );
   }
-  if (!structurallyEqual(recorded.hostParams, generated.hostParams)) {
+  if (!isEqualRecord(recorded.hostParams, generated.hostParams)) {
     throw new ReplayMismatch("transition host params differ from recorded.");
   }
 }
@@ -750,7 +750,7 @@ function pairFrontier<T extends Frontier>(
         "Recorded brief item has no generated counterpart.",
       );
     }
-    if (!structurallyEqual(fields(recordedItem), fields(generatedItem))) {
+    if (!isEqualRecord(fields(recordedItem), fields(generatedItem))) {
       throw new ReplayMismatch("Brief item payload differs from recorded.");
     }
     iso.nodes.set(recordedItem.sourceRef, generatedItem.sourceRef);
@@ -842,7 +842,7 @@ function comparePostchecks(
         mapBriefId(id, iso),
       ),
     };
-    if (!structurallyEqual(mapped, generatedPostcheck)) {
+    if (!isEqualRecord(mapped, generatedPostcheck)) {
       throw new ReplayMismatch("Instruction postcheck differs modulo iso.");
     }
   }
@@ -854,7 +854,7 @@ function compareIssues(
   iso: ReplayIso,
 ): void {
   const mapped = recorded.map((issue) => rewriteIssue(issue, iso));
-  if (!structurallyEqual(mapped, generated)) {
+  if (!isEqualRecord(mapped, generated)) {
     throw new ReplayMismatch("Runtime issues differ from recorded modulo iso.");
   }
 }
@@ -968,22 +968,7 @@ export function traversalsEqualModuloIso(
 ): boolean {
   const rewritten = rewriteRefsDeep(recorded, iso);
   assertShapePreserved(recorded, rewritten, "traversals");
-  return structurallyEqual(
-    withoutUndefinedFields(rewritten),
-    withoutUndefinedFields(generated),
-  );
-}
-
-/** JSON storage omits undefined object fields; their absence is not divergence. */
-function withoutUndefinedFields(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withoutUndefinedFields);
-  if (value !== null && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, item]) => item !== undefined)
-        .map(([key, item]) => [key, withoutUndefinedFields(item)]),
-    );
-  return value;
+  return isEqualRecord(rewritten, generated);
 }
 
 /**

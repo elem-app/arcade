@@ -22,6 +22,8 @@ import {
 import type { ArcRunId } from "../src/types/core.js";
 import type { HostModuleEffect } from "../src/types/host-module.js";
 import { recorder } from "./signals.js";
+import { makeTestDirectory } from "./test-directory.js";
+
 const stores = new WeakMap<ArcHostService, ArcHostStore>();
 const services = new WeakMap<ArcHostService, WorkEventService>();
 const publishers = new Set<WorkEventService>();
@@ -116,6 +118,8 @@ export async function createTestArcHost(
   const host = new ArcHostService({
     historyStore,
     ...opts,
+    artifactRoot:
+      opts.artifactRoot ?? (await makeTestDirectory("arcade-artifacts-")),
     workEvents,
     executionControl,
   });

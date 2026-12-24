@@ -197,8 +197,8 @@ it.each(["claude", "openai"] as const)(
     const {
       createClaudeSdkBackendForTesting,
       createOpenAiSdkBackendForTesting,
-      createArcadeLogger,
-    } = await import("../src/testing.js");
+    } = await import("../src/testing/backends.js");
+    const { createArcadeLogger } = await import("../src/testing.js");
     const { vi } = await import("vitest");
     const model = vi.fn(() => {
       throw new Error("Model must not run for commands.");

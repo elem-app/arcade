@@ -22,14 +22,13 @@ vi.mock("@earendil-works/pi-agent-core", () => ({
 
 import { createPiAgentBackend } from "../src/backends/pi-agent-backend.js";
 import type { RoutineInput, Worker } from "../src/index.js";
+import { createArcadeLogger, noopRoutineEffects } from "../src/testing.js";
 import {
   ClaudeSdkTstWorker,
   OpenAiSdkTstWorker,
   OpenAiSdkWorker,
-  createArcadeLogger,
-  noopRoutineEffects,
   type ClaudeSdkTstQueryFn,
-} from "../src/testing.js";
+} from "../src/testing/backends.js";
 import {
   callOpenAiTool,
   noopDiagnostics,

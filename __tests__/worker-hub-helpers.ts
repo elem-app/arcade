@@ -20,7 +20,6 @@ import { expect, vi } from "vitest";
 import {
   ArcHostService,
   type ArcRunId,
-  type ClaudeSdkQueryFn,
   type InboundLifecycleEvent,
   type RoutineContext,
   type RoutineReport,
@@ -29,6 +28,7 @@ import {
   type WorkerHubService,
   type WorkerHubStore,
 } from "../src/testing.js";
+import type { ClaudeSdkQueryFn } from "../src/testing/backends.js";
 import type { ExecutionControlState } from "../src/types/execution-control.js";
 import { ALICE_OWNER, ARC_RUN_ID, collectAsync } from "./helpers.js";
 import { CallLog, recorder } from "./signals.js";

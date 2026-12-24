@@ -151,6 +151,8 @@ export type WorkerHubServiceOptions = {
   capacityRetry?: CapacityRetryOptions;
   /** Encoded lifecycle-event retention per submission. Defaults to 256 events / 1 MiB. */
   submissionQueue?: { maxEvents?: number; maxBytes?: number };
+  /** Checked in order after activation and ask correlation. Snapshotted at construction. */
+  additionalInboundAdmitters?: readonly InboundAdmitter[];
 };
 
 /** One-shot startup input resolved against the registered backend implementations. */
@@ -222,7 +224,7 @@ type QueueEvent =
   | {
       kind: "connector-inbound";
       message: InboundMessage;
-      submissionId?: string;
+      submissionId: string;
     }
   | {
       kind: "connector-handshake";
@@ -266,6 +268,18 @@ type QueueRouteCommand =
   | { kind: "handshake-receipt"; receipt: HandshakeReceipt };
 
 type QueueRouteCommands = QueueRouteCommand | QueueRouteCommand[];
+
+/** Only a pass offers the same submission to the next admitter. */
+export type InboundDecision =
+  | { kind: "pass" }
+  | { kind: "rejected"; reason: string; details?: Record<string, unknown> }
+  | { kind: "handled"; commands?: QueueRouteCommands };
+
+type InboundAdmitter = (
+  message: InboundMessage,
+  submissionId: string,
+  signal: AbortSignal,
+) => Promise<InboundDecision>;
 
 /** What put a run's work on its lane, opening the lap. */
 type LapOpener = "activation" | "resume" | "continuation";
@@ -436,6 +450,7 @@ type PausedRoutineContinuation = {
  */
 export class WorkerHubService {
   readonly #arcHost: ArcHostService;
+  readonly #inboundAdmitters: readonly InboundAdmitter[];
   readonly #triggerDeadlines = new Map<ArcRunId, TriggerDeadline>();
   readonly #workScopes = new Map<ArcRunId, FrontierWorkScope>();
   readonly #scopeReleases = new Set<Promise<readonly unknown[]>>();
@@ -534,6 +549,11 @@ export class WorkerHubService {
   /** Create an unstarted worker hub bound only to hub-owned services. */
   constructor(opts: WorkerHubServiceOptions) {
     this.#arcHost = opts.arcHost;
+    this.#inboundAdmitters = [
+      this.#triggerProbe.bind(this),
+      this.#resolveAsk.bind(this),
+      ...(opts.additionalInboundAdmitters ?? []),
+    ];
     this.#routineStore = opts.routineStore;
     this.#workEvents = opts.workEvents;
     this.#routineDiagnosticsStore = opts.routineDiagnosticsStore;
@@ -1987,11 +2007,6 @@ export class WorkerHubService {
       this.#failSubmissionChannel(continuation.submissionId, submission, error);
   }
 
-  /** Unconditionally close a submission (terminal-immediate paths: idle/rejected/targeted). */
-  #closeSubmission(submissionId: string | undefined): void {
-    this.#closeSubmissionIfIdle(submissionId);
-  }
-
   /**
    * Resolve a pending activation handshake through the regular queue path.
    * A decline settles its branch with a rejection on the originating channel.
@@ -2255,78 +2270,58 @@ export class WorkerHubService {
 
   async #routeConnectorInboundEvent(
     message: InboundMessage,
-    submissionId: string | undefined,
+    submissionId: string,
   ): Promise<QueueRouteCommands> {
-    const submission = submissionId
-      ? this.#submissions.get(submissionId)
-      : undefined;
-    if (submission?.controller.signal.aborted) return { kind: "continue" };
-    const channel = this.#submissionChannel(submissionId);
-    if (message.arcRunId !== undefined) {
-      const arcRunId = message.arcRunId;
-      const askId = readAskIdFromMetadata(message.metadata);
-      if (askId === undefined) {
-        this.#rejectInbound(
-          channel,
-          "Targeted inbound requires a non-empty metadata.askId for a live ask.",
-          { arcRunId, reason: "missing-or-malformed-ask-id" },
-        );
-        this.#closeSubmission(submissionId);
+    const submission = this.#submissions.get(submissionId);
+    if (!submission) return { kind: "continue" };
+    const { signal } = submission.controller;
+    const { arcRunId } = message;
+    for (const admit of this.#inboundAdmitters) {
+      if (signal.aborted || this.#lifecycle !== "started")
         return { kind: "continue" };
+      const decision = await admit(message, submissionId, signal);
+      if (decision.kind === "pass") continue;
+      if (decision.kind === "handled") {
+        if (arcRunId !== undefined)
+          submission.channel.push({ kind: "continued", arcRunId });
+        return decision.commands ?? { kind: "continue" };
       }
-      const settlement = await this.#settleAskAnswer(
-        arcRunId,
-        askId,
-        message,
-        submission,
-      );
-      if (settlement === "settled") {
-        channel?.push({ kind: "continued", arcRunId });
-      } else {
-        const invalid = settlement === "invalid";
-        this.#rejectInbound(
-          channel,
-          invalid
-            ? "The answer payload is invalid for that live ask."
-            : "No live ask matches that Arc run and metadata.askId.",
-          {
-            arcRunId,
-            askId,
-            reason: invalid
-              ? "invalid-answer-payload"
-              : "missing-stale-or-wrong-run-ask",
-          },
-        );
-      }
-      this.#closeSubmission(submissionId);
+      if (!signal.aborted)
+        this.#rejectInbound(submission.channel, decision.reason, {
+          arcRunId,
+          ...decision.details,
+        });
       return { kind: "continue" };
     }
-
-    if (hasReservedAnswerCorrelationMetadata(message.metadata)) {
+    if (!signal.aborted)
       this.#rejectInbound(
-        channel,
-        "Free inbound cannot carry answer-correlation metadata.",
-        { reason: "unsupported-answer-correlation" },
+        submission.channel,
+        "No inbound handler accepted this message.",
+        { arcRunId, reason: "unhandled" },
       );
-      this.#closeSubmission(submissionId);
-      return { kind: "continue" };
-    }
+    return { kind: "continue" };
+  }
 
-    const principal =
-      typeof message.metadata?.["principal"] === "string"
-        ? message.metadata["principal"]
-        : undefined;
-    if (principal === undefined) {
-      this.#logger.info("worker_hub.inbound.rejected", {
-        domain: "messaging",
-        reason: "missing-principal",
-      });
-      channel?.push({
+  async #triggerProbe(
+    message: InboundMessage,
+    submissionId: string,
+    signal: AbortSignal,
+  ): Promise<InboundDecision> {
+    if (message.arcRunId !== undefined) return { kind: "pass" };
+    if (hasReservedAnswerCorrelationMetadata(message.metadata)) {
+      return {
+        kind: "rejected",
+        reason: "Free inbound cannot carry answer-correlation metadata.",
+        details: { reason: "unsupported-answer-correlation" },
+      };
+    }
+    const principal = message.metadata?.["principal"];
+    if (typeof principal !== "string") {
+      return {
         kind: "rejected",
         reason: "Inbound activation requires metadata.principal.",
-      });
-      this.#closeSubmission(submissionId);
-      return { kind: "continue" };
+        details: { reason: "missing-principal" },
+      };
     }
     const clientId =
       typeof message.metadata?.["clientId"] === "string"
@@ -2338,15 +2333,57 @@ export class WorkerHubService {
         ? rawPolicy
         : undefined;
     const steps = await this.#arcHost.begin({
-      signal: submission?.controller.signal,
+      signal,
       clientId,
       principal,
       activationPolicy,
-      arcRefs: submission?.arcRefs,
+      arcRefs: this.#submissions.get(submissionId)?.arcRefs,
       message: inboundHistoryMessage(message),
     });
 
-    return this.#dispatchForkSteps(steps, message, submissionId);
+    return {
+      kind: "handled",
+      commands: await this.#dispatchForkSteps(steps, message, submissionId),
+    };
+  }
+
+  async #resolveAsk(
+    message: InboundMessage,
+    submissionId: string,
+  ): Promise<InboundDecision> {
+    if (
+      message.arcRunId === undefined ||
+      !hasReservedAnswerCorrelationMetadata(message.metadata)
+    )
+      return { kind: "pass" };
+    const askId = readAskIdFromMetadata(message.metadata);
+    if (askId === undefined) {
+      return {
+        kind: "rejected",
+        reason: "An answer requires a non-empty metadata.askId for a live ask.",
+        details: { reason: "missing-or-malformed-ask-id" },
+      };
+    }
+    const settlement = await this.#settleAskAnswer(
+      message.arcRunId,
+      askId,
+      message,
+      this.#submissions.get(submissionId),
+    );
+    if (settlement === "settled") return { kind: "handled" };
+    const invalid = settlement === "invalid";
+    return {
+      kind: "rejected",
+      reason: invalid
+        ? "The answer payload is invalid for that live ask."
+        : "No live ask matches that Arc run and metadata.askId.",
+      details: {
+        askId,
+        reason: invalid
+          ? "invalid-answer-payload"
+          : "missing-stale-or-wrong-run-ask",
+      },
+    };
   }
 
   async #routeConnectorHandshakeEvent(

@@ -177,47 +177,6 @@ export {
 } from "./logging.js";
 
 export {
-  ClaudeSdkWorker,
-  createClaudeSdkBackendForTesting,
-  DEFAULT_CLAUDE_SDK_MODEL,
-  type ClaudeSdkBackendOptions,
-  type ClaudeSdkBackendTestOptions,
-  type ClaudeSdkQueryFn,
-  type ClaudeSdkSessionCacheOptions,
-  type ClaudeSdkStartupFn,
-} from "./backends/claude-sdk-backend.js";
-export {
-  ClaudeSdkTstWorker,
-  createClaudeSdkTstBackendForTesting,
-  DEFAULT_CLAUDE_SDK_TST_MODEL,
-  type ClaudeSdkTstBackendOptions,
-  type ClaudeSdkTstBackendTestOptions,
-  type ClaudeSdkTstFastStartsOptions,
-  type ClaudeSdkTstQueryFn,
-  type ClaudeSdkTstStartupFn,
-} from "./backends/claude-sdk-tst-backend.js";
-export {
-  resolveOpenAiApiKey,
-  type OpenAiApiKeyAuth,
-} from "./backends/openai-auth.js";
-export {
-  createOpenAiSdkBackendForTesting,
-  DEFAULT_OPENAI_SDK_MODEL,
-  OpenAiSdkWorker,
-  type OpenAiRunState,
-  type OpenAiSdkBackendOptions,
-  type OpenAiSdkBackendTestOptions,
-  type OpenAiSdkRunFn,
-} from "./backends/openai-sdk-backend.js";
-export {
-  createOpenAiSdkTstBackendForTesting,
-  DEFAULT_OPENAI_SDK_TST_MODEL,
-  OpenAiSdkTstWorker,
-  type OpenAiSdkTstBackendOptions,
-  type OpenAiSdkTstBackendTestOptions,
-  type OpenAiSdkTstRunFn,
-} from "./backends/openai-sdk-tst-backend.js";
-export {
   ArcHostService,
   type ArcHostServiceIssue,
   type ArcHostServiceOptions,

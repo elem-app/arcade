@@ -13,7 +13,6 @@ import type { RoutineDescriptor, RoutineInput, Worker } from "../src/index.js";
 import {
   taskSourceRef,
   workerContextKeyForOwner,
-  type ClaudeSdkQueryFn,
   type InstructionTask,
   type OutboundContent,
   type OutboundMessage,
@@ -23,6 +22,7 @@ import {
   type SemanticTask,
   type Task,
 } from "../src/testing.js";
+import type { ClaudeSdkQueryFn } from "../src/testing/backends.js";
 import { ARC_RUN_ID } from "./helpers.js";
 
 /** Diagnostics sink that records nothing, for backends under test. */

@@ -1,4 +1,4 @@
-# `host:audience`
+# Audience
 
 `host:audience` is Arcade's host module for naming symbolic workflow participants from Arc source.
 

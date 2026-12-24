@@ -10,8 +10,7 @@ import type {
   ObservationGroupBrief,
   RuntimeIssue,
 } from "@elem-app/arc/runtime";
-import type { Document, HostModuleSpec } from "@elem-app/arc/types";
-import type { HistoryMessage } from "./history.js";
+import type { CellValue, Document, HostModuleSpec } from "@elem-app/arc/types";
 
 import type {
   ArcDocumentSnapshotId,
@@ -19,6 +18,7 @@ import type {
   ArcRunLifecycle,
 } from "./core.js";
 import type { ActivationRequirement } from "./handshake.js";
+import type { HistoryMessage } from "./history.js";
 import type { HostModuleEffect, HostModuleState } from "./host-module.js";
 import type { ArcManifest } from "./manifest.js";
 import type { RoutineReport } from "./routine.js";
@@ -84,6 +84,8 @@ export type ArcRunState = {
   reactivationCount: number;
   /** Durable lifecycle used for implicit run selection. */
   lifecycle: ArcRunLifecycle;
+  /** Values committed through the root’s returns channel on completion. */
+  returns?: Readonly<Record<string, CellValue>>;
   /** ISO timestamp for when this run was created. */
   createdAt: string;
   /** ISO timestamp for the last persisted update. */
@@ -107,12 +109,15 @@ export type ArcRunView = { arcRunId: ArcRunId; ownerPrincipal: string } & (
   | { stage: "preparing"; arcRef: ArcRef; workspacePath?: string }
   | {
       stage: "actioning";
-      /** Process-local identity of the live action session, when present. */
+      /** Identifies the current action session so drivers can detect when it has been replaced. */
       generation?: string;
+      /** The run is committed to removal and awaits cleanup. */
       frozen?: true;
       arcRef: ArcRef;
       workspacePath: string;
       lifecycle: ArcRunLifecycle;
+      /** Committed root returns on completion. Unset keys are omitted. */
+      returns?: ArcRunState["returns"];
       reactivationCount: number;
       createdAt: string;
       updatedAt: string;
@@ -126,8 +131,13 @@ export type RunViewFilter = {
   frozen?: boolean | "all";
 };
 
-/** A conditional freeze can observe host progress since the driver's eligibility check. */
+/** Outcome of freezing a run for removal. */
 export type FreezeRunResult = {
+  /**
+   * `frozen` means the run is now frozen or was already frozen.
+   * `missing` means no durable run exists.
+   * `changed` means the driver's observation is stale. Read the run again and reassess removal eligibility.
+   */
   outcome: "frozen" | "missing" | "changed";
   arcRunId: ArcRunId;
 };
@@ -140,7 +150,7 @@ export type RemoveRunResult = {
 
 /** Structured outcome from Arc host begin/advance methods. */
 export type RunFrontier = {
-  /** Opaque host execution identity; action feedback must name its originating frontier. */
+  /** Opaque frontier ID. Action feedback must name its originating frontier. */
   frontierId: string;
   /** Coarse lifecycle state for the run at this frontier. */
   status: "idle" | "ready" | "blocked" | "completed" | "poisoned";
@@ -270,7 +280,7 @@ export type InstructionCoverage = Record<
  *   `advanceTrigger(arcRunId, …)`.
  * - `action`: an action frontier for a run; `frontier.status` may be terminal
  *   (`idle`/`completed`/`poisoned`). Submit worker feedback and module effects through `advanceAction`.
- *   Release the process-local session with `releaseAction` when the driver finishes.
+ *   Release the action session with `releaseAction` when the driver finishes.
  * - `handshake`: a gated match — the hub-facing projection of a staged
  *   handshake (its `PendingHandshake` stays arc host-internal). Relay to the
  *   client, then `resolveHandshake(handshakeId, …)`. Carries the preparation `arcRunId`.
@@ -284,7 +294,7 @@ export type ArcHostStep =
     }
   | {
       kind: "action";
-      /** Aborted when the execution that produced this step is released. */
+      /** Aborted when the action session that produced this step is released. */
       signal: AbortSignal;
       arcRunId: ArcRunId;
       frontier: RunFrontier;

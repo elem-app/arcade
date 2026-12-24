@@ -51,6 +51,7 @@ import {
   WATCH_SOURCE,
 } from "./helpers.js";
 import { CallLog, recorder, trackCalls, untilOwnership } from "./signals.js";
+import { makeTestDirectory } from "./test-directory.js";
 import {
   createTestArcHost,
   observeRuns,
@@ -126,7 +127,7 @@ function options(root: string, file: boolean, backend?: Backend) {
 
 describe("run removal", () => {
   it("removes a file-backed run with unreadable routine payloads and preserves its sibling bytes", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-corrupt-"));
+    const root = await makeTestDirectory("arcade-removal-corrupt-");
     const opts = options(root, true);
     const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
@@ -188,7 +189,7 @@ describe("run removal", () => {
   });
 
   it("starts, persists progress, and removes a run with a malformed sibling routine registry", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-isolated-registry-"));
+    const root = await makeTestDirectory("arcade-isolated-registry-");
     const dir = join(root, "hub", "routines-by-run");
     const sibling = join(
       dir,
@@ -319,7 +320,7 @@ describe("run removal", () => {
   it.each(["memory", "file"])(
     "reclaims a paused run after writes settle and preserves its sibling, WorkEvents and workspace using %s storage",
     async (storage) => {
-      const root = await mkdtemp(join(tmpdir(), "arcade-removal-"));
+      const root = await makeTestDirectory("arcade-removal-");
       const finish = deferred();
       const allowWrite = deferred();
       const disposal = recorder<string>();
@@ -515,7 +516,7 @@ describe("run removal", () => {
   it.each(["memory", "file"])(
     "reports failed cleanup and lets the owner retry without restart using %s storage",
     async (storage) => {
-      const root = await mkdtemp(join(tmpdir(), "arcade-removal-retry-"));
+      const root = await makeTestDirectory("arcade-removal-retry-");
       const opts = options(root, storage === "file");
       const runWrites = observeRuns(opts.arcHostStore);
       const arcade = await startArcade(opts);
@@ -573,7 +574,7 @@ describe("run removal", () => {
   );
 
   it("finishes committed file cleanup after the connector leaves", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-background-"));
+    const root = await makeTestDirectory("arcade-removal-background-");
     const opts = options(root, true);
     const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);
@@ -608,7 +609,7 @@ describe("run removal", () => {
   it.each(["memory", "file"])(
     "freezes and lists owned runs and deletes only frozen state using %s storage",
     async (storage) => {
-      const root = await mkdtemp(join(tmpdir(), "arcade-reconcile-"));
+      const root = await makeTestDirectory("arcade-reconcile-");
       const opts = options(root, storage === "file");
       const runWrites = observeRuns(opts.arcHostStore);
       const arcade = await startArcade(opts);
@@ -843,7 +844,7 @@ describe("run removal", () => {
   });
 
   it("recovers a partially reclaimed run on restart and preserves its independent rewind", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-retry-"));
+    const root = await makeTestDirectory("arcade-removal-retry-");
     const opts = options(root, true);
     const runWrites = observeRuns(opts.arcHostStore);
     const first = await startArcade(opts);
@@ -961,7 +962,7 @@ describe("run removal", () => {
   it.each(["removal", "re-entry"])(
     "orders reclamation of a deflected run against re-entry when %s wins",
     async (winner) => {
-      const root = await mkdtemp(join(tmpdir(), "arcade-removal-choice-"));
+      const root = await makeTestDirectory("arcade-removal-choice-");
       const finish = deferred();
       const opts = options(root, false, {
         supportedSlotKinds: new Set(["role"]),
@@ -1427,7 +1428,7 @@ describe("run removal", () => {
   );
 
   it("keeps a running host submission live and releases it after the run is paused", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-module-"));
+    const root = await makeTestDirectory("arcade-removal-module-");
     const opts = options(root, false);
     const arcade = await startArcade(opts);
     const entered = deferred<AbortSignal>();
@@ -1476,7 +1477,7 @@ describe("run removal", () => {
   });
 
   it("rejects both callers with the commit error and permits a retry for a poisoned run", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-poison-"));
+    const root = await makeTestDirectory("arcade-removal-poison-");
     const opts = options(root, false);
     const arcade = await startArcade(opts);
     try {
@@ -1517,7 +1518,7 @@ describe("run removal", () => {
   });
 
   it("reclaims a completed run only after its final progress write commits", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-progress-"));
+    const root = await makeTestDirectory("arcade-removal-progress-");
     const opts = options(root, false);
     const runWrites = observeRuns(opts.arcHostStore);
     const written = deferred();
@@ -1570,7 +1571,7 @@ describe("run removal", () => {
   });
 
   it("keeps queued action work and its sibling when a running activation is in use", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-fanout-"));
+    const root = await makeTestDirectory("arcade-removal-fanout-");
     const released = deferred();
     const inputs = new CallLog<string>();
     const opts = options(root, false, {
@@ -1624,7 +1625,7 @@ describe("run removal", () => {
   });
 
   it("recognizes a fresh activation as in use before its first hub dispatch", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-removal-dispatch-"));
+    const root = await makeTestDirectory("arcade-removal-dispatch-");
     const opts = options(root, false);
     const runWrites = observeRuns(opts.arcHostStore);
     const arcade = await startArcade(opts);

@@ -19,7 +19,7 @@ importers:
         version: 0.80.6(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.23.1)(zod@4.4.3)
       '@elem-app/arc':
         specifier: git+ssh://git@github.com/elem-app/arc.git#v0.21.0
-        version: git+ssh://git@github.com/elem-app/arc.git#2ba9f48f2e97113031a6ebb0903a9234aee3b5b2
+        version: https://codeload.github.com/elem-app/arc/tar.gz/2ba9f48f2e97113031a6ebb0903a9234aee3b5b2
       '@js-temporal/polyfill':
         specifier: ^0.5.1
         version: 0.5.1
@@ -288,8 +288,8 @@ packages:
     engines: {node: '>=22.19.0'}
     hasBin: true
 
-  '@elem-app/arc@git+ssh://git@github.com/elem-app/arc.git#2ba9f48f2e97113031a6ebb0903a9234aee3b5b2':
-    resolution: {commit: 2ba9f48f2e97113031a6ebb0903a9234aee3b5b2, repo: ssh://git@github.com/elem-app/arc.git, type: git}
+  '@elem-app/arc@https://codeload.github.com/elem-app/arc/tar.gz/2ba9f48f2e97113031a6ebb0903a9234aee3b5b2':
+    resolution: {gitHosted: true, integrity: sha512-L/fqKv+sY4HC+rwMJZ0k3qkqCPORs37cYdSWf4PXKObLzhEScaUpWpwfE/ahE7W/rwECZx2HuspKl+Z2Tm7zig==, tarball: https://codeload.github.com/elem-app/arc/tar.gz/2ba9f48f2e97113031a6ebb0903a9234aee3b5b2}
     version: 0.21.0
 
   '@emnapi/core@1.10.0':
@@ -2274,7 +2274,7 @@ snapshots:
       - ws
       - zod
 
-  '@elem-app/arc@git+ssh://git@github.com/elem-app/arc.git#2ba9f48f2e97113031a6ebb0903a9234aee3b5b2':
+  '@elem-app/arc@https://codeload.github.com/elem-app/arc/tar.gz/2ba9f48f2e97113031a6ebb0903a9234aee3b5b2':
     dependencies:
       acorn: 8.16.0
       acorn-walk: 8.3.5

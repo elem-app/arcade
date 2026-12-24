@@ -9,7 +9,7 @@ import type {
   TriggerReport,
 } from "@elem-app/arc/runtime";
 
-import { structurallyEqual } from "../storage/base.js";
+import { isEqualRecord } from "../storage/base.js";
 import {
   assertModuleEffect,
   hostCallTraversal,
@@ -93,8 +93,8 @@ function reconcilePendingCalls(
               call.sourceRef === record.call.sourceRef &&
               call.module === record.call.module &&
               call.operation === record.call.operation &&
-              structurallyEqual(call.target, record.call.target) &&
-              structurallyEqual(call.arguments, record.call.arguments),
+              isEqualRecord(call.target, record.call.target) &&
+              isEqualRecord(call.arguments, record.call.arguments),
           )
         : undefined);
     if (pending) {
@@ -123,8 +123,8 @@ export function matchingReplayCheckpoint(
   for (const checkpoint of checkpoints) {
     if (
       checkpoint.position.reactivationCount === reactivationCount &&
-      structurallyEqual(checkpoint.traversals, traversals) &&
-      structurallyEqual(
+      isEqualRecord(checkpoint.traversals, traversals) &&
+      isEqualRecord(
         checkpoint.hostModules.calls.flatMap((record) => record.effects),
         hostModules.calls.flatMap((record) => record.effects),
       ) &&
@@ -160,7 +160,7 @@ export function assertReplayEffect(
     if (
       !value ||
       value.status !== "resolved" ||
-      !structurallyEqual(value.value, outcome.value)
+      !isEqualRecord(value.value, outcome.value)
     )
       throw new Error(
         "Replay resolution differs from its recorded runtime report.",
@@ -169,7 +169,7 @@ export function assertReplayEffect(
     if (
       move !== "interrupt" ||
       !("interruption" in report) ||
-      !structurallyEqual(report.interruption, outcome.interruption)
+      !isEqualRecord(report.interruption, outcome.interruption)
     )
       throw new Error(
         "Replay interruption differs from its recorded runtime report.",

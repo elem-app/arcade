@@ -79,6 +79,4 @@ Custom backend implementations import their contracts from `arcade`. Application
 - [Service API reference](./docs/service-apis.md)
 - [Observability](./docs/observability.md)
 - [Testing and eval harnesses](./docs/e2e-eval.md)
-- [Host module implementation](./docs/host-modules/README.md)
-- [Audience host module](./docs/host-modules/audience.md)
-- [Time host module](./docs/host-modules/time.md)
+- [Host modules](./docs/host-modules/README.md)

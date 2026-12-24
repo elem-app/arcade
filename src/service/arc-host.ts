@@ -39,6 +39,7 @@ import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { readdir, rmdir } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { DEFAULT_WORKER_ROLE } from "../constants.js";
 import {
@@ -51,7 +52,7 @@ import {
 import { createArcadeLogger, type ArcadeLogger } from "../logging.js";
 import {
   arcRunKey,
-  structurallyEqual,
+  isEqualRecord,
   type ArcHostStore,
   type CreateWorkEventInput,
   type HistoryCursor,
@@ -453,7 +454,7 @@ type ActivationRequest = {
  * each probe’s conversation until activation and projects run history by role.
  * Recording another message leaves execution at its current frontier.
  * Callers submit feedback through advanceTrigger or advanceAction and
- * release the corresponding execution when finished.
+ * release the corresponding trigger probe or action session when finished.
  *
  * Runtime briefs live in memory. ArcHostStore persists traversal state.
  */
@@ -769,9 +770,10 @@ export class ArcHostService {
   }
 
   /**
-   * Commit a durable run to removal and retire its execution. Drivers coordinate
-   * execution admission before freezing. Pass the observed view to detect a
-   * concurrent re-entry, or null when retrying an ID with no visible run.
+   * Commit a durable run to removal and retire its action session, if any.
+   * Drivers check removal eligibility before freezing. Pass the observed view
+   * to detect changes to the run or its action session, or null when retrying
+   * an ID with no visible run.
    */
   async freezeRun(
     arcRunId: ArcRunId,
@@ -847,7 +849,7 @@ export class ArcHostService {
     });
   }
 
-  /** Relinquish this execution while preserving its committed durable state. */
+  /** Release the action session while preserving the run's committed state. */
   releaseAction(arcRunId: ArcRunId, frontierId: string): Promise<void> {
     const retiring = this.#actionReleases.get(arcRunId);
     if (retiring && frontierId.startsWith(`${retiring.execution.generation}:`))
@@ -1497,6 +1499,7 @@ export class ArcHostService {
    * Returns a view of current live preparation or persisted execution.
    * Returns undefined when neither exists for the identity. Persisted execution
    * takes precedence. At run:started, the selected run has an actioning view.
+   * Completed runs include the root's committed returns when declared.
    * Reads capture live preparation before awaiting storage and never persist it.
    */
   async getRunView(arcRunId: ArcRunId): Promise<ArcRunView | undefined> {
@@ -1926,7 +1929,7 @@ export class ArcHostService {
     });
   }
 
-  /** Admit worker feedback or one host module outcome against the current execution. */
+  /** Admit worker feedback or one host module outcome for the current action session. */
   async advanceAction(
     arcRunId: ArcRunId,
     frontierId: string,
@@ -1950,7 +1953,7 @@ export class ArcHostService {
   ): Promise<readonly HistoryEntry[]> {
     const history = this.#actionSession(arcRunId)!.history;
     const end = await this.#historyStore.endCursor(arcRunId);
-    if (!structurallyEqual(history.end, end)) {
+    if (!isDeepStrictEqual(history.end, end)) {
       // A failed read retires this execution along with its partial prefix.
       for await (const { entry } of this.#historyStore.readEntries(
         arcRunId,
@@ -3056,7 +3059,6 @@ export class ArcHostService {
           phase: "actioning",
         });
       }
-      await this.#putState(arcRunId, settled.state, events, settled.frontier);
       this.#trackActioningSession(key, settled, recorder);
       return settled.frontier;
     } finally {
@@ -3084,7 +3086,7 @@ export class ArcHostService {
         contextIsolation: existing.contextIsolation,
         ownerPrincipal: existing.ownerPrincipal,
         artifactPaths: existing.artifactPaths,
-        hostModules: structuredClone(existing.hostModules),
+        hostModules: liveHostModuleState(existing.hostModules),
       },
       selection.triggerHistory,
       {
@@ -3493,7 +3495,7 @@ export class ArcHostService {
       contextIsolation: existing.contextIsolation,
       ownerPrincipal: existing.ownerPrincipal,
       artifactPaths: existing.artifactPaths,
-      hostModules: structuredClone(existing.hostModules),
+      hostModules: liveHostModuleState(existing.hostModules),
     };
   }
 
@@ -4039,7 +4041,7 @@ export class ArcHostService {
           `Arc document snapshot ${snapshot.id} requires host module ${JSON.stringify(module)}, which is not currently registered.`,
         );
       }
-      if (!structurallyEqual(persisted, registered)) {
+      if (!isDeepStrictEqual(persisted, registered)) {
         throw new Error(
           `Arc document snapshot ${snapshot.id} host module ${JSON.stringify(module)} declaration does not match the current registration.`,
         );
@@ -4294,7 +4296,7 @@ export class ArcHostService {
       );
     const continuation = {
       ...matched,
-      hostModules: structuredClone(run.hostModules),
+      hostModules: run.hostModules,
     };
     const prefix = replayPrefixAt(steps, checkpoints, continuation);
     validateReplayPrefix(prefix, historyLength);
@@ -4332,6 +4334,8 @@ export class ArcHostService {
     const now = new Date().toISOString();
     const reactivationCount = position.reactivationCount;
     const replayStore = this.#replayStore;
+    const lifecycle = lifecycleFromTraversals(binding.arcRef, seedTraversals);
+    const output = replayPrefix.actionSteps.at(-1);
     try {
       await this.#appendHistory(arcRunId, history.slice(0, historyLength));
       if (replayStore) {
@@ -4348,17 +4352,20 @@ export class ArcHostService {
         arcRunId,
         ownerPrincipal: sourceRun.ownerPrincipal,
         arcRef: binding.arcRef,
-        deps: [...binding.deps],
+        deps: binding.deps,
         snapshotId: binding.snapshotId,
-        traversals: structuredClone(seedTraversals),
+        traversals: seedTraversals,
         reactivationCount,
-        lifecycle: lifecycleFromTraversals(binding.arcRef, seedTraversals),
+        lifecycle,
+        ...rootReturns(
+          output?.kind === "terminal-brief" ? output.brief.returns : undefined,
+        ),
         createdAt: now,
         updatedAt: now,
         workspacePath: sourceRun.workspacePath,
         contextIsolation: sourceRun.contextIsolation,
-        artifactPaths: [...sourceRun.artifactPaths],
-        hostModules: structuredClone(hostModules),
+        artifactPaths: sourceRun.artifactPaths,
+        hostModules,
       });
     } catch (error) {
       await Promise.allSettled([
@@ -4369,7 +4376,6 @@ export class ArcHostService {
       throw error;
     }
     this.#workEvents.publish(() => ({ kind: "run:started", arcRunId, route }));
-    const lifecycle = lifecycleFromTraversals(binding.arcRef, seedTraversals);
     if (lifecycle !== "active") {
       this.#workEvents.publish(() =>
         lifecycle === "poisoned"
@@ -4504,10 +4510,13 @@ export class ArcHostService {
       }
       if (opts.events.onCommit.length > 0) opts.deferStatePublish = false;
       if (!opts.deferStatePublish) {
-        await this.#putState(arcRunId, next, opts.events, {
-          issues: brief.issues,
+        await this.#putState(
+          arcRunId,
+          next,
+          opts.events,
+          brief,
           instructionIssues,
-        });
+        );
         this.#trackActionState(arcRunId, next, brief, recorder);
         this.#enqueueRunEvents(opts.events);
       }
@@ -4535,6 +4544,18 @@ export class ArcHostService {
       ...this.#frontierFromHandback(arcRunId, state, terminal, transitions),
       instructionIssues,
     });
+    const finish = async (frontier: RunFrontier) => {
+      if (opts.deferStatePublish) {
+        await this.#putState(
+          arcRunId,
+          state,
+          opts.events,
+          brief,
+          frontier.instructionIssues,
+        );
+      }
+      return { frontier, brief, state };
+    };
     let steps = 0;
     let transitionCount = 0;
     while (steps < MAX_SETTLE_STEPS) {
@@ -4545,7 +4566,7 @@ export class ArcHostService {
 
       if (!brief.canProgress) {
         await publishState(state);
-        return { frontier: handback(brief), brief, state };
+        return finish(handback(brief));
       }
       state = {
         ...state,
@@ -4556,7 +4577,7 @@ export class ArcHostService {
       if (!(await this.#canAdvance(arcRunId))) {
         if (execution?.phase.kind === "live")
           execution.phase.settlement = "pending";
-        return { frontier: plan(brief).frontier, brief, state };
+        return finish(plan(brief).frontier);
       }
 
       // Transition briefs are exclusive (runtime-asserted empty frontier), so
@@ -4684,7 +4705,7 @@ export class ArcHostService {
         frontier.status === "ready" ||
         !brief.allowedMoves.includes("proceed")
       )
-        return { frontier, brief, state };
+        return finish(frontier);
 
       brief = await recorder.progress(
         brief,
@@ -4695,11 +4716,7 @@ export class ArcHostService {
     }
     state = { ...state, traversals: brief.traversals };
     await publishState(state);
-    return {
-      frontier: brief.canProgress ? plan(brief).frontier : handback(brief),
-      brief,
-      state,
-    };
+    return finish(brief.canProgress ? plan(brief).frontier : handback(brief));
   }
 
   #trackActioningSession(
@@ -5186,7 +5203,8 @@ export class ArcHostService {
     arcRunId: string,
     state: ArcRunRuntimeState,
     events: RunEventCollection,
-    diagnostics: Pick<RunFrontier, "issues" | "instructionIssues">,
+    brief: ActionBrief | TerminalBrief,
+    instructionIssues: readonly InstructionIssue[],
   ): Promise<void> {
     this.#moduleExecutions.get(arcRunId)?.assertOpen();
     const existing = await this.#store.getState(arcRunKey(arcRunId));
@@ -5199,20 +5217,12 @@ export class ArcHostService {
     const now = new Date().toISOString();
     const persist = () =>
       this.#store.putState(arcRunKey(arcRunId), {
+        ...state,
         arcRunId,
-        ownerPrincipal: state.ownerPrincipal,
-        arcRef: state.arcRef,
-        deps: [...state.deps],
-        snapshotId: state.snapshotId,
-        traversals: structuredClone(state.traversals),
-        reactivationCount: state.reactivationCount,
         lifecycle,
+        ...rootReturns(brief.canProgress ? undefined : brief.returns),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
-        workspacePath: state.workspacePath,
-        contextIsolation: state.contextIsolation,
-        artifactPaths: [...state.artifactPaths],
-        hostModules: structuredClone(state.hostModules),
       });
     const activation = events.activation;
     const assertAvailable = activation?.assertAvailable;
@@ -5258,8 +5268,8 @@ export class ArcHostService {
           ? {
               kind: "run:poisoned",
               arcRunId,
-              issues: structuredClone(diagnostics.issues),
-              instructionIssues: structuredClone(diagnostics.instructionIssues),
+              issues: brief.issues,
+              instructionIssues,
             }
           : {
               kind:
@@ -5349,11 +5359,7 @@ export class ArcHostService {
         (registered) => registered.source === source,
       )?.document;
       const pinned = snapshotDocuments.get(source);
-      if (
-        !latest ||
-        !pinned ||
-        !structurallyEqual(jsonComparable(latest), jsonComparable(pinned))
-      ) {
+      if (!latest || !pinned || !isEqualRecord(latest, pinned)) {
         return false;
       }
     }
@@ -5559,10 +5565,6 @@ function pendingTriggerSelection(
   };
 }
 
-function jsonComparable<T>(value: T): unknown {
-  return JSON.parse(JSON.stringify(value)) as unknown;
-}
-
 function defaultRunWorkspaceRoot(
   artifactRoot: string,
   arcRunId: ArcRunId,
@@ -5617,7 +5619,7 @@ function decideActionEffect(
   if (!record) throw new Error("Unknown host call occurrence.");
   if (isAbandonedCall(record)) return { kind: "discard" };
 
-  // A resolved registration can still deliver a distinct timer interruption or failure.
+  // One host call can produce multiple module effects
   const id = record.runtimeCallId;
   let report: ActionReport;
   switch (outcome.kind) {
@@ -5629,12 +5631,6 @@ function decideActionEffect(
       };
       break;
     case "interruption":
-      if (
-        record.effects.some((item) =>
-          structurallyEqual(item.hostCallOutcome, outcome),
-        )
-      )
-        return { kind: "discard" };
       report = { move: "interrupt", interruption: outcome.interruption };
       break;
     case "failure": {
@@ -5892,6 +5888,18 @@ function collectSemanticResults(reports: readonly RoutineReport[]): {
   return { preferredMatch, judgments, observations };
 }
 
+/** Trigger flush appends calls before the recorder replaces the array with projected records. */
+function liveHostModuleState(stored: HostModuleState): HostModuleState {
+  return { calls: [...stored.calls] };
+}
+
+/** Preserve the distinction between absent returns and an empty map. */
+function rootReturns(
+  returns: ArcRunState["returns"],
+): Pick<ArcRunState, "returns"> {
+  return returns === undefined ? {} : { returns };
+}
+
 /** Project durable run state into the connector-facing read view. */
 function arcRunView(state: ArcRunState, generation?: string): ArcRunView {
   return {
@@ -5903,6 +5911,7 @@ function arcRunView(state: ArcRunState, generation?: string): ArcRunView {
     arcRef: state.arcRef,
     ownerPrincipal: state.ownerPrincipal,
     lifecycle: state.lifecycle,
+    ...rootReturns(state.returns),
     reactivationCount: state.reactivationCount,
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,

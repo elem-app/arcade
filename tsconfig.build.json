@@ -7,5 +7,10 @@
     "declarationMap": true,
     "sourceMap": true
   },
-  "include": ["src/index.ts", "src/backends.ts", "src/testing.ts"]
+  "include": [
+    "src/index.ts",
+    "src/backends.ts",
+    "src/testing.ts",
+    "src/testing/backends.ts"
+  ]
 }

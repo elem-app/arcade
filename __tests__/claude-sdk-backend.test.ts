@@ -9,17 +9,19 @@ import { createClaudeSdkBackendForTesting } from "../src/backends/claude-sdk-bac
 import { createContinuityPreparation } from "../src/backends/continuity.js";
 import type { JsonValue, RoutineInput, WorkerHost } from "../src/index.js";
 import {
-  ClaudeSdkWorker,
   noopRoutineEffects,
   probeRetention,
-  type ClaudeSdkQueryFn,
-  type ClaudeSdkStartupFn,
   type InstructionTask,
   type OutboundMessage,
   type RoutineContext,
   type RoutineReport,
   type Task,
 } from "../src/testing.js";
+import {
+  ClaudeSdkWorker,
+  type ClaudeSdkQueryFn,
+  type ClaudeSdkStartupFn,
+} from "../src/testing/backends.js";
 import {
   callSdkReport,
   expectedTaskContextKey,

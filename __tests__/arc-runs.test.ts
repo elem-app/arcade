@@ -1,7 +1,14 @@
 import { hmd } from "@elem-app/arc/host-utils";
 import { parse } from "@elem-app/arc/parser";
 import { Runtime, toArcRef } from "@elem-app/arc/runtime";
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assert, describe, expect, it, vi } from "vitest";
@@ -27,6 +34,7 @@ import {
   beginActivatedDriver,
   beginActivatedView,
   beginActivation,
+  beginDriver,
   beginView,
   collectArcRunStates,
   expectSoleDriver,
@@ -48,6 +56,7 @@ import {
   makeWorkerHub,
 } from "./helpers.js";
 import { untilOwnership } from "./signals.js";
+import { makeTestDirectory } from "./test-directory.js";
 import {
   createTestArcHost,
   historyFor,
@@ -63,6 +72,157 @@ import {
   submitActivation,
 } from "./worker-hub-helpers.js";
 
+describe("Committed root returns", () => {
+  const dialog: Dialog = { cursor: { user: 0, self: 0 }, lastTurns: [] };
+
+  it.each(["memory", "json"] as const)(
+    "exposes independent root returns in single and listed run views without replay in %s storage",
+    async (storage) => {
+      const dir =
+        storage === "json"
+          ? await mkdtemp(join(tmpdir(), "arc-returns-"))
+          : undefined;
+      const store = dir
+        ? new JsonFileArcHostStore({ dir })
+        : new InMemoryArcHostStore();
+      const host = await createTestArcHost({ store });
+      try {
+        await host.registerArc(
+          "loop",
+          parse(`"arc";
+function Loop(returns = { isac: Artifact(), marker: Struct({}), count: Num(), note: Str() }) {
+  this.trigger = () => true;
+  let document = Artifact("isac.json");
+  let marker = Struct({});
+  marker.$set({});
+  $instruct("Review the document.");
+  this.effects = () => {
+    returns.isac.$set(document);
+    returns.marker.$set(marker);
+    returns.count.$set(0);
+  };
+}`),
+        );
+        const driver = await beginActivatedDriver(host, dialog);
+        const id = driver.arcRunId;
+        const active = await host.getRunView(id);
+        expect(active).toMatchObject({ lifecycle: "active" });
+        expect(active).not.toHaveProperty("returns");
+        expect(await host.listRunViews()).toStrictEqual([active]);
+        await advanceView(driver, {
+          reports: [],
+          instructionCoverage: {
+            [taskId(driver.frontier.tasks[0]!)]: "applied",
+          },
+        });
+        const result = { isac: { $path: "isac.json" }, marker: {}, count: 0 };
+        const view = await host.getRunView(id);
+        assert(view?.stage === "actioning" && view.lifecycle === "completed");
+        expect(view.returns).toStrictEqual(result);
+        const [listed] = await host.listRunViews();
+        expect(listed).toStrictEqual(view);
+        assert(listed?.stage === "actioning");
+        Object.assign(view.returns!.isac!, { $path: "changed.json" });
+        expect(listed.returns).toStrictEqual(result);
+        Object.assign(listed.returns!.isac!, { $path: "listed.json" });
+        expect(await host.getRunView(id)).toMatchObject({ returns: result });
+        const events = workEventsFor(host);
+        await uponPublication(events, async () =>
+          (await events.list(id)).some(
+            (event) => event.kind === "run:completed",
+          ),
+        );
+        for (const event of await events.list(id))
+          expect(event).not.toHaveProperty("returns");
+        await host.stop();
+        const restored = await createTestArcHost({
+          store: dir ? new JsonFileArcHostStore({ dir }) : store,
+        });
+        try {
+          const saved = await restored.getRunView(id);
+          expect(saved).toMatchObject({
+            lifecycle: "completed",
+            returns: result,
+          });
+          expect(await restored.listRunViews(ALICE_OWNER)).toStrictEqual([
+            saved,
+          ]);
+        } finally {
+          await restored.stop();
+        }
+      } finally {
+        await host.stop();
+        if (dir) await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["unset", "undeclared"] as const)(
+    "distinguishes %s root returns from child returns at activation",
+    async (kind) => {
+      const host = await makeArcHostWithSource(
+        "immediate",
+        `"arc";
+function Main(${kind === "unset" ? "returns = { result: Struct({ x: Num() }) }" : ""}) {
+  this.trigger = () => true;
+  let value = Num();
+  $enter(Child, { returns: { value } });
+  function Child(returns = { value: Num() }) {
+    this.effects = () => { returns.value.$set(42); };
+  }
+}`,
+      );
+      try {
+        const { arcRunId } = await beginActivatedDriver(host, dialog);
+        const view = await host.getRunView(arcRunId);
+        assert(view?.stage === "actioning" && view.lifecycle === "completed");
+        if (kind === "unset") expect(view.returns).toStrictEqual({});
+        else expect(view).not.toHaveProperty("returns");
+        expect(await host.listRunViews()).toStrictEqual([view]);
+      } finally {
+        await host.stop();
+      }
+    },
+  );
+
+  it.each(["deflected", "interrupted", "poisoned"] as const)(
+    "omits declared root returns after a %s handback",
+    async (outcome) => {
+      const host = await makeArcHostWithSource(
+        "handback",
+        `"arc";
+function Main(returns = { value: Num() }) {
+  this.trigger = () => true;
+  if (judge("Ready?")) $instruct("Work.");
+  this.effects = () => { returns.value.$set(42); };
+}`,
+      );
+      try {
+        const driver = await beginActivatedDriver(host, dialog);
+        const report: RoutineReport =
+          outcome === "poisoned"
+            ? { error: "failed", code: "failure", message: "Failed." }
+            : outcome === "deflected"
+              ? { outcome: "disposition", deflect: {} }
+              : { outcome: "disposition", interrupt: { id: "external" } };
+        const frontier = await advanceView(driver, {
+          reports: [report],
+          instructionCoverage: {},
+        });
+        expect(frontier.canProgress).toBe(false);
+        const view = await host.getRunView(driver.arcRunId);
+        expect(view).toMatchObject({
+          lifecycle: outcome === "interrupted" ? "active" : outcome,
+        });
+        expect(view).not.toHaveProperty("returns");
+        expect(await host.listRunViews()).toStrictEqual([view]);
+      } finally {
+        await host.stop();
+      }
+    },
+  );
+});
+
 describe("Arc runs", () => {
   it.each(["memory", "json"] as const)(
     "follows captured activation receipts through reentry and restart without WorkEvents in %s storage",
@@ -74,6 +234,7 @@ describe("Arc runs", () => {
               dir: await mkdtemp(join(tmpdir(), "activation-identity-")),
             });
       const host = await createTestArcHost({ store });
+      const putState = vi.spyOn(store, "putState");
       const runWrites = observeRuns(host);
       workEventsFor(host).close();
       vi.spyOn(workEventsFor(host), "list").mockRejectedValue(
@@ -135,6 +296,13 @@ describe("Arc runs", () => {
         expect(await drainLifecycle(first)).toEqual([
           { kind: "activated", arcRunId: runId, reactivationCount: 0 },
         ]);
+        const deflectedWrites = putState.mock.calls
+          .filter(
+            ([, state]) =>
+              state.arcRunId === runId && state.lifecycle === "deflected",
+          )
+          .map(([, state]) => state.reactivationCount);
+        expect(deflectedWrites).toEqual([0, 1, 2, 3]);
         await workerHub.stop();
         await host.stop();
         const restored = await createTestArcHost({ store });
@@ -613,7 +781,7 @@ describe("Arc runs", () => {
   });
 
   it("persists a resolved workspace path for run-scoped activations", async () => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-run-root-"));
+    const artifactRoot = await makeTestDirectory("arcade-run-root-");
     const store = new InMemoryArcHostStore();
     const arcHost = await createTestArcHost({ store, artifactRoot });
     await arcHost.registerArc(
@@ -741,7 +909,7 @@ describe("Arc runs", () => {
   });
 
   it("reads workspace context from the live trigger session before run state exists", async () => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-probe-root-"));
+    const artifactRoot = await makeTestDirectory("arcade-probe-root-");
     const store = new InMemoryArcHostStore();
     const arcHost = await createTestArcHost({ store, artifactRoot });
     await arcHost.registerArc(
@@ -795,7 +963,7 @@ function Stock() {
   });
 
   it("prunes an abandoned run workspace and keeps the live one", async () => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-prune-live-"));
+    const artifactRoot = await makeTestDirectory("arcade-prune-live-");
     const store = new InMemoryArcHostStore();
     const arcHost = await createTestArcHost({ store, artifactRoot });
     await arcHost.registerArc("stock-research", parse(GREET_SOURCE));
@@ -826,7 +994,7 @@ function Stock() {
   });
 
   it("keeps a workspace directory that fails any pruning guard", async () => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-prune-guards-"));
+    const artifactRoot = await makeTestDirectory("arcade-prune-guards-");
     const arcHost = await createTestArcHost({
       store: new InMemoryArcHostStore(),
       artifactRoot,
@@ -858,7 +1026,7 @@ function Stock() {
   });
 
   it("reports nothing pruned when the artifact root does not exist", async () => {
-    const root = await mkdtemp(join(tmpdir(), "arcade-prune-absent-"));
+    const root = await makeTestDirectory("arcade-prune-absent-");
     const arcHost = await createTestArcHost({
       store: new InMemoryArcHostStore(),
       artifactRoot: join(root, "never-created"),
@@ -1462,7 +1630,7 @@ function Main() {
   });
 
   it("keeps one artifact path reachable across writer and reader nodes", async () => {
-    const workspacePath = await mkdtemp(join(tmpdir(), "arcade-artifacts-"));
+    const workspacePath = await makeTestDirectory("arcade-artifacts-");
     const arcHost = await createTestArcHost({
       store: new InMemoryArcHostStore(),
     });
@@ -2030,6 +2198,78 @@ function Stock() {
     await expect(store.getState(arcRunKey(trig.arcRunId))).resolves.toBe(
       undefined,
     );
+  });
+
+  it("reconstructs and re-enters a run from immutable host module state", async () => {
+    const store = new InMemoryArcHostStore();
+    const read = store.getState.bind(store);
+    store.getState = async (key) => {
+      const state = await read(key);
+      if (state) {
+        state.hostModules.calls.forEach(Object.freeze);
+        Object.freeze(state.hostModules.calls);
+        Object.freeze(state.hostModules);
+      }
+      return state;
+    };
+    const host = await createTestArcHost({ store });
+    try {
+      await host.registerHostModule(
+        "gate",
+        hostModule(
+          moduleHubFor(host),
+          hmd.define({ match: (message = hmd.Str()) => hmd.Bool() }),
+          () => true,
+        ),
+      );
+      await host.registerArc(
+        "resume",
+        parse(`"arc";
+import Gate from "host:gate";
+function Main() {
+  this.trigger = () => Gate.match(Dialog.lastUserMessage);
+  this.forgetfulEntry = true;
+  $instruct("Work.");
+  $enter(Wait);
+  function Wait() { this.guard = () => State.DEFLECTED; }
+}`),
+      );
+      const message = (text: string): Dialog => ({
+        cursor: { user: 1, self: 0 },
+        lastTurns: [{ role: "user", message: text }],
+      });
+      const first = await beginActivatedDriver(host, message("first"));
+      const id = first.arcRunId;
+      await host.releaseAction(id, first.frontier.frontierId);
+      const restored = await beginDriver(host, id);
+      await advanceView(restored, {
+        reports: [],
+        instructionCoverage: {
+          [taskId(restored.frontier.tasks[0]!)]: "applied",
+        },
+      });
+      expect(await host.getRunView(id)).toMatchObject({
+        lifecycle: "deflected",
+      });
+      const gate = expectSoleHandshake(
+        await beginActivation(host, message("second"), {
+          principal: ALICE_OWNER,
+        }),
+      );
+      const result = await host.resolveHandshake(gate.handshakeId, {
+        runChoice: { action: "join", arcRunId: id },
+      });
+      expect(result).toMatchObject({
+        status: "ok",
+        step: { kind: "action", arcRunId: id },
+      });
+      const saved = await store.getState(arcRunKey(id));
+      expect(
+        saved?.hostModules.calls.map(({ call }) => call.arguments),
+      ).toEqual([["first"], ["second"]]);
+    } finally {
+      await host.stop();
+    }
   });
 
   it("trigger-plans and re-enters a deflected run under the same id", async () => {

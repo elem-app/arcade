@@ -1,4 +1,4 @@
-# `host:time`
+# Time
 
 `host:time` provides the current time, calendar calculations, formatting, sleep, and timeouts that cause interruptions in an Arc run. Arcade makes the module available automatically.
 
@@ -37,7 +37,7 @@ The trailing registration `id` and calendar `timeZone` arguments are optional st
 
 Read-only operations are available in trigger and action evaluation. `$addTimeout`, `$removeTimeout`, and `$sleep` are available during action evaluation.
 
-Arguments with the wrong type or unsupported struct fields are rejected before the call executes. The time module validates and prepares every call before installing the batch or publishing effects. Invalid values, such as a negative timeout, an unknown time zone or unit, or an unsupported format pattern, reject submission. During action evaluation, the host records poison and returns the ordinary terminal frontier from its current call. The hub then releases the execution. A rejected trigger submission ends that probe.
+Arguments with the wrong type or unsupported struct fields are rejected before the call executes. The time module validates and prepares every call before installing the batch or publishing effects. Invalid values, such as a negative timeout, an unknown time zone or unit, or an unsupported format pattern, reject submission. During action evaluation, the host records poison and returns the ordinary terminal frontier from its current call. The hub then releases the action session. A rejected trigger submission ends that probe.
 
 ## Published activity
 

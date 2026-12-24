@@ -14,8 +14,7 @@
 
 import { parse } from "@elem-app/arc/parser";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
@@ -26,13 +25,16 @@ import {
   InMemoryHistoryStore,
   InMemoryWorkerHubStore,
   type InstructionTask,
-  type OpenAiSdkRunFn,
-  type OpenAiSdkTstRunFn,
   type OutboundMessage,
   type RoutineState,
 } from "../src/testing.js";
+import type {
+  OpenAiSdkRunFn,
+  OpenAiSdkTstRunFn,
+} from "../src/testing/backends.js";
 import { firstActivation, makeWorkerHub } from "./helpers.js";
 import { CallLog } from "./signals.js";
+import { makeTestDirectory } from "./test-directory.js";
 import { createTestArcHost } from "./work-event-fixtures.js";
 import { observeCommits } from "./worker-hub-helpers.js";
 
@@ -48,7 +50,7 @@ describe("service-to-provider context propagation", () => {
     const replyContent = `reply-content-${randomUUID()}`;
     const submittedContent = `Please handle this request. Reference: ${inboundFact}.`;
 
-    const root = await mkdtemp(join(tmpdir(), "arcade-context-propagation-"));
+    const root = await makeTestDirectory("arcade-context-propagation-");
     const workspace = join(root, "workspace");
     await mkdir(workspace, { recursive: true });
 
@@ -234,8 +236,8 @@ describe("service-to-provider context propagation", () => {
       const inboundFact = `shared-dialog-${contextIsolation}-${randomUUID()}`;
       const firstInstruction = `first-private-${contextIsolation}-${randomUUID()}`;
       const secondInstruction = `second-private-${contextIsolation}-${randomUUID()}`;
-      const root = await mkdtemp(
-        join(tmpdir(), `arcade-context-isolation-${contextIsolation}-`),
+      const root = await makeTestDirectory(
+        `arcade-context-isolation-${contextIsolation}-`,
       );
       const workspace = join(root, "workspace");
       await mkdir(workspace, { recursive: true });

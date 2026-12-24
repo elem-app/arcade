@@ -11,19 +11,21 @@ import {
   JsonFileArcHostStore,
   taskId,
   taskSourceRef,
-  type ClaudeSdkQueryFn,
-  type ClaudeSdkStartupFn,
-  type ClaudeSdkTstQueryFn,
-  type ClaudeSdkTstStartupFn,
   type InboundLifecycleEvent,
   type InstructionTask,
-  type OpenAiSdkRunFn,
-  type OpenAiSdkTstRunFn,
   type RoleWorker,
   type RoutineContext,
   type RoutineReport,
   type Task,
 } from "../src/testing.js";
+import type {
+  ClaudeSdkQueryFn,
+  ClaudeSdkStartupFn,
+  ClaudeSdkTstQueryFn,
+  ClaudeSdkTstStartupFn,
+  OpenAiSdkRunFn,
+  OpenAiSdkTstRunFn,
+} from "../src/testing/backends.js";
 import { observeSnapshotReads, type ActionStep } from "./arc-host-helpers.js";
 import { callOpenAiTool, expectedTaskContextKey } from "./backend-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
@@ -38,6 +40,7 @@ import {
   WATCH_SOURCE,
 } from "./helpers.js";
 import { CallLog, trackCalls } from "./signals.js";
+import { makeTestDirectory } from "./test-directory.js";
 import {
   createTestArcHost,
   executionControlFor,
@@ -997,9 +1000,7 @@ function Watch() {
 
   it("materializes task workspace paths before dispatch", async () => {
     const arcHost = await makeArcHostWithSource("watch", WATCH_SOURCE);
-    const root = await mkdtemp(
-      join(tmpdir(), "arcade-worker-hub-materialize-"),
-    );
+    const root = await makeTestDirectory("arcade-worker-hub-materialize-");
     const workspacePath = join(root, "missing", "workspace");
     // The run names a workspace that does not exist yet.
     const getRunWorkspaceContext = arcHost.getRunWorkspaceContext.bind(arcHost);
@@ -1048,7 +1049,7 @@ function Watch() {
       true,
     ],
   ] as const)("%s", async (_name, backend, override) => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-trigger-root-"));
+    const artifactRoot = await makeTestDirectory("arcade-trigger-root-");
     const arcHost = await createTestArcHost({
       store: new InMemoryArcHostStore(),
       artifactRoot,
@@ -1061,7 +1062,7 @@ function Watch() {
   this.hostParams = { workerRole: "researcher" };
 }`),
     );
-    const root = await mkdtemp(join(tmpdir(), "arcade-standard-trigger-"));
+    const root = await makeTestDirectory("arcade-standard-trigger-");
     let observedCwd: string | undefined;
     let suppliedWorkspace: string | undefined;
     const routineOptions = ({ context }: { context: RoutineContext }) => {
@@ -1126,7 +1127,7 @@ function Watch() {
     ["preserves the process cwd after trigger rejection", false],
     ["preserves the process cwd after trigger failure", "failed"],
   ] as const)("%s", async (_name, matches) => {
-    const artifactRoot = await mkdtemp(join(tmpdir(), "arcade-probe-ws-"));
+    const artifactRoot = await makeTestDirectory("arcade-probe-ws-");
     const arcHost = await createTestArcHost({
       store: new InMemoryArcHostStore(),
       artifactRoot,

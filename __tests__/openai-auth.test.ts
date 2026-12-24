@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveOpenAiApiKey } from "../src/testing.js";
+import { resolveOpenAiApiKey } from "../src/testing/backends.js";
 
 describe("resolveOpenAiApiKey", () => {
   it("uses an explicit configured secret before compatibility fallbacks", async () => {

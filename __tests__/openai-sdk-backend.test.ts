@@ -9,16 +9,18 @@ import { createContinuityPreparation } from "../src/backends/continuity.js";
 import { createOpenAiSdkBackendForTesting } from "../src/backends/openai-sdk-backend.js";
 import type { JsonValue, RoutineInput, WorkerHost } from "../src/index.js";
 import {
-  OpenAiSdkWorker,
   noopRoutineEffects,
   probeRetention,
   type InstructionTask,
-  type OpenAiRunState,
-  type OpenAiSdkRunFn,
   type OutboundMessage,
   type RoutineContext,
   type Task,
 } from "../src/testing.js";
+import {
+  OpenAiSdkWorker,
+  type OpenAiRunState,
+  type OpenAiSdkRunFn,
+} from "../src/testing/backends.js";
 import {
   expectedTaskContextKey,
   noopDiagnostics,

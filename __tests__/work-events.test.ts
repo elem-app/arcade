@@ -20,10 +20,10 @@ import {
   type ArcRunId,
   type CreateWorkEventInput,
   type ExecutionControlView,
-  type OpenAiSdkRunFn,
   type WorkEvent,
   type WorkerHubService,
 } from "../src/testing.js";
+import type { OpenAiSdkRunFn } from "../src/testing/backends.js";
 import { beginActivatedDriver, beginDriver } from "./arc-host-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {

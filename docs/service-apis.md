@@ -18,7 +18,7 @@ Each method explains its purpose and the inputs and results callers need. The ex
 startArcade(options: StartArcadeOptions): Promise<Arcade>
 ```
 
-Starts Arcade with the supplied stores, backends, in-process role workers, and worker slots. The built-in `host:time` module is available automatically. A configured slot naming a backend the caller did not supply fails startup. Startup also prunes orphaned run workspaces.
+Starts Arcade with the supplied stores, backends, in-process role workers, and worker slots. The built-in modules are available automatically. A configured slot naming a backend the caller did not supply fails startup. Startup also prunes orphaned run workspaces.
 
 Returns an `Arcade` instance with `arcade.arcHost` (`ArcHostService`), `arcade.discovery` (`DiscoveryService`), `arcade.workerHub` (`WorkerHubService`), and `arcade.simulator` (`SimulatorService`). It also provides `arcade.logger`, `arcade.stop()`, and `arcade.done`. The caller registers Arcs and constructs connectors.
 
@@ -141,25 +141,26 @@ submitInbound(
 ): AsyncIterable<InboundLifecycleEvent>
 ```
 
-Submits one inbound message and returns its lifecycle event stream. An inbound message carries content, an optional run ID, an optional logical audience, and connector metadata. The worker hub accepts two forms:
+Submits one inbound message and returns its lifecycle event stream. An inbound message carries content, an optional run ID, an optional logical audience, and connector metadata. The worker hub routes messages by run ID and metadata.
 
 - An **activation request** has no run ID and no `metadata.askId`. It enters Arc trigger evaluation and may settle idle, activate a fresh run, re-enter a deflected run, or stage an activation handshake. If activation commits the message to run history, the message's audience is its logical author.
 - An **ask answer** has a run ID and a hub-generated `metadata.askId`. It settles only the live ask identified by that exact pair. The ask, rather than the connector, supplies the logical audience and asking role recorded in history.
+- **Other targeted messages** have a run ID and omit `metadata.askId`. Additional inbound admitters configured at worker hub startup decide whether to admit each message based on current conditions. Message shape alone does not guarantee admission.
 
-Any other message is rejected without changing history or dispatching work. This covers an activation request carrying `metadata.askId`, a missing or malformed `askId`, an unknown or already settled ask, and an ask belonging to another run.
+An activation request carrying `metadata.askId` is rejected. For targeted messages, any own `askId` field, even one set to `undefined`, requires a valid answer to a matching live ask. The hub rejects invalid answers and messages that no admitter accepts.
 
-Activation options may supply `arcRefs` to select trigger roots from the registered documents. Omission considers all roots; an empty array admits none. The hub captures the array before asynchronous routing. Imports remain available from the complete registered document set. The same selection applies to fresh activation, active-run choices, and pinned deflected-run probes. Selection is captured for the admission. Applications can abort its signal to retire remaining probes and choices when their admission policy changes. Already-bound action execution and ask answers remain independent of admission selection. Recorded trigger episodes preserve the selected roots for replay.
+Activation options may supply `arcRefs` to select trigger roots from the registered documents. Omission considers all roots; an empty array admits none. The hub captures the array before asynchronous routing. Imports remain available from the complete registered document set. The same selection applies to fresh activation, active-run choices, and pinned deflected-run probes. Selection is captured for the admission. Applications can abort its signal to retire remaining probes and choices when their admission policy changes. Existing action sessions and ask answers remain independent of admission selection. Recorded trigger episodes preserve the selected roots for replay.
 
-Processing starts immediately and proceeds independently of event consumption. Consume the returned stream for activation decisions and trigger failures, or one `continued` or `rejected` answer outcome. A request with no match produces no events. The stream ends, or throws an infrastructure error, after admission or answer delivery and owned cleanup finish. Activated runs continue independently.
+Processing starts immediately and proceeds independently of event consumption. Consume the returned stream for activation decisions and trigger failures, or one `continued` or `rejected` targeted outcome. An activation request with no match produces no events. The stream ends, or throws an infrastructure error, after admission or targeted delivery and owned cleanup finish. Activated runs continue independently.
 
 Lifecycle events:
 
 - `activated`: a fresh activation or deflected re-entry produced a run and scheduled Arc work.
 - `joined`: an active run was attached to the originating client session without Arc actioning.
-- `continued`: an ask answer settled its ask.
+- `continued` reports that an answer settled its ask or an additional inbound admitter handled the message.
 - `handshake-required`: activation awaits a handshake until its absolute ISO `expiresAt` deadline. Alongside `arcRef`, the event carries the selected root’s authored description in the optional `arcDescription` field. Resolution or expiry produces follow-on events on the same stream.
 - `handshake-settled`: the named `handshakeId` has ended; remove its pending decision. Its outcome is `proceeded`, `joined`, `declined`, `expired`, `cancelled`, or `unavailable`. It follows any resulting branch event.
-- `rejected`: a match was refused, or the inbound violated a routing or authorization invariant.
+- `rejected` reports that a match was refused, an admitter rejected the message, or no admitter claimed it.
 - `failed`: one trigger routine failed, carrying the run ID, routine ID, and the report message as the reason. Other trigger evaluations continue, so further events may follow. The `routine:failed` work event retains the code and message.
 
 `activated` and `handshake-required` arrive in no guaranteed order. A consumer that needs the full activation set accumulates events until the channel closes.
@@ -358,7 +359,9 @@ Returns the run's current view, or `undefined` if the run ID is unknown. Every v
 - `triggering`: trigger evaluation is in progress. Includes any known Arc ref and workspace.
 - `handshaking`: activation awaits a handshake answer. Includes the Arc ref and handshake ID.
 - `preparing`: activation is being prepared. Includes the Arc ref and any resolved workspace.
-- `actioning`: execution has started, including completed, deflected, and poisoned runs. Includes the Arc ref, lifecycle, `reactivationCount`, timestamps, workspace, and artifact count. Lifecycle and count come from the same persisted state snapshot. When the arc host holds a live action session, `generation` identifies it across its frontiers. Reopening the session assigns a new generation to the same run. Frozen runs and runs read from storage with no live session omit this field.
+- `actioning`: execution has started, including completed, deflected, and poisoned runs. Includes the Arc ref, lifecycle, `reactivationCount`, timestamps, workspace, and artifact count. Lifecycle and count come from the same persisted state snapshot. Drivers can compare `generation` across reads to detect a new action session for the same run. Frozen runs and runs without an action session omit `generation`.
+
+The view includes `returns` only when the run has completed and the root declares at least one key on its `returns` channel. The map contains only the values the root committed. Unset keys are omitted. If all declared keys are unset, the map is `{}`.
 
 A preparation ID becomes unknown if preparation ends without starting execution under that ID. A failed authoritative read rejects; it does not become a missing view.
 
@@ -368,7 +371,9 @@ A preparation ID becomes unknown if preparation ends without starting execution 
 listRunViews(filter?: { ownerPrincipal?: string; frozen?: boolean | "all" } | string): Promise<ArcRunView[]>
 ```
 
-Lists current run views, optionally for one owner. Passing an owner string is equivalent to `{ ownerPrincipal }`. By default, the list includes only unfrozen runs. Use `{ frozen: true }` for frozen durable views, or `{ frozen: "all" }` to include both. A frozen view retains its owner, lifecycle, and timestamps and carries `frozen: true`. The listing captures live session generations when the call begins. Views in `triggering`, `handshaking`, or `preparing` come first, ordered by run ID. `actioning` views follow, ordered by `updatedAt` descending, then run ID.
+Lists current run views, optionally for one owner. Each view includes `returns` under the same conditions as `getRunView`.
+
+Passing an owner string is equivalent to `{ ownerPrincipal }`. By default, the list includes only unfrozen runs. Use `{ frozen: true }` for frozen durable views, or `{ frozen: "all" }` to include both. A frozen view retains its owner, lifecycle, and timestamps and carries `frozen: true`. The listing captures action session generations when the call begins. Views in `triggering`, `handshaking`, or `preparing` come first, ordered by run ID. `actioning` views follow, ordered by `updatedAt` descending, then run ID.
 
 ## Host Interface
 
@@ -384,7 +389,7 @@ To drive a run:
    - `rejected`: the match was refused.
 3. Deliver host module outcomes through advancement as they arrive. Host operations can leave a frontier `blocked` with no worker tasks; this frontier remains live while waiting for an outcome. Frontiers expose worker tasks, but no host-call briefs.
 4. Stop the current lap when the frontier reports `canProgress: false`. Read `frontier.status` for its outcome.
-5. Call `releaseTrigger(arcRunId)` to abandon pending trigger or handshake work, or `releaseAction(arcRunId, frontierId)` when finished with an action execution.
+5. Call `releaseTrigger(arcRunId)` to abandon pending trigger or handshake work, or `releaseAction(arcRunId, frontierId)` when finished with an action session.
 
 Advancement accepts worker feedback or one host module outcome; trigger advancement also accepts an explicit step skip. Worker feedback carries the routine reports and, for action advancement, the per-instruction coverage for the frontier's tasks; a disposition among the reports decides the move and leaves the other results unacknowledged. A host module outcome carries one host call's resolution, interruption, or failure.
 
@@ -416,7 +421,9 @@ begin(input: BeginInput): Promise<ArcHostStep[]>
 
 Opens execution and returns the step worklist. The input either targets a run or requests activation.
 
-A **targeted** begin names an active run and continues it, returning its `action` step. It returns `[]` when the run is inactive or has no frontier to hand off. Pass `{ arcRunId }` to continue without adding a message. Concurrent begins for the same run are serialized. When resuming saved work, `begin` returns the frontier before delivering overdue host module outcomes; continue handling those outcomes through advancement.
+A **targeted** begin takes `{ arcRunId }` to continue an active run without adding a message. It returns the run’s `action` step, or `[]` when the run is inactive or has no frontier to hand off. Concurrent begins for the same run are serialized.
+
+The arc host reuses a retained action session when possible. Otherwise it opens a new one from durable state. Each action session has its own `generation`, which stays the same as the frontier advances. When resuming saved work, `begin` returns the frontier before delivering overdue host module outcomes; continue handling those outcomes through advancement.
 
 An **activation** begin takes `{ principal, message }` and optional activation settings. The message starts each probe’s history. The host preserves the entire conversation for each match through any handshake rounds. Each fresh run receives its own copy. Deflected re-entry appends the selected probe’s conversation once to the existing run. Idle, rejected and joined outcomes leave existing histories unchanged.
 
@@ -428,7 +435,7 @@ A `handshake` step identifies the offered root by `arcRef` and exposes its autho
 
 Activation input accepts a cancellation `signal` that aborts unclaimed admission, including module setup before run IDs are returned. The call settles after cleanup; accepted actions complete independently. Returned pending work remains available until advancement or release, with the worker hub applying its waiting policy.
 
-An empty result means the call handed off no execution. If the call returns no step for an execution, or rejects, that execution is closed and its resources released. Previously saved run progress is preserved.
+The host releases any trigger probe or action session it opened without handing off a step, including when `begin` rejects. Previously saved run progress is preserved.
 
 #### `arcHost.advanceTrigger(arcRunId, input)`
 
@@ -465,8 +472,7 @@ advanceAction(
 
 Applies worker feedback or one host module outcome, serialized per run. A skip input throws `TypeError` before mutation. Worker feedback names the frontier its routine was dispatched from; a host module outcome names the current frontier.
 
-- Worker feedback from a superseded frontier is discarded, and the call returns the current frontier.
-- A duplicate or temporarily inapplicable host module outcome leaves the frontier unchanged and records nothing.
+Only the current frontier can be advanced. Targeting a superseded frontier within the same action session returns the current frontier unchanged.
 
 Returns one `action` step for the same run. Its `frontier.transitions` lists the position changes acknowledged during the call, which the worker hub records as node entered and exited work events under the Arc version the run executed. An uncaught interruption can end the lap with `canProgress: false` while the run lifecycle remains `active`; the frontier then carries the interruption's `id` and `reason` in `interruption`.
 
@@ -476,9 +482,9 @@ Returns one `action` step for the same run. Its `frontier.transitions` lists the
 releaseAction(arcRunId: ArcRunId, frontierId: string): Promise<void>
 ```
 
-Releases an action execution after its final result or when a failure prevents continuation. Further results from that execution cannot advance the run. The worker hub calls this automatically; keep paused and parked executions open so they can resume.
+Releases an action session after its final result or when a failure prevents continuation. Further results from that session cannot advance the run. The worker hub calls this automatically. Keep the action session open during a pause or worker park so the run can resume.
 
-Use any frontier returned by the execution you want to release; an older execution's frontier cannot release a replacement. Call `begin` before further advancement. It waits for cleanup before opening the new execution.
+Pass the ID of any frontier from the action session you want to release. A frontier from an earlier session cannot release its replacement. Call `begin` before further advancement. It waits for cleanup before opening a new action session.
 
 #### `arcHost.resolveHandshake(id, values, opts)`
 
@@ -513,11 +519,11 @@ The activating root's manifest in the captured snapshot supplies the bundle, inc
 
 #### `arcHost.freezeRun(arcRunId, expected?)`
 
-Freezes a durable run for removal and retires its host execution. Drivers cannot begin or advance work on a frozen run, the worker hub cannot pause or resume it, and callers cannot join it, reactivate it through deflected re-entry, or use it as a replay source. Freeze persists across restart and hides the run from ordinary lookup.
+Freezes a durable run for removal and retires its action session, if present. Drivers cannot begin or advance work on a frozen run, the worker hub cannot pause or resume it, and callers cannot join it, reactivate it through deflected re-entry, or use it as a replay source. Freeze persists across restart and hides the run from ordinary lookup.
 
-A driver coordinates eligibility with its own execution control. Pass the observed actioning view to check that its lifecycle, reactivation count, update time, and live session generation still match. Passing `null` retries an ID absent from ordinary lookup while protecting any newly visible run. Omitting the precondition freezes the current durable run.
+A driver coordinates eligibility with its own execution control. Pass the observed actioning view to check that its lifecycle, reactivation count, update time, and action session `generation` still match. Passing `null` retries an ID absent from ordinary lookup while protecting any newly visible run. Omitting the precondition freezes the current durable run.
 
-The result contains `arcRunId` and an `outcome` of `frozen`, `changed`, or `missing`. Repeated calls on a frozen run return `frozen`. A `changed` result leaves the current action live and tells the driver to read the run again and reassess eligibility.
+The result contains `arcRunId` and an `outcome` of `frozen`, `changed`, or `missing`. Repeated calls on a frozen run return `frozen`. A `changed` result leaves any current action session intact and tells the driver to read the run again and reassess eligibility.
 
 Freeze waits for an in-flight progress write. During host-module submission, a successful freeze commits before aborting the submission. A failed freeze write leaves its acknowledgment eligible to advance the run.
 
@@ -605,7 +611,7 @@ start(options?: {
 }): Promise<void>
 ```
 
-Starts the configured workers and captures existing action generations through `arcHost.listRunViews({ frozen: "all" })` before admitting new work. The worker hub finishes removal of frozen runs and announces eligible restart parks for active runs. A failed cleanup is scheduled for retry while startup continues with the remaining runs. All slots must validate and all workers must start successfully before work can be dispatched. A startup failure cleans up workers already created and rejects with the startup error. Each worker receives a canonical JSON state store scoped to its backend and slot.
+Starts the configured workers and captures the `generation` of each current action session through `arcHost.listRunViews({ frozen: "all" })` before admitting new work. The worker hub finishes removal of frozen runs and announces eligible restart parks for active runs. A failed cleanup is scheduled for retry while startup continues with the remaining runs. All slots must validate and all workers must start successfully before work can be dispatched. A startup failure cleans up workers already created and rejects with the startup error. Each worker receives a canonical JSON state store scoped to its backend and slot.
 
 Routing sends trigger-stage semantic work to the fast-trigger slot, and other work to the explicit role slot, then an in-process role worker, then the default slot. Work with no available worker is reported as unavailable.
 

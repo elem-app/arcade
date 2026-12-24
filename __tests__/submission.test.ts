@@ -78,6 +78,72 @@ async function stageActiveRunChoice(workerHub: WorkerHubService): Promise<{
 }
 
 describe("Inbound submission and messaging", () => {
+  it("offers unclaimed targeted messages to a fixed sequence of admitters until one claims them", async () => {
+    const arcHost = await makeArcHost();
+    const controller = new AbortController();
+    const first = vi.fn(async ({ content }: { content: string }) => {
+      if (content === "throw") throw new Error("admission failed");
+      if (content === "reject")
+        return { kind: "rejected", reason: "denied" } as const;
+      if (content === "cancel") controller.abort();
+      return { kind: "pass" } as const;
+    });
+    const second = vi.fn(async () => ({ kind: "handled" }) as const);
+    const last = vi.fn(async () => ({ kind: "pass" }) as const);
+    const admitters = [first, second, last];
+    const { workerHub } = makeWorkerHub({
+      arcHost,
+      additionalInboundAdmitters: admitters,
+    });
+    admitters.reverse();
+    const send = (content: string) =>
+      collectAsync(
+        workerHub.submitInbound(
+          { arcRunId: ARC_RUN_ID, content },
+          { signal: controller.signal },
+        ),
+      );
+    try {
+      await collectAsync(
+        workerHub.submitInbound({
+          content: "free",
+          metadata: { principal: ALICE_OWNER },
+        }),
+      );
+      for (const askId of [undefined, null, "", 0, "expired"]) {
+        expect(
+          await collectAsync(
+            workerHub.submitInbound({
+              arcRunId: ARC_RUN_ID,
+              content: "answer",
+              metadata: { askId },
+            }),
+          ),
+        ).toEqual([expect.objectContaining({ kind: "rejected" })]);
+      }
+      expect(first).not.toHaveBeenCalled();
+      expect(await send("pass")).toEqual([
+        { kind: "continued", arcRunId: ARC_RUN_ID },
+      ]);
+      expect(first.mock.calls[0]).toEqual(second.mock.calls[0]);
+      expect(first).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(String),
+        expect.any(AbortSignal),
+      );
+      expect(await send("reject")).toEqual([
+        { kind: "rejected", reason: "denied" },
+      ]);
+      await expect(send("throw")).rejects.toThrow("admission failed");
+      expect(await send("cancel")).toEqual([]);
+      expect(second).toHaveBeenCalledTimes(1);
+      expect(last).not.toHaveBeenCalled();
+    } finally {
+      await workerHub.stop();
+      await arcHost.stop();
+    }
+  });
+
   it("captures submission trigger roots before routing and preserves an empty selection", async () => {
     const host = await makeArcHost();
     await host.registerArc(
@@ -1382,7 +1448,7 @@ function Main() {
     ).resolves.toEqual([
       expect.objectContaining({
         kind: "rejected",
-        reason: expect.stringContaining("metadata.askId"),
+        reason: expect.stringContaining("No inbound handler"),
       }),
     ]);
     await expect(
@@ -1458,7 +1524,7 @@ function Main() {
     ).resolves.toEqual([
       expect.objectContaining({
         kind: "rejected",
-        reason: expect.stringContaining("metadata.askId"),
+        reason: expect.stringContaining("No inbound handler"),
       }),
     ]);
 

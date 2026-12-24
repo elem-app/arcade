@@ -1,6 +1,8 @@
-# Host module implementation
+# Host Modules
 
 Host modules implement Arc's `host:*` operations. The arc host submits calls and records their admitted outcomes. Each module sends resolutions, interruptions, and failures after successful submission directly to the worker hub; the hub serializes those outcomes with worker feedback and advances the host. Submission errors return directly to the host.
+
+See the built-in modules for [audiences](./audience.md), [interruption control](./int-ctrl.md) and [time](./time.md).
 
 ## Wiring
 
@@ -84,11 +86,11 @@ type HostModule = {
 
 Arcade submits a host call in an instruction’s `deflectWhen` or `resolveWhen` only after Arc accepts that instruction’s application. Other calls in the same brief can proceed independently.
 
-The host validates concrete arguments before submission. Operation names are unsigiled. `submit` acknowledges setup with one entry per call in input order. Optional serializable `moduleData` is retained opaquely for reconstruction. Successful operation completion reaches the hub through an effect, including completion during setup. Validation and immediate execution may throw from `submit`. The host handles that rejection within the current `begin` or advancement call: it records a poison transition for an action run, persists its terminal state, and returns the ordinary terminal frontier. The frontier remains stable until the driver calls `releaseAction`, which retires the execution. A trigger submission rejection ends its probe before activation.
+The host validates concrete arguments before submission. Operation names are unsigiled. `submit` acknowledges setup with one entry per call in input order. Optional serializable `moduleData` is retained opaquely for reconstruction. Successful operation completion reaches the hub through an effect, including completion during setup. Validation and immediate execution may throw from `submit`. The host handles that rejection within the current `begin` or advancement call: it records a poison transition for an action run, persists its terminal state, and returns the ordinary terminal frontier. The frontier remains stable until the driver calls `releaseAction`, which retires the action session. A trigger submission rejection ends its probe before activation.
 
 `options.arcRunId` identifies the current execution for effect delivery: an action run or a volatile trigger probe. `options.signal` identifies its process-local lifetime. Each effect uses that identity and signal together with its call's `hostCallId`. `context` describes the authored interaction: trigger calls have neither an action-run ID nor a selected Arc, while action calls carry both. A trigger probe's delivery identity does not imply that an action run exists.
 
-The arc host decides whether to admit, defer or discard each action module effect. The worker hub checks that decision before interrupting running workers. It keeps temporarily inapplicable effects queued, including outcomes for calls hidden by an interruption. It discards duplicates and late outcomes from calls retired by deflection. Completed registrations such as timers can still deliver their scheduled interruptions.
+The arc host decides whether to admit, defer or discard each action module effect. The worker hub checks that decision before interrupting running workers. It keeps temporarily inapplicable effects queued, including outcomes for calls hidden by an interruption. It discards repeated resolutions and failures and late outcomes from calls retired by deflection. A resolved registration can emit multiple interruptions with identical payloads. Each admitted emission is recorded against the original call. On reconstruction the module uses that record to determine what remains outstanding. For example, a fired timer stays retired while a message subscription continues to accept new updates.
 
 The arc host rechecks admission against the current frontier when advancing the run. Only accepted effects enter the recorded history. Reconstruction omits calls retired by deflection.
 
@@ -153,4 +155,4 @@ Replay projects this state alongside candidate traversal progress. Setup is tran
 
 A module observes the execution signal before and after asynchronous setup and before emission. Abort cancels local resources and unwinds setup; `releaseRun` awaits remaining action-run cleanup. Trigger probes use signal cleanup without an action-run identity. The hub rejects effects from aborted lifetimes, including effects already queued before abort. Cleanup preserves committed calls and effects.
 
-After a poisoned action handback, the driver releases the execution through `releaseAction`. Release retires every participating module, including those that already acknowledged setup, and fences queued effects. Abort remains cancellation, and storage failures propagate as host-operation errors. Failure after successful submission produces a correlated `failure` outcome through the same hub path as resolutions and interruptions.
+After a poisoned action handback, the driver releases the action session through `releaseAction`. Release retires every participating module, including those that already acknowledged setup, and fences queued effects. Abort remains cancellation, and storage failures propagate as host-operation errors. Failure after successful submission produces a correlated `failure` outcome through the same hub path as resolutions and interruptions.

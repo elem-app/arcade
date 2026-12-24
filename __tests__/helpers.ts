@@ -51,6 +51,7 @@ import {
   type OutboundSituation,
   type RoleWorker,
   type RunChoiceCandidate,
+  type WorkerHubServiceOptions,
   type WorkerHubStore,
   type WorkEvent,
   type WorkEventStore,
@@ -314,6 +315,7 @@ export function makeWorkerHub(opts: {
   openAiSdk?: OpenAiSdkBackendTestOptions;
   logger?: ArcadeLogger;
   capacityRetry?: CapacityRetryOptions;
+  additionalInboundAdmitters?: WorkerHubServiceOptions["additionalInboundAdmitters"];
   submissionQueue?: { maxEvents?: number; maxBytes?: number };
 }): {
   workerHub: WorkerHubService;
@@ -340,6 +342,7 @@ export function makeWorkerHub(opts: {
     // Default auto-resume off so tests drive resume explicitly; opt in per test.
     capacityRetry: opts.capacityRetry ?? { enabled: false },
     submissionQueue: opts.submissionQueue,
+    additionalInboundAdmitters: opts.additionalInboundAdmitters,
   });
   bindModuleEffects(opts.arcHost, workerHub);
   workerHub.addBackend(

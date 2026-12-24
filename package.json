@@ -1,6 +1,6 @@
 {
   "name": "@elem-app/arcade",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "private": true,
   "type": "module",
   "files": [
@@ -21,6 +21,10 @@
     "./testing": {
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
+    },
+    "./testing/backends": {
+      "types": "./dist/testing/backends.d.ts",
+      "default": "./dist/testing/backends.js"
     }
   },
   "license": "SEE LICENSE IN LICENSE",

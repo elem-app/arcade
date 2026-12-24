@@ -14,7 +14,6 @@ import {
   arcRunKey,
   classifyTransportLoss,
   createArcadeLogger,
-  createOpenAiSdkBackendForTesting,
   FileRoutineDiagnosticsStore,
   InMemoryArcHostStore,
   InMemoryHistoryStore,
@@ -32,10 +31,7 @@ import {
   WorkEventService,
   type ArcadeLogger,
   type ArcRunId,
-  type ClaudeSdkQueryFn,
   type InstructionTask,
-  type OpenAiRunState,
-  type OpenAiSdkRunFn,
   type OutboundMessage,
   type RoleWorker,
   type RoutineContext,
@@ -44,6 +40,12 @@ import {
   type WorkerHubStore,
   type WorkEvent,
 } from "../src/testing.js";
+import {
+  createOpenAiSdkBackendForTesting,
+  type ClaudeSdkQueryFn,
+  type OpenAiRunState,
+  type OpenAiSdkRunFn,
+} from "../src/testing/backends.js";
 import { callOpenAiTool, expectedTaskContextKey } from "./backend-helpers.js";
 import { makeControlledTime } from "./controlled-time.js";
 import {
@@ -1322,8 +1324,9 @@ import {
   ArcHostService, WorkerHubService, WorkEventService, createArcadeLogger,
   JsonFileArcHostStore, JsonFileWorkerHubStore, JsonFileHistoryStore,
   JsonFileWorkEventStore, FileRoutineDiagnosticsStore,
-  createOpenAiSdkBackendForTesting, arcRunKey,
+  arcRunKey,
 } from ${JSON.stringify(new URL("../src/testing.ts", import.meta.url).href)};
+import { createOpenAiSdkBackendForTesting } from ${JSON.stringify(new URL("../src/testing/backends.ts", import.meta.url).href)};
 const directory = ${JSON.stringify(directory)};
 const status = ${JSON.stringify(status)};
 const logger = createArcadeLogger("silent");

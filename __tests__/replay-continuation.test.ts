@@ -61,6 +61,34 @@ async function complete(driver: StepDriver): Promise<StepDriver> {
 }
 
 it.each([
+  { hostStore: "memory", replayStore: "json" },
+  { hostStore: "json", replayStore: "memory" },
+] as const)(
+  "replay.verify reproduces a pending instruction with a $hostStore host store and a $replayStore replay store",
+  async ({ hostStore, replayStore }) => {
+    const dir = await mkdtemp(join(tmpdir(), "arc-replay-mixed-"));
+    const host = await createTestArcHost({
+      ...replayStores(hostStore, dir),
+      replayStore: replayStores(replayStore, dir).replayStore,
+    });
+    try {
+      await host.registerArc("source", source('$instruct("Done");'));
+      const { arcRunId } = await beginActivatedDriver(host, dialog);
+      const result = compatible(
+        await host.verifyReplay(arcRunId, "arc:source:Main"),
+      );
+      expect(result.handoff).toBe("reproduced");
+      expect(handoffCheckpoint(result.regenerated).position).toEqual(
+        position(1),
+      );
+    } finally {
+      await host.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
   { edit: "instruction", body: '$instruct("C");', kind: "action-brief" },
   { edit: "terminal", body: "", kind: "terminal-brief" },
 ])(
@@ -97,6 +125,54 @@ it.each([
       expect(await replay.listSteps(pending.arcRunId)).toEqual(beforeSteps);
     } finally {
       await host.stop();
+    }
+  },
+);
+
+it.each(["memory", "json"] as const)(
+  "isolates a divergent jump and terminal rewind from caller mutations in %s storage",
+  async (kind) => {
+    const dir = await mkdtemp(join(tmpdir(), "arc-replay-returns-"));
+    const host = await createTestArcHost(replayStores(kind, dir));
+    const operation = (result: string) =>
+      parse(`"arc";
+function Main(returns = { result: Str() }) {
+  this.trigger = () => true;
+  $instruct("A");
+  this.effects = () => { returns.result.$set("${result}"); };
+}`);
+    try {
+      await host.registerArc("source", operation("original"));
+      const original = await complete(await beginActivatedDriver(host, dialog));
+      await host.registerArc("candidate", operation("changed"));
+      const jumped = await host.jump(original.arcRunId, "arc:candidate:Main");
+      if (jumped.status !== "compatible") throw new Error(jumped.reason);
+      expect(jumped.handoff).toBe("diverged");
+      const output = jumped.regenerated.actionSteps.at(-1);
+      if (output?.kind !== "terminal-brief" || !output.brief.returns)
+        throw new Error("Expected committed candidate returns");
+      output.brief.returns.result = "caller edit";
+      handoffCheckpoint(jumped.regenerated).traversals.length = 0;
+      expect(await host.getRunView(jumped.arcRunId)).toMatchObject({
+        lifecycle: "completed",
+        returns: { result: "changed" },
+      });
+      expect(await host.getRunView(original.arcRunId)).toMatchObject({
+        lifecycle: "completed",
+        returns: { result: "original" },
+      });
+      const terminal = await host.rewind(jumped.arcRunId, position(2));
+      expect(await host.getRunView(terminal.arcRunId)).toMatchObject({
+        lifecycle: "completed",
+        returns: { result: "changed" },
+      });
+      const earlier = await host.rewind(jumped.arcRunId, position(1));
+      const view = await host.getRunView(earlier.arcRunId);
+      expect(view).toMatchObject({ lifecycle: "active" });
+      expect(view).not.toHaveProperty("returns");
+    } finally {
+      await host.stop();
+      await rm(dir, { recursive: true, force: true });
     }
   },
 );

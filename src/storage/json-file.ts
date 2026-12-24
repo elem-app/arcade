@@ -47,8 +47,8 @@ import {
   arcRunKey,
   assertHistoryRange,
   historyPosition,
+  isEqualRecord,
   replayStepKey,
-  structurallyEqual,
   type ArcHostStore,
   type ArcRunKey,
   type CreateWorkEventInput,
@@ -405,7 +405,7 @@ export class JsonFileReplayStore implements ReplayStore {
       const key = replayStepKey(step);
       const prior = existing.find((entry) => replayStepKey(entry) === key);
       if (prior) {
-        if (!structurallyEqual(prior, step)) {
+        if (!isEqualRecord(prior, step)) {
           throw new Error(
             `Replay step conflict at ${key} for run ${arcRunId}: differing re-record.`,
           );
@@ -496,7 +496,7 @@ export class JsonFileReplayStore implements ReplayStore {
       this.#ensureCheckpointDir(arcRunId),
     );
     if (existing) {
-      if (!structurallyEqual(existing, checkpoint)) {
+      if (!isEqualRecord(existing, checkpoint)) {
         throw new Error(
           `Replay checkpoint conflict at ${positionKey(checkpoint.position)} for run ${arcRunId}: differing re-record.`,
         );
